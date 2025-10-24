@@ -1,0 +1,6 @@
+Namespace(dataset='test', workers=8, batchSize=4, niter=500, lr=0.0001, beta1=0.9, ngpu=1, outPics='./training/', outckpts='./training/', outlogs='./training/', remark='test', test='', hostname='PHSX-3TP4CW3', debug=False, beta=0.75)
+[Epoch 0] H: 1.0123 | R: 0.2276 | Sum: 1.2398
+Val Epoch 0: H=0.383681 R=0.224964 NormR=0.383679 Total=0.671440
+[Epoch 1] H: 0.3616 | R: 0.2256 | Sum: 0.5872
+Val Epoch 1: H=0.321764 R=0.224318 NormR=0.321763 Total=0.563086
+[Epoch 2] H: 0.3101 | R: 0.2249 | Sum: 0.5350
