@@ -87,6 +87,7 @@ def to_tensor(pic):
 def to_pil_image(pic, mode=None):
     to_tensor_tv = transforms.ToTensor()  # returns float32 [0..1], CHW
     x = to_tensor_tv(pic)
+    return x
 
 def normalize(tensor, mean, std):
     """Normalize a tensor image with mean and standard deviation.
