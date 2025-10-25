@@ -149,7 +149,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     loss_H = CombinedLoss(factors=(0.6, 0.2, 0.2)).to(device)(container, covers)
 
     # Reveal secret
-    rev_secret = Rnet(container if stage_train else container.detach())
+    rev_secret = Rnet(container)
     rev_partial = lenslessConverter.partial_reconstruct_tensor_rev(rev_secret).to(device)
 
     # Secret fidelity (center-focused)
@@ -173,8 +173,8 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
 
         if epoch < cut_off_epoch:  # Stage 1: train H & R jointly
-            Hnet.zero_grad()
-            Rnet.zero_grad()
+            Hnet.zero_grad(set_to_none=True)
+            Rnet.zero_grad(set_to_none=True)
             container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, True
             )
@@ -187,8 +187,18 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             optimizerR.step()
             Sm.update((loss_H.item() + loss_R.item()), covers.size(0))
 
+            def grad_sum(m):
+                s = 0.0
+                for p in m.parameters():
+                    if p.grad is not None:
+                        s += p.grad.abs().sum().item()
+                return s
+
+            print('H grad sum:', grad_sum(Hnet))
+            print('R grad sum:', grad_sum(Rnet))
+
             # quick qualitative dump every 5 epochs on first batch
-            if epoch % 1 == 0 and i == 0:
+            if epoch % 3 == 0 and i == 0:
                 with torch.no_grad():
                     met = compute_metrics(torch.clamp(covers, 0, 1), torch.clamp(container.detach(), 0, 1))
                 plot_grid_triplet(
@@ -230,7 +240,7 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer,
             container, int_cont, loss_H, rev_secret, rev_partial, loss_R, _ = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, False
             )
-            Hm.update(loss_H.item(), covers.size(0));
+            Hm.update(loss_H.item(), covers.size(0))
             Rm.update(loss_R.item(), covers.size(0))
             #
             # G_tester.test_step(
