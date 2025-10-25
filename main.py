@@ -26,7 +26,7 @@ import utils.transformed as transforms
 parser = argparse.ArgumentParser()
 parser.add_argument('--dataset', default="test")
 parser.add_argument('--workers', type=int, default=4)
-parser.add_argument('--batchSize', type=int, default=32)
+parser.add_argument('--batchSize', type=int, default=4)
 parser.add_argument('--niter', type=int, default=500)
 parser.add_argument('--lr', type=float, default=1e-4)
 parser.add_argument('--beta1', type=float, default=0.9)
