@@ -149,7 +149,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     loss_H = CombinedLoss(factors=(0.6, 0.2, 0.2)).to(device)(container, covers)
 
     # Reveal secret
-    rev_secret = Rnet(container)
+    rev_secret = Rnet(x_lsb)
     rev_partial = lenslessConverter.partial_reconstruct_tensor_rev(rev_secret).to(device)
 
     # Secret fidelity (center-focused)
