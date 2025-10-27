@@ -10,6 +10,7 @@ from tensorboardX import SummaryWriter
 import matplotlib
 
 from image_combiner import embed_lsb_2bits_batch
+from stego.custom_loss import CombinedLoss, RevealLoss
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -17,7 +18,6 @@ import matplotlib.pyplot as plt
 # --- Project imports (same as your original logic) ---
 from stego.SwinHidingNetwork import SwinHidingNet
 from stego.SwinReveal import RevealNet as RevealNet
-from stego.custom_loss import CombinedLoss, CenterFocusedLossThree
 from stego.Stego_Utlis import compute_metrics
 import lensless.lenslessConverter as lenslessConverter
 import utils.transformed as transforms
@@ -113,9 +113,10 @@ def to_grid_img(t):
     return np.clip(a, 0, 1)
 
 
-def plot_grid_triplet(cover, int_cont,cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
-    titles = ["Cover","Int_Container","Container", "Secret", "Recovered Secret", "Partial Reconstruction", "Diff(Cont-Cov)"]
-    stacks = [cover, int_cont,cont, secret_lensless, rec_secret, partial_rec, cont - cover]
+def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
+    titles = ["Cover", "Int_Container", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
+              "Diff(Cont-Cov)"]
+    stacks = [cover, int_cont, cont, secret_lensless, rec_secret, partial_rec, cont - cover]
     r = len(stacks)
     n = min(n, cover.size(0))
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
@@ -137,6 +138,11 @@ def plot_grid_triplet(cover, int_cont,cont, secret_lensless, rec_secret, partial
     plt.close(fig)
 
 
+def safe_partial_reconstruct(converter, x):
+    if x.dim() == 3: x = x.unsqueeze(0)  # force (1,C,H,W)
+    return converter.partial_reconstruct_tensor_rev(x)
+
+
 # ============================ Core Forward ============================ #
 def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # Resize secret to 64 and convert to lensless domain
@@ -150,10 +156,11 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
 
     # Reveal secret
     rev_secret = Rnet(container)
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev(rev_secret).to(device)
+
+    rev_partial = safe_partial_reconstruct(lenslessConverter, rev_secret).to(device)
 
     # Secret fidelity (center-focused)
-    loss_R = CombinedLoss(factors=(1, 0, 0)).to(device)(lensless, rev_secret)
+    loss_R = RevealLoss(factors=(0.7, 0.2, 0.1)).to(device)(lensless, rev_secret)
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
 
@@ -198,7 +205,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             print('R grad sum:', grad_sum(Rnet))
 
             # quick qualitative dump every 5 epochs on first batch
-            if epoch % 5 == 0 and i == 0:
+            if epoch % 1 == 0 and i == 0:
                 with torch.no_grad():
                     met = compute_metrics(torch.clamp(covers, 0, 1), torch.clamp(container.detach(), 0, 1))
                 plot_grid_triplet(
@@ -322,10 +329,10 @@ if __name__ == '__main__':
     g_pack = None
 
     # Optims & schedulers
-    optimizerH = Adam(Hnet.parameters(), lr=opt.lr, betas=(opt.beta1, 0.999))
-    optimizerR = Adam(Rnet.parameters(), lr=opt.lr, betas=(opt.beta1, 0.999))
-    schedulerH = ReduceLROnPlateau(optimizerH, mode='min', factor=0.2, patience=5, verbose=True)
-    schedulerR = ReduceLROnPlateau(optimizerR, mode='min', factor=0.2, patience=8, verbose=True)
+    opt_H = torch.optim.AdamW(Hnet.parameters(), lr=1e-4, betas=(0.9, 0.99), weight_decay=1e-4)
+    opt_R = torch.optim.AdamW(Rnet.parameters(), lr=3e-4, betas=(0.9, 0.99), weight_decay=1e-4)
+    schedulerH = ReduceLROnPlateau(opt_H, mode='min', factor=0.2, patience=5, verbose=True)
+    schedulerR = ReduceLROnPlateau(opt_R, mode='min', factor=0.2, patience=8, verbose=True)
 
     print_log(str(opt), logPath, debug=opt.debug)
     best_val = float('inf')
@@ -338,7 +345,7 @@ if __name__ == '__main__':
                 loaders=(train_cover_loader, train_secret_loader),
                 Hnet=Hnet, Rnet=Rnet, opt=opt, device=device,
                 logPath=logPath, writer=writer, g_pack=g_pack,
-                optimizerH=optimizerH, optimizerR=optimizerR
+                optimizerH=opt_H, optimizerR=opt_R
             )
             val_total, val_R = eval_loop(
                 'val',
