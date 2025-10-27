@@ -16,7 +16,7 @@ import matplotlib.pyplot as plt
 
 # --- Project imports (same as your original logic) ---
 from stego.SwinHidingNetwork import SwinHidingNet
-from stego.SwinReveal import SwinEncoderDecoderRevealNet as RevealNet, SwinEncoderDecoderRevealNet
+from stego.SwinReveal import RevealNet as RevealNet
 from stego.custom_loss import CombinedLoss, CenterFocusedLossThree
 from stego.Stego_Utlis import compute_metrics
 import lensless.lenslessConverter as lenslessConverter
@@ -74,7 +74,7 @@ def print_log(msg, path=None, console=True, debug=False):
 def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
-    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
+    return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
 
 
 def tfms():
@@ -149,7 +149,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     loss_H = CombinedLoss(factors=(0.6, 0.2, 0.2)).to(device)(container, covers)
 
     # Reveal secret
-    rev_secret = Rnet(x_lsb)
+    rev_secret = Rnet(container)
     rev_partial = lenslessConverter.partial_reconstruct_tensor_rev(rev_secret).to(device)
 
     # Secret fidelity (center-focused)
@@ -198,7 +198,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             print('R grad sum:', grad_sum(Rnet))
 
             # quick qualitative dump every 5 epochs on first batch
-            if epoch % 3 == 0 and i == 0:
+            if epoch % 5 == 0 and i == 0:
                 with torch.no_grad():
                     met = compute_metrics(torch.clamp(covers, 0, 1), torch.clamp(container.detach(), 0, 1))
                 plot_grid_triplet(
@@ -294,7 +294,7 @@ if __name__ == '__main__':
 
     # Models
     Hnet = SwinHidingNet(in_channels=3, mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
-    Rnet = SwinEncoderDecoderRevealNet().to(device)
+    Rnet = RevealNet().to(device)
 
     if retrain or opt.test == 'test':
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),

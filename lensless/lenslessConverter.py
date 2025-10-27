@@ -466,6 +466,23 @@ def smooth_image_gausian(image):
     return image.filter(ImageFilter.GaussianBlur(radius=2))
 
 
+def pad_64_to_128(image_64):
+    """
+    Takes a 64×64 PIL image and returns a 128×128 image
+    with the original image centered and zero-padded around.
+    """
+    image_array = np.array(image_64, dtype=np.uint8)
+    assert image_array.shape[:2] == (64, 64), "Input must be 64×64."
+
+    # create zeros (black) 128×128
+    padded = np.zeros((128, 128, 3), dtype=np.uint8)
+
+    # compute center placement (32px offset in both dims)
+    h_offset = w_offset = 32
+    padded[h_offset:h_offset+64, w_offset:w_offset+64] = image_array
+
+    return Image.fromarray(padded, 'RGB')
+
 def make_outer_black(image, center_size=(80, 80)):
     image_array = np.array(image, dtype=np.uint8)
     height, width, channels = image_array.shape
@@ -671,7 +688,7 @@ def partial_reconstruct_tensor_rev(input_tensor):
             img_np = np.clip(img_np * 255.0, 0, 255).astype(np.uint8)
             # Apply reconstruction steps
             pil_img = Image.fromarray(img_np)
-            pil_img = make_outer_black(pil_img, center_size=(64, 64))
+            pil_img = pad_64_to_128(pil_img)
             smoothed = smooth_image_gausian(pil_img)
             rec_img = reconstruct_an_image(smoothed)
             # Back to tensor, normalized to [0, 1]
