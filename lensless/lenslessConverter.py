@@ -497,7 +497,7 @@ def combined_denoise(image, gaussian_radius=1, bilateral_params=(2, 50, 50)):
 
 
 def smooth_image_gausian(image):
-    return image.filter(ImageFilter.GaussianBlur(radius=2))
+    return image.filter(ImageFilter.GaussianBlur(radius=1))
 
 
 def pad_64_to_128(image_64):
