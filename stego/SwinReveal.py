@@ -1,175 +1,321 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from typing import Tuple
 
+# --------------------- helpers ---------------------
+def window_partition(x, window_size: int):
+    """
+    x: (B, H, W, C)
+    return: (num_windows*B, window_size, window_size, C)
+    """
+    B, H, W, C = x.shape
+    x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)
+    x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size, window_size, C)
+    return x
 
-# ----------------------- Fixed High-Pass Filters -----------------------
-class HighPass(nn.Module):
-    def __init__(self):
+def window_reverse(windows, window_size: int, H: int, W: int):
+    """
+    windows: (num_windows*B, window_size, window_size, C)
+    return: (B, H, W, C)
+    """
+    B = int(windows.shape[0] / (H * W / window_size / window_size))
+    x = windows.view(B, H // window_size, W // window_size, window_size, window_size, -1)
+    x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(B, H, W, -1)
+    return x
+
+# --------------------- MLP ---------------------
+class MLP(nn.Module):
+    def __init__(self, dim, mlp_ratio=4.0, drop=0.0):
         super().__init__()
-        kx  = torch.tensor([[1, 0, -1],
-                            [2, 0, -2],
-                            [1, 0, -1]], dtype=torch.float32)
-        ky  = kx.t()
-        lap = torch.tensor([[0, 1, 0],
-                            [1,-4, 1],
-                            [0, 1, 0]], dtype=torch.float32)
-        k = torch.stack([kx, ky, lap], 0).view(3, 1, 3, 3)  # (3,1,3,3)
-        self.register_buffer('kern', k)
+        hidden = int(dim * mlp_ratio)
+        self.fc1 = nn.Linear(dim, hidden)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(hidden, dim)
+        self.drop = nn.Dropout(drop)
 
-    def forward(self, x):  # x: (B,3,H,W)
-        outs = []
-        for c in range(x.size(1)):
-            outs.append(F.conv2d(x[:, c:c+1], self.kern, padding=1))
-        return torch.cat(outs, dim=1)  # (B,9,H,W)
+    def forward(self, x):
+        x = self.fc1(x)
+        x = self.act(x)
+        x = self.drop(x)
+        x = self.fc2(x)
+        x = self.drop(x)
+        return x
 
-
-# ----------------------- RCAN-style Building Blocks -----------------------
-class CALayer(nn.Module):
-    def __init__(self, ch, reduction=16):
+# --------------------- Window Attention ---------------------
+class WindowAttention(nn.Module):
+    def __init__(self, dim, window_size: int, num_heads: int, qkv_bias=True, attn_drop=0.0, proj_drop=0.0):
         super().__init__()
-        self.body = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(ch, ch // reduction, 1, bias=True),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(ch // reduction, ch, 1, bias=True),
-            nn.Sigmoid()
+        self.dim = dim
+        self.window_size = window_size
+        self.num_heads = num_heads
+        head_dim = dim // num_heads
+        self.scale = head_dim ** -0.5
+
+        # relative position bias
+        coords_h = torch.arange(window_size)
+        coords_w = torch.arange(window_size)
+        coords = torch.stack(torch.meshgrid(coords_h, coords_w, indexing='ij'))  # 2, ws, ws
+        coords_flatten = torch.flatten(coords, 1)  # 2, ws*ws
+        rel_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]  # 2, N, N
+        rel_coords = rel_coords.permute(1, 2, 0).contiguous()  # N, N, 2
+        rel_coords[:, :, 0] += window_size - 1
+        rel_coords[:, :, 1] += window_size - 1
+        rel_coords[:, :, 0] *= 2 * window_size - 1
+        relative_position_index = rel_coords.sum(-1)  # N, N
+        self.register_buffer("relative_position_index", relative_position_index)
+
+        self.relative_position_bias_table = nn.Parameter(
+            torch.zeros((2 * window_size - 1) * (2 * window_size - 1), num_heads)
         )
-    def forward(self, x):
-        return x * self.body(x)
 
+        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj = nn.Linear(dim, dim)
+        self.proj_drop = nn.Dropout(proj_drop)
 
-class RCAB(nn.Module):
-    def __init__(self, ch, res_scale=0.2):
+        nn.init.trunc_normal_(self.relative_position_bias_table, std=0.02)
+
+    def forward(self, x, mask=None):
+        """
+        x: (num_windows*B, N=ws*ws, C)
+        mask: (num_windows, N, N) or None
+        """
+        B_, N, C = x.shape
+
+        # qkv: (B_, N, 3, heads, head_dim) -> (3, B_, heads, N, head_dim)
+        qkv = self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]  # (B_, heads, N, head_dim)
+
+        q = q * self.scale
+        attn = q @ k.transpose(-2, -1)  # (B_, heads, N, N)
+
+        # relative position bias: (1, heads, N, N)
+        bias = self.relative_position_bias_table[
+            self.relative_position_index.view(-1)
+        ].view(self.window_size * self.window_size,
+               self.window_size * self.window_size, -1)  # (N, N, heads)
+        bias = bias.permute(2, 0, 1).unsqueeze(0)  # (1, heads, N, N)
+        attn = attn + bias.to(attn.dtype)
+
+        if mask is not None:
+            nW = mask.shape[0]
+            attn = attn.view(B_ // nW, nW, self.num_heads, N, N)
+            attn = attn + mask.unsqueeze(0).unsqueeze(2)  # (B_//nW, nW, heads, N, N)
+            attn = attn.view(-1, self.num_heads, N, N)
+
+        attn = torch.softmax(attn, dim=-1)
+        attn = self.attn_drop(attn)
+
+        x = (attn @ v)  # (B_, heads, N, head_dim)
+        x = x.transpose(1, 2).reshape(B_, N, C)  # (B_, N, C)
+        x = self.proj(x)
+        x = self.proj_drop(x)
+        return x
+
+# --------------------- Swin Block (with shift) ---------------------
+class SwinBlock(nn.Module):
+    def __init__(self, dim, input_resolution: Tuple[int, int], num_heads, window_size=8, shift_size=0, mlp_ratio=4.0, drop=0.0):
         super().__init__()
-        self.res_scale = res_scale
-        self.conv1 = nn.Conv2d(ch, ch, 3, padding=1)
-        self.act   = nn.ReLU(inplace=True)
-        self.conv2 = nn.Conv2d(ch, ch, 3, padding=1)
-        nn.init.zeros_(self.conv2.weight)  # residual starts near-identity
-        nn.init.zeros_(self.conv2.bias)
-        self.ca = CALayer(ch)
+        H, W = input_resolution
+        assert 0 <= shift_size < window_size
+        self.dim = dim
+        self.input_resolution = input_resolution
+        self.window_size = window_size
+        self.shift_size = shift_size
+        self.num_heads = num_heads
+
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = WindowAttention(dim, window_size, num_heads)
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = MLP(dim, mlp_ratio=mlp_ratio, drop=drop)
+
+        # attention mask for SW-MSA
+        if shift_size > 0:
+            img_mask = torch.zeros((1, H, W, 1))  # 1 H W 1
+            h_slices = (slice(0, -window_size),
+                        slice(-window_size, -shift_size),
+                        slice(-shift_size, None))
+            w_slices = (slice(0, -window_size),
+                        slice(-window_size, -shift_size),
+                        slice(-shift_size, None))
+            cnt = 0
+            for h in h_slices:
+                for w in w_slices:
+                    img_mask[:, h, w, :] = cnt
+                    cnt += 1
+            mask_windows = window_partition(img_mask, window_size)  # nW, ws, ws, 1
+            mask_windows = mask_windows.view(-1, window_size * window_size)
+            attn_mask = mask_windows.unsqueeze(1) - mask_windows.unsqueeze(2)
+            attn_mask = attn_mask.masked_fill(attn_mask != 0, float(-100.0)).masked_fill(attn_mask == 0, 0.0)
+        else:
+            attn_mask = None
+        self.register_buffer("attn_mask", attn_mask)
 
     def forward(self, x):
-        res = self.conv2(self.act(self.conv1(x)))
-        res = self.ca(res)
-        return x + self.res_scale * res
+        """
+        x: (B, H*W, C)
+        """
+        B, L, C = x.shape
+        H, W = self.input_resolution
+        assert L == H * W, "input feature has wrong size"
+        shortcut = x
 
+        x = self.norm1(x)
+        x = x.view(B, H, W, C)
 
-class ResidualGroup(nn.Module):
-    def __init__(self, ch, n_blocks=5, res_scale=0.2):
+        # cyclic shift
+        if self.shift_size > 0:
+            shifted = torch.roll(x, shifts=(-self.shift_size, -self.shift_size), dims=(1, 2))
+        else:
+            shifted = x
+
+        # window partition
+        x_windows = window_partition(shifted, self.window_size)  # (nW*B, ws, ws, C)
+        x_windows = x_windows.view(-1, self.window_size * self.window_size, C)
+
+        # W-MSA/SW-MSA
+        attn_windows = self.attn(x_windows, mask=self.attn_mask)  # (nW*B, N, C)
+
+        # merge windows
+        attn_windows = attn_windows.view(-1, self.window_size, self.window_size, C)
+        shifted_back = window_reverse(attn_windows, self.window_size, H, W)
+
+        # reverse cyclic shift
+        if self.shift_size > 0:
+            x = torch.roll(shifted_back, shifts=(self.shift_size, self.shift_size), dims=(1, 2))
+        else:
+            x = shifted_back
+
+        x = x.view(B, H * W, C)
+
+        # FFN
+        x = shortcut + x
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+# --------------------- RSTB (stack of SwinBlocks) ---------------------
+class RSTB(nn.Module):
+    def __init__(self, dim, input_resolution: Tuple[int, int], depth=6, num_heads=6, window_size=8, mlp_ratio=4.0, drop=0.0):
         super().__init__()
-        self.blocks = nn.Sequential(*[RCAB(ch, res_scale=res_scale) for _ in range(n_blocks)])
-        self.tail   = nn.Conv2d(ch, ch, 3, padding=1)
-        nn.init.zeros_(self.tail.weight)
-        nn.init.zeros_(self.tail.bias)
+        blocks = []
+        for i in range(depth):
+            shift = 0 if (i % 2 == 0) else window_size // 2
+            blocks.append(SwinBlock(dim, input_resolution, num_heads, window_size, shift, mlp_ratio, drop))
+        self.blocks = nn.ModuleList(blocks)
+        self.conv_fuse = nn.Conv2d(dim, dim, 3, padding=1)  # local conv fusion
+
     def forward(self, x):
-        return x + self.tail(self.blocks(x))
+        """
+        x: (B, H*W, C)
+        """
+        B, L, C = x.shape
+        H = W = int(L ** 0.5)
+        residual = x
+        for blk in self.blocks:
+            x = blk(x)
+        # local conv fusion in image space
+        feat = x.view(B, H, W, C).permute(0, 3, 1, 2).contiguous()
+        feat = self.conv_fuse(feat).permute(0, 2, 3, 1).contiguous().view(B, H * W, C)
+        return residual + feat
 
-
-class DilatedBlock(nn.Module):
-    def __init__(self, ch, ds=(1,2,3)):
+# --------------------- Patch embed/unembed ---------------------
+class PatchEmbed(nn.Module):
+    def __init__(self, in_ch=24, embed_dim=96):
         super().__init__()
-        self.body = nn.Sequential(
-            nn.Conv2d(ch, ch, 3, padding=ds[0], dilation=ds[0]), nn.ReLU(inplace=True),
-            nn.Conv2d(ch, ch, 3, padding=ds[1], dilation=ds[1]), nn.ReLU(inplace=True),
-            nn.Conv2d(ch, ch, 3, padding=ds[2], dilation=ds[2])
-        )
-        nn.init.zeros_(self.body[-1].weight)
-        nn.init.zeros_(self.body[-1].bias)
-    def forward(self, x):
-        return x + self.body(x)
+        self.proj = nn.Conv2d(in_ch, embed_dim, 3, padding=1)
+        self.norm = nn.LayerNorm(embed_dim)
 
+    def forward(self, x):  # x: (B, in_ch, H, W)
+        x = self.proj(x)  # (B, C, H, W)
+        B, C, H, W = x.shape
+        x = x.permute(0, 2, 3, 1).contiguous().view(B, H * W, C)
+        x = self.norm(x)
+        return x, (H, W)
 
-# ----------------------- Anti-alias Down/Up -----------------------
-class BlurPoolDown(nn.Module):
-    def __init__(self, in_ch, out_ch):
+class PatchUnembed(nn.Module):
+    def __init__(self, out_ch=96):
         super().__init__()
-        self.pre  = nn.Conv2d(in_ch, out_ch, 3, padding=1)
-        self.pool = nn.AvgPool2d(2)
-    def forward(self, x):
-        return self.pool(self.pre(x))
+        self.out_ch = out_ch
 
+    def forward(self, x, hw: Tuple[int, int]):  # x: (B, H*W, C)
+        B, L, C = x.shape
+        H, W = hw
+        x = x.view(B, H, W, C).permute(0, 3, 1, 2).contiguous()
+        return x  # (B, C, H, W)
 
-def up2x(in_ch, out_ch):
-    return nn.Sequential(
-        nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
-        nn.Conv2d(in_ch, out_ch, 3, padding=1),
-        nn.ReLU(inplace=True)
-    )
-
-
-# ----------------------- Robust 64×64 RevealNet -----------------------
+# --------------------- RevealNet RSTB ---------------------
 class RevealNet(nn.Module):
     """
-    Input : (B,3,128,128) container (agnostic to embedding style)
-    Output: (B,3, 64, 64) recovered secret (or lensless target), in [0,1]
-    Also returns a 32×32 auxiliary prediction for deep supervision.
+    Input : (B,3,128,128) container
+    Output: (B,3, 64, 64) recovered secret in [-1,1]  (tanh)
+    Design: PixelUnshuffle -> concat with RGB↓2 + fixed HPF↓2 -> PatchEmbed -> RSTB stack (no downsample) -> conv head + residual bypass
     """
-    def __init__(self, out_ch=3, base_ch=96, n_groups=4, n_blocks=6, res_scale=0.2):
+    def __init__(self,
+                 out_ch=3,
+                 embed_dim=96,
+                 depth=6,
+                 num_heads=6,
+                 window_size=8,
+                 mlp_ratio=4.0):
         super().__init__()
         self.unshuffle = nn.PixelUnshuffle(2)  # 128x128x3 -> 64x64x12
-        self.hpf       = HighPass()
 
-        # 64×64 input fusion: [unshuffle(12) + HPF↓2(9) + RGB↓2(3)] = 24 ch
-        in_ch = 12 + 9 + 3
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_ch, base_ch, 3, padding=1), nn.ReLU(inplace=True),
-            nn.Conv2d(base_ch, base_ch, 3, padding=1), nn.ReLU(inplace=True)
+        # simple fixed high-pass (Sobel+Lap) for extra cues
+        self.register_buffer(
+            "hpf_k",
+            torch.tensor(
+                [[[1, 0, -1],[2, 0, -2],[1, 0, -1]],
+                 [[1, 2, 1],[0, 0, 0],[-1, -2, -1]],
+                 [[0, 1, 0],[1,-4, 1],[0, 1, 0]]],
+                dtype=torch.float32
+            ).view(3,1,3,3)
         )
 
-        # Encoder: 64→32→16
-        self.down1 = BlurPoolDown(base_ch,   base_ch*2)     # 32×32, C=2B
-        self.enc1  = ResidualGroup(base_ch*2, n_blocks, res_scale)
+        # channel fusion to 24 (12 unshuffled + 3 rgb64 + 9 hpf) -> we actually compute hpf per-channel
+        self.fuse_conv = nn.Conv2d(12+3+9, 24, 3, padding=1)
 
-        self.down2 = BlurPoolDown(base_ch*2, base_ch*4)     # 16×16, C=4B
-        self.enc2  = ResidualGroup(base_ch*4, n_blocks, res_scale)
+        # tokenization
+        self.patch_embed = PatchEmbed(in_ch=24, embed_dim=embed_dim)
+        self.patch_unembed = PatchUnembed(out_ch=embed_dim)
 
-        # Bottleneck
-        self.bot   = nn.Sequential(
-            ResidualGroup(base_ch*4, n_blocks, res_scale),
-            DilatedBlock(base_ch*4, ds=(1,2,3))
+        # RSTB stack at fixed 64x64
+        self.rstb = RSTB(dim=embed_dim, input_resolution=(64,64), depth=depth,
+                         num_heads=num_heads, window_size=window_size, mlp_ratio=mlp_ratio)
+
+        # recon head (conv -> conv)
+        self.head = nn.Sequential(
+            nn.Conv2d(embed_dim, embed_dim, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(embed_dim, out_ch, 3, padding=1)
         )
 
-        # Decoder: 16→32→64 with skips
-        self.up2   = up2x(base_ch*4, base_ch*2)             # 32×32, C=2B
-        self.dec2  = ResidualGroup(base_ch*4, n_blocks, res_scale)
+        # shallow residual bypass from RGB↓2
+        self.bypass = nn.Conv2d(3, out_ch, 1)
 
-        self.up1   = up2x(base_ch*4, base_ch)               # 64×64, C=B
-        self.dec1  = ResidualGroup(base_ch*2, n_blocks, res_scale)
-
-        # Deep supervision head (32×32)
-        self.aux32 = nn.Sequential(
-            nn.Conv2d(base_ch*2, out_ch, 3, padding=1),
-            nn.Sigmoid()
-        )
-
-        # Output head (64×64)
-        self.out = nn.Sequential(
-            nn.Conv2d(base_ch*2, base_ch, 3, padding=1), nn.ReLU(inplace=True),
-            nn.Conv2d(base_ch, out_ch, 3, padding=1),
-            nn.Sigmoid()
-        )
+    def fixed_hpf(self, x):  # x: (B,3,128,128) -> (B,9,64,64)
+        # apply 3 fixed kernels per channel, then average-pool to 64
+        outs = []
+        for c in range(x.size(1)):
+            outs.append(F.conv2d(x[:, c:c+1], self.hpf_k, padding=1))
+        hpf = torch.cat(outs, dim=1)           # (B, 9, 128, 128)
+        hpf = F.avg_pool2d(hpf, 2)             # (B, 9, 64, 64)
+        return hpf
 
     def forward(self, x):
-        # Multi-cue inputs at 64×64
-        x_unsh  = self.unshuffle(x)                  # (B,12,64,64)
-        x_hpf   = F.avg_pool2d(self.hpf(x), 2)       # (B,9,64,64)
-        x_rgb64 = F.avg_pool2d(x, 2)                 # (B,3,64,64)
-        z = torch.cat([x_unsh, x_hpf, x_rgb64], dim=1)
-        z = self.stem(z)                              # (B,B,64,64)
+        # to 64x64 multi-cue
+        x_unsh  = self.unshuffle(x)            # (B,12,64,64)
+        x_rgb64 = F.avg_pool2d(x, 2)           # (B,3,64,64)
+        x_hpf   = self.fixed_hpf(x)            # (B,9,64,64)
 
-        e1 = self.enc1(self.down1(z))                 # (B,2B,32,32)
-        aux32 = self.aux32(e1)                        # (B,out_ch,32,32)
+        feat_in = torch.cat([x_unsh, x_rgb64, x_hpf], dim=1)  # (B,24,64,64)
+        feat_in = self.fuse_conv(feat_in)                     # (B,24,64,64)
 
-        e2 = self.enc2(self.down2(e1))                # (B,4B,16,16)
-        b  = self.bot(e2)                             # (B,4B,16,16)
+        tokens, hw = self.patch_embed(feat_in)                # (B,4096,embed_dim)
+        tokens = self.rstb(tokens)                            # (B,4096,embed_dim)
+        feat = self.patch_unembed(tokens, hw)                 # (B,embed_dim,64,64)
 
-        d2 = self.up2(b)                              # (B,2B,32,32)
-        d2 = self.dec2(torch.cat([d2, e1], dim=1))    # (B,4B,32,32)
-
-        d1 = self.up1(d2)                             # (B,B,64,64)
-        d1 = self.dec1(torch.cat([d1, z], dim=1))     # (B,2B,64,64)
-
-        pred = self.out(d1)                           # (B,out_ch,64,64)
+        delta = self.head(feat)                               # (B,3,64,64)
+        baseline = self.bypass(x_rgb64)                       # (B,3,64,64)
+        pred = torch.tanh(baseline + delta)                   # [-1,1]
         return pred

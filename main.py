@@ -74,7 +74,8 @@ def print_log(msg, path=None, console=True, debug=False):
 def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
-    return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
+    # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
+    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
 
 
 def tfms():
@@ -330,7 +331,7 @@ if __name__ == '__main__':
 
     # Optims & schedulers
     opt_H = torch.optim.AdamW(Hnet.parameters(), lr=1e-4, betas=(0.9, 0.99), weight_decay=1e-4)
-    opt_R = torch.optim.AdamW(Rnet.parameters(), lr=3e-4, betas=(0.9, 0.99), weight_decay=1e-4)
+    opt_R = torch.optim.AdamW(Rnet.parameters(), lr=1e-4, betas=(0.9, 0.99), weight_decay=1e-4)
     schedulerH = ReduceLROnPlateau(opt_H, mode='min', factor=0.2, patience=5, verbose=True)
     schedulerR = ReduceLROnPlateau(opt_R, mode='min', factor=0.2, patience=8, verbose=True)
 

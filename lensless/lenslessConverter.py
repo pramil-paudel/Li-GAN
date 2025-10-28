@@ -283,24 +283,58 @@ def apply_low_pass_filter(psf_fft, image_size):
 
     return psf_fft * gaussian_filter
 
-
 def reconstruct_an_image(image):
     image = np.array(image)
-    image = image.transpose(2, 0, 1).astype(np.uint8)
+    # --- minimal change: use float32 for FFT math ---
+    image = image.transpose(2, 0, 1).astype(np.float32)   # was uint8
+
     crop_img, crop_sensor, psf = create_mask_for_lensless()
     fullLength = numSensorPix + numScenePix - 1
+
     psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
-    lambda_snr = np.sqrt(std)
-    xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / (
-                np.abs(psf_fft) ** 2 + lambda_snr)
+
+    # --- minimal change: epsilon in denom to avoid /0 ---
+    lambda_snr = float(np.sqrt(std))
+    eps = 1e-8
+    denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
+
+    xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
     xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
+
+    # --- minimal change: safe per-channel normalize ---
     all_zero = not np.any(xhat)
     if not all_zero:
-        xhat -= np.amin(xhat, axis=(1, 2))[:, None, None]
-        xhat /= np.amax(xhat, axis=(1, 2))[:, None, None]
-    xhat = xhat * 255
-    xhat = xhat.transpose(1, 2, 0)
+        # per-channel min/max with keepdims
+        ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
+        ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
+        span = np.maximum(ch_max - ch_min, eps)
+        xhat = (xhat - ch_min) / span
+
+    # --- minimal change: scrub NaN/Inf just in case ---
+    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
+
+    xhat = xhat * 255.0
+    xhat = xhat.transpose(1, 2, 0).astype(np.uint8)
     return xhat
+
+
+# def reconstruct_an_image(image):
+#     image = np.array(image)
+#     image = image.transpose(2, 0, 1).astype(np.uint8)
+#     crop_img, crop_sensor, psf = create_mask_for_lensless()
+#     fullLength = numSensorPix + numScenePix - 1
+#     psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
+#     lambda_snr = np.sqrt(std)
+#     xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / (
+#                 np.abs(psf_fft) ** 2 + lambda_snr)
+#     xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
+#     all_zero = not np.any(xhat)
+#     if not all_zero:
+#         xhat -= np.amin(xhat, axis=(1, 2))[:, None, None]
+#         xhat /= np.amax(xhat, axis=(1, 2))[:, None, None]
+#     xhat = xhat * 255
+#     xhat = xhat.transpose(1, 2, 0)
+#     return xhat
 
 
 from scipy.ndimage import gaussian_filter

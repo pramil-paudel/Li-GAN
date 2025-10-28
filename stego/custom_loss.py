@@ -50,52 +50,85 @@ class CombinedLoss(nn.Module):
                       self.factors[2] * ssim_loss)
         return total_loss
 
-
 class RevealLoss(nn.Module):
     """
     Lensless-friendly loss
     factors = (L1, spectrum, gradient)
     Example: factors=(0.7, 0.2, 0.1)
     """
-
     def __init__(self, factors=(0.7, 0.2, 0.1)):
         super().__init__()
-        self.l1_loss = nn.L1Loss()
         self.factors = factors
+        self.l1_loss = nn.L1Loss()
+        self._rb_cache = {}  # {(H,W): rb_tensor}
 
-    def grad_l1(self, a, b):
-        dx = lambda x: x[..., 1:, :] - x[..., :-1, :]
-        dy = lambda x: x[..., :, 1:] - x[..., :, :-1]
-        return ((dx(a) - dx(b)).abs().mean() + (dy(a) - dy(b)).abs().mean())
-
-    def spectrum_radial_l1(self, pred, target):
-        B, C, H, W = pred.shape
-        # make radial bins once per call
+    @torch.no_grad()
+    def _radial_bins(self, H, W, device):
+        key = (H, W)
+        if key in self._rb_cache and self._rb_cache[key].device == device:
+            return self._rb_cache[key]
         yy, xx = torch.meshgrid(
-            torch.arange(H, device=pred.device),
-            torch.arange(W, device=pred.device),
+            torch.arange(H, device=device),
+            torch.arange(W, device=device),
             indexing='ij'
         )
         rb = torch.round(((yy - (H - 1) / 2) ** 2 + (xx - (W - 1) / 2) ** 2).sqrt()).long()
+        self._rb_cache[key] = rb
+        return rb
 
-        def mag(x):
-            X = torch.fft.fftshift(torch.fft.fft2(x, norm='ortho'))
-            return X.abs().mean(dim=1)  # (B,H,W)
+    def _grad_l1(self, a, b):
+        dx = lambda x: x[..., 1:, :] - x[..., :-1, :]
+        dy = lambda x: x[..., :, 1:] - x[..., :, :-1]
+        gx = (dx(a) - dx(b)).abs().mean()
+        gy = (dy(a) - dy(b)).abs().mean()
+        return torch.nan_to_num(gx + gy, 0.0)
 
-        Mp, Mt = mag(pred), mag(target)
-        loss = 0.0
-        max_bin = rb.max().item() + 1
-        for b in range(max_bin):
-            m = (rb == b)
-            dp = Mp[:, m].mean()
-            dt = Mt[:, m].mean()
-            loss += (dp - dt).abs()
-        return loss / max_bin
+    def _mag(self, x):
+        # FFT in fp32 with autocast disabled to avoid fp16 NaNs
+        with torch.cuda.amp.autocast(enabled=False):
+            X = torch.fft.fft2(x.float(), norm='ortho')
+            X = torch.fft.fftshift(X, dim=(-2, -1))
+            mag = X.abs()
+        # mean over channels -> (B,H,W)
+        return mag.mean(dim=1)
+
+    def _spectrum_radial_l1(self, pred, target):
+        B, C, H, W = pred.shape
+        rb = self._radial_bins(H, W, pred.device)  # (H,W) long
+        n_bins = int(rb.max().item()) + 1
+        rb_flat = rb.view(-1)  # (HW,)
+
+        Mp = self._mag(pred)  # (B,H,W), fp32, fft-safe
+        Mt = self._mag(target)  # (B,H,W)
+        MpF = Mp.view(B, -1)  # (B,HW)
+        MtF = Mt.view(B, -1)  # (B,HW)
+
+        # Differentiable bin sums using scatter_add
+        idx = rb_flat.unsqueeze(0).expand(B, -1)  # (B,HW)
+        sums_p = torch.zeros(B, n_bins, device=pred.device, dtype=MpF.dtype)
+        sums_t = torch.zeros(B, n_bins, device=pred.device, dtype=MtF.dtype)
+        sums_p.scatter_add_(1, idx, MpF)  # (B,n_bins)
+        sums_t.scatter_add_(1, idx, MtF)
+
+        # Bin counts (no grad path; rb has no grad)
+        counts = torch.bincount(rb_flat, minlength=n_bins).clamp_min(1).to(MpF.dtype)
+
+        means_p = sums_p / counts  # (B,n_bins)
+        means_t = sums_t / counts
+
+        prof_p = torch.nan_to_num(means_p.mean(dim=0), 0.0)
+        prof_t = torch.nan_to_num(means_t.mean(dim=0), 0.0)
+        return (prof_p - prof_t).abs().mean()
 
     def forward(self, pred, target):
-        L1 = self.l1_loss(pred, target)
-        Spec = self.spectrum_radial_l1(pred, target)
-        Grad = self.grad_l1(pred, target)
-        return (self.factors[0] * L1 +
-                self.factors[1] * Spec +
-                self.factors[2] * Grad)
+        # Sanitize inputs early to stop propagation of NaNs/Infs
+        pred = torch.nan_to_num(pred, nan=0.0, posinf=1e4, neginf=-1e4)
+        target = torch.nan_to_num(target, nan=0.0, posinf=1e4, neginf=-1e4)
+
+        L1   = self.l1_loss(pred, target)
+        Spec = self._spectrum_radial_l1(pred, target)
+        Grad = self._grad_l1(pred, target)
+
+        a, b, c = self.factors
+        loss = a * L1 + b * Spec + c * Grad
+        return torch.nan_to_num(loss, 0.0)
