@@ -10,7 +10,8 @@ from tensorboardX import SummaryWriter
 import matplotlib
 
 from image_combiner import embed_lsb_2bits_batch
-from stego.custom_loss import CombinedLoss, RevealLoss
+from stego.HidingNetworkUpdated import SwinHidingNet6Ch
+from stego.custom_loss import CombinedLoss, RevealLoss, loss_R_collapse_resistant, loss_R_simple
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -74,8 +75,8 @@ def print_log(msg, path=None, console=True, debug=False):
 def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
-    # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
-    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
+    return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
+    # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
 
 
 def tfms():
@@ -151,7 +152,8 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     lensless = lenslessConverter.convert_into_lensless(secrets_64).to(covers.device)
     # Hiding: concat cover + lensless secret
     x_lsb = embed_lsb_2bits_batch(covers, secrets_64)
-    container = Hnet(x_lsb if stage_train else x_lsb.detach())
+    # container = Hnet(x_lsb if stage_train else x_lsb.detach())
+    container = Hnet(covers, secrets_64).clamp(0,1)
     # Cover fidelity (CombinedLoss)
     loss_H = CombinedLoss(factors=(0.6, 0.2, 0.2)).to(device)(container, covers)
 
@@ -161,7 +163,8 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     rev_partial = safe_partial_reconstruct(lenslessConverter, rev_secret).to(device)
 
     # Secret fidelity (center-focused)
-    loss_R = RevealLoss(factors=(0.7, 0.2, 0.1)).to(device)(lensless, rev_secret)
+    # loss_R = RevealLoss(factors=(0.7, 0.2, 0.1)).to(device)(lensless, rev_secret)
+    loss_R = loss_R_simple(rev_secret, lensless, covers)
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
 
@@ -190,7 +193,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             Rm.update(loss_R.item(), covers.size(0))
             # total = loss_H + opt.beta * (loss_R / (Rm.avg + 1e-6))  # normalized R-term
             total = loss_H + opt.beta * loss_R
-            total.backward(retain_graph=True)
+            total.backward()
             optimizerH.step()
             optimizerR.step()
             Sm.update((loss_H.item() + loss_R.item()), covers.size(0))
@@ -301,7 +304,14 @@ if __name__ == '__main__':
      test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
 
     # Models
-    Hnet = SwinHidingNet(in_channels=3, mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
+    # Hnet = SwinHidingNet(in_channels=3, mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
+    Hnet = SwinHidingNet6Ch(mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
+    # Hnet = SwinHidingNetTwoInput(
+    #     mid=96,  # good default
+    #     patch_size=2,  # keep 2 for 128→64 tokens
+    #     num_blocks=6,  # depth — 6 or 8 is good
+    #     max_residual=0.05  # keep distortion small (0.03–0.08)
+    # ).to(device)
     Rnet = RevealNet().to(device)
 
     if retrain or opt.test == 'test':
@@ -310,7 +320,7 @@ if __name__ == '__main__':
         Rnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netR.pth"),
                                         map_location='cpu'))
     else:
-        Hnet.apply(weights_init);
+        Hnet.apply(weights_init)
         Rnet.apply(weights_init)
 
     if opt.ngpu > 1:

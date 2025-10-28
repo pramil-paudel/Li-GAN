@@ -132,3 +132,86 @@ class RevealLoss(nn.Module):
         a, b, c = self.factors
         loss = a * L1 + b * Spec + c * Grad
         return torch.nan_to_num(loss, 0.0)
+import torch
+import torch.nn.functional as F
+import math
+
+EPS = 1e-8
+
+def _normalize_per_sample(x):
+    # zero-mean, unit-std per image (channel-wise)
+    mean = x.mean(dim=(2,3), keepdim=True)
+    std  = x.std(dim=(2,3), keepdim=True) + EPS
+    return (x - mean) / std
+
+def _sobel_grad(x):
+    # x: [B,C,H,W] in [0,1]
+    kx = torch.tensor([[[[-1,0,1],[-2,0,2],[-1,0,1]]]], dtype=x.dtype, device=x.device)
+    ky = torch.tensor([[[[-1,-2,-1],[0,0,0],[1,2,1]]]], dtype=x.dtype, device=x.device)
+    kx = kx.repeat(x.size(1), 1, 1, 1)  # depthwise
+    ky = ky.repeat(x.size(1), 1, 1, 1)
+    gx = F.conv2d(x, kx, padding=1, groups=x.size(1))
+    gy = F.conv2d(x, ky, padding=1, groups=x.size(1))
+    return torch.sqrt(gx*gx + gy*gy + EPS)
+
+def _fft_mag(x):
+    # x: [B,C,H,W] -> magnitude spectrum (log)
+    X = torch.fft.rfft2(x, norm="ortho")
+    mag = torch.abs(X) + EPS
+    return torch.log(mag)
+
+def _radial_weights(h, w, device):
+    yy, xx = torch.meshgrid(torch.arange(h, device=device), torch.arange(w//2+1, device=device), indexing='ij')
+    rr = torch.sqrt((yy - h/2)**2 + (xx - w/4-0.5)**2)  # crude radius on rfft grid
+    rr = rr / rr.max()
+    # emphasize mid–high freq; keep low-freq lightweight but nonzero
+    return 0.2 + 0.8 * rr
+
+def loss_R_collapse_resistant(pred, target):
+    # 0) clamp (safety)
+    pred   = pred.clamp(0,1)
+    target = target.clamp(0,1)
+
+    # 1) plain pixel loss to keep alignment
+    l_pix = F.l1_loss(pred, target)
+
+    # 2) scale-invariant (normalized) loss to prevent mean collapse
+    l_nmse = F.mse_loss(_normalize_per_sample(pred), _normalize_per_sample(target))
+
+    # 3) edge/gradient consistency (crucial for structure)
+    l_grad = F.l1_loss(_sobel_grad(pred), _sobel_grad(target))
+
+    # 4) frequency-domain loss with radial emphasis on mid/high freq
+    B, C, H, W = pred.shape
+    Wmask = _radial_weights(H, W, pred.device)  # [H, W//2+1]
+    # broadcast to [B,C,H,W//2+1]
+    Wmask = Wmask.unsqueeze(0).unsqueeze(0).expand(B, C, -1, -1)
+    l_freq = ((torch.abs(_fft_mag(pred) - _fft_mag(target))) * Wmask).mean()
+
+    # 5) variance floor: penalize near-constant outputs
+    # encourage each sample’s std >= tau (choose tiny, e.g., 0.08)
+    tau = 0.08
+    std_pred = pred.flatten(1).std(dim=1)  # [B]
+    l_var = F.relu(tau - std_pred).mean()
+
+    # weights (start conservative; you can tune later)
+    return 0.40*l_pix + 0.20*l_nmse + 0.30*l_grad + 0.08*l_freq + 0.02*l_var
+
+import torch.nn.functional as F
+
+def loss_R_simple(rev_secret, lensless, covers, w_neg=0.2, eps=1e-6):
+    """
+    rev_secret: (B,3,64,64)   recovered
+    lensless  : (B,3,64,64)   target
+    covers    : (B,3,128,128) original cover
+    """
+    # make cover 64×64 to match
+    covers_64 = F.interpolate(covers, size=(64,64), mode='area')
+
+    # positive term: recover lensless
+    l_pos = F.mse_loss(rev_secret, lensless)
+
+    # separation term: be different from cover
+    # (use inverse-MSE to avoid negative losses)
+    l_sep = F.mse_loss(rev_secret, covers_64)
+    return l_pos + w_neg * (1.0 / (l_sep + eps))
