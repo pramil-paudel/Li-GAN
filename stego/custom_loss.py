@@ -199,19 +199,27 @@ def loss_R_collapse_resistant(pred, target):
 
 import torch.nn.functional as F
 
-def loss_R_simple(rev_secret, lensless, covers, w_neg=0.2, eps=1e-6):
-    """
-    rev_secret: (B,3,64,64)   recovered
-    lensless  : (B,3,64,64)   target
-    covers    : (B,3,128,128) original cover
-    """
-    # make cover 64×64 to match
-    covers_64 = F.interpolate(covers, size=(64,64), mode='area')
+import torch
+import torch.nn.functional as F
 
-    # positive term: recover lensless
-    l_pos = F.mse_loss(rev_secret, lensless)
+def _to_m11(x01):  # [0,1] -> [-1,1]
+    return x01.mul(2).sub(1)
 
-    # separation term: be different from cover
-    # (use inverse-MSE to avoid negative losses)
-    l_sep = F.mse_loss(rev_secret, covers_64)
-    return l_pos + w_neg * (1.0 / (l_sep + eps))
+import torch.nn.functional as F
+
+def loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
+    """
+    rev_secret_m11 : (B,3,64,64) in [-1,1]  (tanh output)
+    lensless01     : (B,3,64,64) in [0,1]
+    covers01       : (B,3,128,128) in [0,1]
+    """
+    lensless_m11 = lensless01.mul(2).sub(1)
+    cover64_m11  = F.interpolate(covers01, (64,64), mode='area').mul(2).sub(1)
+
+    # match lensless
+    l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
+
+    # be different from cover (bounded & stable)
+    mse_to_cover = F.mse_loss(rev_secret_m11, cover64_m11)
+    l_sep = F.relu(margin - mse_to_cover)
+    return l_pos + w_neg * l_sep
