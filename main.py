@@ -307,17 +307,17 @@ if __name__ == '__main__':
     # Hnet = SwinHidingNet6Ch(mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
 
     Hnet = SwinHidingNet6Ch(
-        mid_channels=96,
+        mid_channels=72,  # ↓ channels (compute & “power” drop)
         out_channels=3,
         patch_size=4,
-        num_groups=3,  # ↓ from 5
-        inner_layers=2,
+        num_groups=3,
+        inner_layers=1,
         win=8,
         num_heads=6,
         mlp_ratio=4.0,
         drop=0.0,
-        attn_drop=0.10,  # ↑ regularization
-        drop_path=0.10,  # ↑ regularization
+        attn_drop=0.10,
+        drop_path=0.10,
         use_film=True,
         pad=0
     ).to(device)
