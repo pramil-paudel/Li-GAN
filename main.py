@@ -154,7 +154,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # Hiding: concat cover + lensless secret
     x_lsb = embed_lsb_2bits_batch(covers, secrets_64)
     # container = Hnet(x_lsb if stage_train else x_lsb.detach())
-    container = Hnet(covers, secrets_64).clamp(0,1)
+    container = Hnet(covers, secrets_64)
     # Cover fidelity (CombinedLoss)
     loss_H = CombinedLoss(factors=(0.95, 0.05, 0.0)).to(device)(container, covers)
 
@@ -164,7 +164,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     rev_partial = safe_partial_reconstruct(lenslessConverter, rev_secret).to(device)
     # Secret fidelity (center-focused)
     # loss_R = RevealLoss(factors=(0.7, 0.2, 0.1)).to(device)(lensless, rev_secret)
-    loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.1)
+    loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.2)
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
 
@@ -308,17 +308,17 @@ if __name__ == '__main__':
     # Hnet = SwinHidingNet6Ch(mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
 
     Hnet = SwinHidingNet6Ch(
-        mid_channels=72,  # ↓ channels (compute & “power” drop)
+        mid_channels=64,
         out_channels=3,
         patch_size=4,
-        num_groups=3,  # ↓
-        inner_layers=1,  # ↓ per-group
+        num_groups=3,
+        inner_layers=1,
         win=8,
-        num_heads=6,  # 72 % 6 == 0 ✅
+        num_heads=4,
         mlp_ratio=4.0,
         drop=0.0,
-        attn_drop=0.10,
-        drop_path=0.10,
+        attn_drop=0.12,
+        drop_path=0.12,
         use_film=True,
         pad=0
     ).to(device)
