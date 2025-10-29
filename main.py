@@ -76,7 +76,8 @@ def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
     # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
-    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
+    # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
+    return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
 
 
 def tfms():
@@ -155,7 +156,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # container = Hnet(x_lsb if stage_train else x_lsb.detach())
     container = Hnet(covers, secrets_64).clamp(0,1)
     # Cover fidelity (CombinedLoss)
-    loss_H = CombinedLoss(factors=(0.6, 0.2, 0.2)).to(device)(container, covers)
+    loss_H = CombinedLoss(factors=(0.95, 0.05, 0.0)).to(device)(container, covers)
 
     # Reveal secret
     rev_secret = Rnet(container)
@@ -307,20 +308,21 @@ if __name__ == '__main__':
     # Hnet = SwinHidingNet6Ch(mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
 
     Hnet = SwinHidingNet6Ch(
-        mid_channels=64,
+        mid_channels=72,  # ↓ channels (compute & “power” drop)
         out_channels=3,
         patch_size=4,
-        num_groups=2,
-        inner_layers=1,
-        win=4,
-        num_heads=4,
+        num_groups=3,  # ↓
+        inner_layers=1,  # ↓ per-group
+        win=8,
+        num_heads=6,  # 72 % 6 == 0 ✅
         mlp_ratio=4.0,
         drop=0.0,
-        attn_drop=0.15,
-        drop_path=0.15,
-        use_film=False,
+        attn_drop=0.10,
+        drop_path=0.10,
+        use_film=True,
         pad=0
     ).to(device)
+
     # Hnet = SwinHidingNetTwoInput(
     #     mid=96,  # good default
     #     patch_size=2,  # keep 2 for 128→64 tokens
