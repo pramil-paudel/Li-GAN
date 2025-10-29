@@ -197,15 +197,25 @@ def loss_R_collapse_resistant(pred, target):
     # weights (start conservative; you can tune later)
     return 0.40*l_pix + 0.20*l_nmse + 0.30*l_grad + 0.08*l_freq + 0.02*l_var
 
-import torch.nn.functional as F
-
-import torch
-import torch.nn.functional as F
-
 def _to_m11(x01):  # [0,1] -> [-1,1]
     return x01.mul(2).sub(1)
 
-import torch.nn.functional as F
+def working_loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
+    """
+    rev_secret_m11 : (B,3,64,64) in [-1,1]  (tanh output)
+    lensless01     : (B,3,64,64) in [0,1]
+    covers01       : (B,3,128,128) in [0,1]
+    """
+    lensless_m11 = lensless01.mul(2).sub(1)
+    cover64_m11  = F.interpolate(covers01, (64,64), mode='area').mul(2).sub(1)
+
+    # match lensless
+    l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
+
+    # be different from cover (bounded & stable)
+    mse_to_cover = F.mse_loss(rev_secret_m11, cover64_m11)
+    l_sep = F.relu(margin - mse_to_cover)
+    return l_pos + w_neg * l_sep
 
 def loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
     """
