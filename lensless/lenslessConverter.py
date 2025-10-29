@@ -696,119 +696,62 @@ def convert_into_lensless(input_tensor, center_size=(64, 64)):
             image_array.append(center_patch.transpose(2, 0, 1))
     return torch.from_numpy(np.stack(image_array)).float()
 
+def _maybe_to_01(x: torch.Tensor) -> torch.Tensor:
+    """Auto-map to [0,1] if values look like tanh output."""
+    # Heuristic: if min<-0.05 or max>1.05, assume [-1,1]
+    if (x.min().item() < -0.05) or (x.max().item() > 1.05):
+        x = (x.clamp(-1, 1) + 1.0) * 0.5
+    return x.clamp(0.0, 1.0)
 
-
-# Better for visuals only
-# def partial_reconstruct_tensor_rev(input_tensor):
-#     image_array = []
-#     with torch.no_grad():
-#         for img_tensor in input_tensor:
-#             img_np = img_tensor.cpu().numpy().transpose(1, 2, 0)
-#             img_np = np.clip(img_np * 255.0, 0, 255).astype(np.uint8)
-#             pil_img = Image.fromarray(img_np)
-#             pil_img = make_outer_black(pil_img, center_size=(64, 64))
-#             # smoothed = smooth_image_gausian(pil_img)
-#             rec_img = reconstruct_an_image(pil_img)
-#             rec_tensor = torch.from_numpy(rec_img.transpose(2, 0, 1).astype(np.float32))
-#             image_array.append(rec_tensor)
-#     return torch.stack(image_array)
-
-# ========= shape/range helpers =========
-
-def _to_gray01_from_tanh_rgb(x: torch.Tensor) -> torch.Tensor:
+def _pad_center_rgb_64_to_128(rgb01: np.ndarray) -> np.ndarray:
     """
-    x: (B,3,64,64) in [-1,1] from tanh
-    return: (B,1,64,64) in [0,1]
+    rgb01: (64,64,3) float32 in [0,1]
+    return: (128,128,3) float32 in [0,1], centered
     """
-    x01 = (x.clamp(-1, 1) + 1.0) * 0.5  # [-1,1] -> [0,1]
-    r, g, b = x01[:, 0:1], x01[:, 1:2], x01[:, 2:3]
-    gray = 0.299 * r + 0.587 * g + 0.114 * b
-    return gray.clamp(0.0, 1.0)
-
-
-def _pad_center_64_to_128(gray01: np.ndarray) -> np.ndarray:
-    """
-    gray01: (64,64) float32 in [0,1]
-    return: (128,128) float32 in [0,1], centered
-    """
-    assert gray01.shape == (64, 64)
-    canvas = np.zeros((128, 128), dtype=np.float32)
-    canvas[32:96, 32:96] = gray01
+    assert rgb01.shape == (64, 64, 3)
+    canvas = np.zeros((128, 128, 3), dtype=np.float32)
+    canvas[32:96, 32:96, :] = rgb01
     return canvas
 
-
-def _ensure_hwc3_uint8(img: np.ndarray) -> np.ndarray:
+def partial_reconstruct_tensor_rev_updated(rev_secret: torch.Tensor) -> torch.Tensor:
     """
-    Accept (128,128), (128,128,1), or (128,128,3) as float [0,1] or uint8;
-    Return (128,128,3) uint8.
+    rev_secret: (B,3,64,64)  (either [-1,1] from tanh or [0,1])
+    returns    : (B,3,128,128) float in [0,1]
     """
-    if img.ndim == 2:
-        img = img[..., None]       # (H,W,1)
-    if img.shape[-1] == 1:
-        img = np.repeat(img, 3, axis=2)
-    # scale if float
-    if img.dtype != np.uint8:
-        img = np.clip(img * 255.0, 0, 255).astype(np.uint8)
-    return img
+    assert rev_secret.dim() == 4 and rev_secret.size(1) == 3, \
+        f"Expected (B,3,64,64), got {tuple(rev_secret.shape)}"
+    B, _, H, W = rev_secret.shape
+    assert (H, W) == (64, 64), f"Expected 64x64, got {(H,W)}"
 
-
-# ========= robust wrapper for your recon =========
-# Your original function (based on the traceback) expects HWC3 and does a transpose inside.
-# We wrap it to guarantee shape/dtype before calling.
-
-def reconstruct_an_image_safe(image_like: np.ndarray):
-    """
-    image_like: np.ndarray of shape (128,128), (128,128,1), or (128,128,3),
-                float in [0,1] or uint8.
-    Returns np.ndarray from your original reconstruct_an_image.
-    """
-    image_hwc3_u8 = _ensure_hwc3_uint8(image_like)
-    # Call your existing function here:
-    return reconstruct_an_image(image_hwc3_u8)  # <-- keep your original name/logic
-
-
-# ========= the tensor API you call from main.py =========
-
-def partial_reconstruct_tensor_rev_updated(rev_secret_tanh: torch.Tensor) -> torch.Tensor:
-    """
-    rev_secret_tanh: (B,3,64,64) from Rnet with tanh -> [-1,1]
-    Returns: (B,3,128,128) float in [0,1] on the same device
-    """
-    assert rev_secret_tanh.dim() == 4 and rev_secret_tanh.size(1) == 3, \
-        f"Expected (B,3,64,64), got {tuple(rev_secret_tanh.shape)}"
-    B, _, H, W = rev_secret_tanh.shape
-    assert (H, W) == (64, 64), f"Expected 64x64 inputs, got {(H,W)}"
-
-    dev = rev_secret_tanh.device
+    dev = rev_secret.device
     out = []
 
     with torch.no_grad():
-        gray01 = _to_gray01_from_tanh_rgb(rev_secret_tanh)  # (B,1,64,64), [0,1]
+        x01 = _maybe_to_01(rev_secret)  # (B,3,64,64) in [0,1]
+        x01_np = x01.detach().cpu().numpy().astype(np.float32)  # to numpy
 
         for i in range(B):
-            g64 = gray01[i, 0].detach().cpu().numpy().astype(np.float32)  # (64,64)
-            img128 = _pad_center_64_to_128(g64)                            # (128,128) [0,1]
+            rgb64 = np.transpose(x01_np[i], (1, 2, 0))        # (64,64,3) HWC
+            img128 = _pad_center_rgb_64_to_128(rgb64)         # (128,128,3) float [0,1]
 
-            # Ensure compatible shape/dtype for your recon:
-            rec = reconstruct_an_image_safe(img128)                         # expect HWC(3), uint8 in/float/uint8 out
+            # Your recon expects HWC3 and already casts to float32, so pass float in [0,1]:
+            rec = reconstruct_an_image(img128)                 # returns HWC (uint8 or float)
 
-            # Bring back to (3,128,128) float [0,1]
+            # Back to torch CHW [0,1]
             if rec.ndim == 2:
                 rec = np.stack([rec, rec, rec], axis=-1)
             elif rec.ndim == 3 and rec.shape[-1] == 1:
                 rec = np.repeat(rec, 3, axis=-1)
-            elif rec.ndim == 3 and rec.shape[-1] == 3:
-                pass
-            else:
-                raise ValueError(f"Unexpected reconstruct output shape: {rec.shape}")
+            # else assume (H,W,3)
 
             rec_f = rec.astype(np.float32)
-            if rec_f.max() > 1.5:  # likely uint8 range
+            if rec_f.max() > 1.5:   # likely uint8
                 rec_f = rec_f / 255.0
             rec_f = np.clip(rec_f, 0.0, 1.0)
             out.append(torch.from_numpy(rec_f).permute(2, 0, 1))  # (3,128,128)
 
     return torch.stack(out, dim=0).to(dev)
+
 
 
 def partial_reconstruct_tensor_rev(input_tensor):
