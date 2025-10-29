@@ -230,21 +230,27 @@ class PatchUnembed(nn.Module):
 # --------------------- RevealNet (Swin) ---------------------
 class RevealNet(nn.Module):
     """
-    Input : (B,3,128,128) container
-    Output: (B,3, 64, 64) recovered secret in [-1,1]  (tanh)
-    Design: PixelUnshuffle -> concat with RGB↓2 + fixed HPF↓2 -> PatchEmbed -> RSTB stack (no downsample) -> conv head + residual bypass
+    Stronger RevealNet (Swin @ 64x64)
+    - Input : (B,3,128,128) container
+    - Output: (B,3, 64, 64) recovered secret in [-1,1]
+    Design: PixelUnshuffle -> [RGB↓2, HPF↓2] -> Fuse(24 -> 64 -> 24 + SE)
+            -> PatchEmbed(24 -> 128) -> RSTB(dim=128, heads=8)
+            -> Deeper conv head -> color-preserving baseline + residual-only tanh
     """
     def __init__(self,
                  out_ch=3,
-                 embed_dim=96,
+                 embed_dim=128,     # ↑ from 96
                  depth=6,
-                 num_heads=6,
+                 num_heads=8,       # ↑ from 6 (keeps head_dim=16)
                  window_size=8,
-                 mlp_ratio=4.0):
+                 mlp_ratio=4.0,
+                 res_dec_scale=0.15 # residual range (0.10–0.20)
+                 ):
         super().__init__()
+        self.res_dec_scale = float(res_dec_scale)
         self.unshuffle = nn.PixelUnshuffle(2)  # 128x128x3 -> 64x64x12
 
-        # fixed high-pass kernels (3 per channel)
+        # ----- fixed high-pass kernels (3 per channel) -----
         self.register_buffer(
             "hpf_k",
             torch.tensor(
@@ -255,26 +261,44 @@ class RevealNet(nn.Module):
             ).view(3,1,3,3)
         )
 
-        # 12 (unshuffle) + 3 (rgb64) + 9 (hpf) = 24 -> fuse conv keeps 24
-        self.fuse_conv = nn.Conv2d(12+3+9, 24, 3, padding=1)
+        # ----- richer pre-token fusion (24 -> 64 -> 24) + SE -----
+        in_ch = 12 + 3 + 9  # unshuffle + rgb64 + hpf = 24
+        self.fuse_conv = nn.Sequential(
+            nn.Conv2d(in_ch, 64, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(64, 24, 3, padding=1),
+        )
+        # Squeeze-Excitation to reweight 24 channels adaptively
+        self.se = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(24, 24//4, 1), nn.GELU(),
+            nn.Conv2d(24//4, 24, 1), nn.Sigmoid()
+        )
 
-        # tokenization
-        self.patch_embed = PatchEmbed(in_ch=24, embed_dim=embed_dim)
+        # Lightweight global context FiLM (helps demix weak cues)
+        self.gc_gamma = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(24, 24, 1))
+        self.gc_beta  = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(24, 24, 1))
+
+        # ----- tokenization -----
+        self.patch_embed   = PatchEmbed(in_ch=24, embed_dim=embed_dim)
         self.patch_unembed = PatchUnembed()
 
-        # RSTB stack at fixed 64x64
+        # ----- Swin RSTB at 64x64 -----
         self.rstb = RSTB(dim=embed_dim, input_resolution=(64,64), depth=depth,
                          num_heads=num_heads, window_size=window_size, mlp_ratio=mlp_ratio)
 
-        # recon head
+        # ----- deeper recon head (3 convs) -----
         self.head = nn.Sequential(
+            nn.Conv2d(embed_dim, embed_dim, 3, padding=1),
+            nn.GELU(),
             nn.Conv2d(embed_dim, embed_dim, 3, padding=1),
             nn.GELU(),
             nn.Conv2d(embed_dim, out_ch, 3, padding=1)
         )
 
-        # shallow residual bypass from RGB↓2
-        self.bypass = nn.Conv2d(3, out_ch, 1)
+        # ----- color-preserving bypass (identity 1x1) -----
+        self.bypass = nn.Conv2d(3, out_ch, 1, bias=False)
+        nn.init.dirac_(self.bypass.weight)  # identity init (preserves RGB)
 
         self.apply(self._init_weights)
 
@@ -282,12 +306,10 @@ class RevealNet(nn.Module):
     def _init_weights(m):
         if isinstance(m, nn.Conv2d):
             nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
-            if m.bias is not None:
-                nn.init.zeros_(m.bias)
+            if m.bias is not None: nn.init.zeros_(m.bias)
         elif isinstance(m, nn.Linear):
             nn.init.trunc_normal_(m.weight, std=0.02)
-            if m.bias is not None:
-                nn.init.zeros_(m.bias)
+            if m.bias is not None: nn.init.zeros_(m.bias)
         elif isinstance(m, nn.LayerNorm):
             nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
 
@@ -311,11 +333,22 @@ class RevealNet(nn.Module):
         feat_in = torch.cat([x_unsh, x_rgb64, x_hpf], dim=1)  # (B,24,64,64)
         feat_in = self.fuse_conv(feat_in)                     # (B,24,64,64)
 
-        tokens, hw = self.patch_embed(feat_in)                # (B,4096,embed_dim)
-        tokens = self.rstb(tokens)                            # (B,4096,embed_dim)
-        feat = self.patch_unembed(tokens, hw)                 # (B,embed_dim,64,64)
+        # SE reweight
+        w = self.se(feat_in)
+        feat_in = feat_in * (1 + 0.5*w)  # mild boost
 
-        delta = self.head(feat)                               # (B,3,64,64)
-        baseline = self.bypass(x_rgb64)                       # (B,3,64,64)
-        pred = torch.tanh(baseline + delta)                   # [-1,1]
+        # Global context FiLM
+        gamma = torch.tanh(self.gc_gamma(feat_in)) * 0.5  # cap gain
+        beta  = self.gc_beta(feat_in) * 0.1               # small bias
+        feat_in = feat_in * (1 + gamma) + beta
+
+        tokens, hw = self.patch_embed(feat_in)            # (B,4096,embed_dim)
+        tokens = self.rstb(tokens)                        # (B,4096,embed_dim)
+        feat = self.patch_unembed(tokens, hw)             # (B,embed_dim,64,64)
+
+        delta = self.head(feat)                           # (B,3,64,64)
+
+        # Color-preserving baseline + residual-only tanh
+        baseline = self.bypass(x_rgb64)                   # identity-init RGB
+        pred = (baseline + self.res_dec_scale * torch.tanh(delta)).clamp(-1, 1)
         return pred
