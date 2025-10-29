@@ -218,18 +218,18 @@ def working_loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margi
     return l_pos + w_neg * l_sep
 
 def loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
-    """
-    rev_secret_m11 : (B,3,64,64) in [-1,1]  (tanh output)
-    lensless01     : (B,3,64,64) in [0,1]
-    covers01       : (B,3,128,128) in [0,1]
-    """
     lensless_m11 = lensless01.mul(2).sub(1)
     cover64_m11  = F.interpolate(covers01, (64,64), mode='area').mul(2).sub(1)
 
-    # match lensless
+    # Attraction to lensless (main objective)
     l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
 
-    # be different from cover (bounded & stable)
+    # Repulsion ONLY if mistakenly heading toward cover
     mse_to_cover = F.mse_loss(rev_secret_m11, cover64_m11)
-    l_sep = F.relu(margin - mse_to_cover)
+    l_sep = torch.where(
+        l_pos > mse_to_cover,
+        F.relu(margin - mse_to_cover),
+        torch.zeros_like(l_pos)
+    )
+
     return l_pos + w_neg * l_sep
