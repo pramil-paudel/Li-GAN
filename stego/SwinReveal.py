@@ -5,20 +5,14 @@ from typing import Tuple
 
 # --------------------- helpers ---------------------
 def window_partition(x, window_size: int):
-    """
-    x: (B, H, W, C)
-    return: (num_windows*B, window_size, window_size, C)
-    """
     B, H, W, C = x.shape
+    assert H % window_size == 0 and W % window_size == 0, \
+        f"H,W must be divisible by window_size. Got {(H,W)} with ws={window_size}"
     x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)
     x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size, window_size, C)
     return x
 
 def window_reverse(windows, window_size: int, H: int, W: int):
-    """
-    windows: (num_windows*B, window_size, window_size, C)
-    return: (B, H, W, C)
-    """
     B = int(windows.shape[0] / (H * W / window_size / window_size))
     x = windows.view(B, H // window_size, W // window_size, window_size, window_size, -1)
     x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(B, H, W, -1)
@@ -35,17 +29,15 @@ class MLP(nn.Module):
         self.drop = nn.Dropout(drop)
 
     def forward(self, x):
-        x = self.fc1(x)
-        x = self.act(x)
-        x = self.drop(x)
-        x = self.fc2(x)
-        x = self.drop(x)
+        x = self.fc1(x); x = self.act(x); x = self.drop(x)
+        x = self.fc2(x); x = self.drop(x)
         return x
 
 # --------------------- Window Attention ---------------------
 class WindowAttention(nn.Module):
     def __init__(self, dim, window_size: int, num_heads: int, qkv_bias=True, attn_drop=0.0, proj_drop=0.0):
         super().__init__()
+        assert dim % num_heads == 0, "dim must be divisible by num_heads"
         self.dim = dim
         self.window_size = window_size
         self.num_heads = num_heads
@@ -62,7 +54,7 @@ class WindowAttention(nn.Module):
         rel_coords[:, :, 0] += window_size - 1
         rel_coords[:, :, 1] += window_size - 1
         rel_coords[:, :, 0] *= 2 * window_size - 1
-        relative_position_index = rel_coords.sum(-1)  # N, N
+        relative_position_index = rel_coords.sum(-1).long()  # ensure long
         self.register_buffer("relative_position_index", relative_position_index)
 
         self.relative_position_bias_table = nn.Parameter(
@@ -83,14 +75,13 @@ class WindowAttention(nn.Module):
         """
         B_, N, C = x.shape
 
-        # qkv: (B_, N, 3, heads, head_dim) -> (3, B_, heads, N, head_dim)
         qkv = self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]  # (B_, heads, N, head_dim)
 
         q = q * self.scale
         attn = q @ k.transpose(-2, -1)  # (B_, heads, N, N)
 
-        # relative position bias: (1, heads, N, N)
+        # relative position bias
         bias = self.relative_position_bias_table[
             self.relative_position_index.view(-1)
         ].view(self.window_size * self.window_size,
@@ -101,7 +92,7 @@ class WindowAttention(nn.Module):
         if mask is not None:
             nW = mask.shape[0]
             attn = attn.view(B_ // nW, nW, self.num_heads, N, N)
-            attn = attn + mask.unsqueeze(0).unsqueeze(2)  # (B_//nW, nW, heads, N, N)
+            attn = attn + mask.unsqueeze(0).unsqueeze(2)
             attn = attn.view(-1, self.num_heads, N, N)
 
         attn = torch.softmax(attn, dim=-1)
@@ -119,6 +110,7 @@ class SwinBlock(nn.Module):
         super().__init__()
         H, W = input_resolution
         assert 0 <= shift_size < window_size
+        assert H % window_size == 0 and W % window_size == 0, "input_resolution must be divisible by window_size"
         self.dim = dim
         self.input_resolution = input_resolution
         self.window_size = window_size
@@ -132,7 +124,7 @@ class SwinBlock(nn.Module):
 
         # attention mask for SW-MSA
         if shift_size > 0:
-            img_mask = torch.zeros((1, H, W, 1))  # 1 H W 1
+            img_mask = torch.zeros((1, H, W, 1))
             h_slices = (slice(0, -window_size),
                         slice(-window_size, -shift_size),
                         slice(-shift_size, None))
@@ -165,10 +157,7 @@ class SwinBlock(nn.Module):
         x = x.view(B, H, W, C)
 
         # cyclic shift
-        if self.shift_size > 0:
-            shifted = torch.roll(x, shifts=(-self.shift_size, -self.shift_size), dims=(1, 2))
-        else:
-            shifted = x
+        shifted = torch.roll(x, shifts=(-self.shift_size, -self.shift_size), dims=(1, 2)) if self.shift_size > 0 else x
 
         # window partition
         x_windows = window_partition(shifted, self.window_size)  # (nW*B, ws, ws, C)
@@ -182,10 +171,7 @@ class SwinBlock(nn.Module):
         shifted_back = window_reverse(attn_windows, self.window_size, H, W)
 
         # reverse cyclic shift
-        if self.shift_size > 0:
-            x = torch.roll(shifted_back, shifts=(self.shift_size, self.shift_size), dims=(1, 2))
-        else:
-            x = shifted_back
+        x = torch.roll(shifted_back, shifts=(self.shift_size, self.shift_size), dims=(1, 2)) if self.shift_size > 0 else shifted_back
 
         x = x.view(B, H * W, C)
 
@@ -234,17 +220,14 @@ class PatchEmbed(nn.Module):
         return x, (H, W)
 
 class PatchUnembed(nn.Module):
-    def __init__(self, out_ch=96):
-        super().__init__()
-        self.out_ch = out_ch
-
     def forward(self, x, hw: Tuple[int, int]):  # x: (B, H*W, C)
         B, L, C = x.shape
         H, W = hw
+        assert L == H * W, "token count mismatch"
         x = x.view(B, H, W, C).permute(0, 3, 1, 2).contiguous()
         return x  # (B, C, H, W)
 
-# --------------------- RevealNet RSTB ---------------------
+# --------------------- RevealNet (Swin) ---------------------
 class RevealNet(nn.Module):
     """
     Input : (B,3,128,128) container
@@ -261,7 +244,7 @@ class RevealNet(nn.Module):
         super().__init__()
         self.unshuffle = nn.PixelUnshuffle(2)  # 128x128x3 -> 64x64x12
 
-        # simple fixed high-pass (Sobel+Lap) for extra cues
+        # fixed high-pass kernels (3 per channel)
         self.register_buffer(
             "hpf_k",
             torch.tensor(
@@ -272,18 +255,18 @@ class RevealNet(nn.Module):
             ).view(3,1,3,3)
         )
 
-        # channel fusion to 24 (12 unshuffled + 3 rgb64 + 9 hpf) -> we actually compute hpf per-channel
+        # 12 (unshuffle) + 3 (rgb64) + 9 (hpf) = 24 -> fuse conv keeps 24
         self.fuse_conv = nn.Conv2d(12+3+9, 24, 3, padding=1)
 
         # tokenization
         self.patch_embed = PatchEmbed(in_ch=24, embed_dim=embed_dim)
-        self.patch_unembed = PatchUnembed(out_ch=embed_dim)
+        self.patch_unembed = PatchUnembed()
 
         # RSTB stack at fixed 64x64
         self.rstb = RSTB(dim=embed_dim, input_resolution=(64,64), depth=depth,
                          num_heads=num_heads, window_size=window_size, mlp_ratio=mlp_ratio)
 
-        # recon head (conv -> conv)
+        # recon head
         self.head = nn.Sequential(
             nn.Conv2d(embed_dim, embed_dim, 3, padding=1),
             nn.GELU(),
@@ -293,17 +276,34 @@ class RevealNet(nn.Module):
         # shallow residual bypass from RGB↓2
         self.bypass = nn.Conv2d(3, out_ch, 1)
 
+        self.apply(self._init_weights)
+
+    @staticmethod
+    def _init_weights(m):
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.Linear):
+            nn.init.trunc_normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.LayerNorm):
+            nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
+
     def fixed_hpf(self, x):  # x: (B,3,128,128) -> (B,9,64,64)
-        # apply 3 fixed kernels per channel, then average-pool to 64
         outs = []
         for c in range(x.size(1)):
             outs.append(F.conv2d(x[:, c:c+1], self.hpf_k, padding=1))
-        hpf = torch.cat(outs, dim=1)           # (B, 9, 128, 128)
-        hpf = F.avg_pool2d(hpf, 2)             # (B, 9, 64, 64)
+        hpf = torch.cat(outs, dim=1)   # (B, 9, 128, 128)
+        hpf = F.avg_pool2d(hpf, 2)     # (B, 9, 64, 64)
         return hpf
 
     def forward(self, x):
-        # to 64x64 multi-cue
+        B, C, H, W = x.shape
+        assert (H, W) == (128, 128), f"Expected 128x128, got {(H,W)}"
+        assert C == 3, f"Expected 3 channels, got {C}"
+
         x_unsh  = self.unshuffle(x)            # (B,12,64,64)
         x_rgb64 = F.avg_pool2d(x, 2)           # (B,3,64,64)
         x_hpf   = self.fixed_hpf(x)            # (B,9,64,64)

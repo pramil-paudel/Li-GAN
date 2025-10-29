@@ -327,7 +327,8 @@ if __name__ == '__main__':
     #     num_blocks=6,  # depth — 6 or 8 is good
     #     max_residual=0.05  # keep distortion small (0.03–0.08)
     # ).to(device)
-    Rnet = RevealNet().to(device)
+    Rnet = RevealNet(embed_dim=96, depth=6, num_heads=6, window_size=8).to(device)
+    # Rnet = RevealNet().to(device)
 
     if retrain or opt.test == 'test':
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
