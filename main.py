@@ -320,7 +320,7 @@ if __name__ == '__main__':
         drop_path=0.05,
         use_film=True,
         pad=0
-    )
+    ).to(device)
     # Hnet = SwinHidingNetTwoInput(
     #     mid=96,  # good default
     #     patch_size=2,  # keep 2 for 128→64 tokens
