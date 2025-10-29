@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
+from typing import Tuple
 
 
 # =========================
@@ -269,7 +270,7 @@ class FiLM(nn.Module):
 
 
 # =========================
-#   SwinHidingNet6Ch
+#   SwinHidingNet6Ch (with sub-pixel residual head)
 # =========================
 class SwinHidingNet6Ch(nn.Module):
     """
@@ -280,8 +281,9 @@ class SwinHidingNet6Ch(nn.Module):
       container : [B, 3, 128, 128]
     Notes:
       - Uses real Swin attention (W-MSA/SW-MSA + relative bias)
-      - Default geometry: pad=0, patch_size=4 => token grid 32x32
-      - window size win=8 divides token grid cleanly
+      - Tokenization: patch_size=4 => token grid 32x32; win=8 divides token grid cleanly
+      - **Sub-pixel residual head**: information is written on the 64×64 lattice
+        and placed into 128×128 via PixelShuffle(2), aligning with RevealNet's PixelUnshuffle(2).
     """
     def __init__(
         self,
@@ -297,12 +299,14 @@ class SwinHidingNet6Ch(nn.Module):
         attn_drop=0.0,
         drop_path=0.05,
         use_film=True,
-        pad=0
+        pad=0,
+        res_scale=0.25,        # start 0.25–0.35; schedule toward 0.18–0.22
     ):
         super().__init__()
         self.pad = pad
         self.patch_size = patch_size
         self.use_film = use_film
+        self.res_scale = float(res_scale)
 
         # shallow encoders
         self.shallow_cover  = nn.Sequential(
@@ -343,12 +347,18 @@ class SwinHidingNet6Ch(nn.Module):
         self.norm = nn.LayerNorm(mid_channels)
         self.patch_unembed = PatchUnembedding()
 
-        # fusion & output head
+        # fusion (deep + shallow)
         self.fusion = nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1)
-        self.output = nn.Conv2d(mid_channels, out_channels, 3, padding=1)
+
+        # --- Sub-pixel residual head (writes on 64×64, then PixelShuffle → 128×128) ---
+        self.res_head64 = nn.Sequential(
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1), nn.GELU(),
+            nn.Conv2d(mid_channels, 12, 3, padding=1)  # 3 colors × 4 subpixels
+        )
+        self.ps = nn.PixelShuffle(2)  # (B,12,64,64) -> (B,3,128,128)
 
     def forward(self, cover_128, secret_64):
-        # upsample secret to 128
+        # upsample secret to 128 for shallow fusion ONLY (not for writing bandwidth)
         secret_128 = F.interpolate(secret_64, size=(cover_128.shape[2], cover_128.shape[3]),
                                    mode='bilinear', align_corners=False)
 
@@ -371,19 +381,24 @@ class SwinHidingNet6Ch(nn.Module):
             tokens, Ht, Wt = grp(tokens, Ht, Wt)
 
         tokens = self.norm(tokens)
-        deep_feat = self.patch_unembed(tokens, Ht, Wt)  # (B, mid, H(+2p)/ps, W(+2p)/ps) unpatched -> (B, mid, H+2p, W+2p)
+        deep_feat = self.patch_unembed(tokens, Ht, Wt)  # (B, mid, H+2p, W+2p)
 
         # resize safety (should match already)
         if deep_feat.shape[2:] != fused_shallow.shape[2:]:
             deep_feat = F.interpolate(deep_feat, size=fused_shallow.shape[2:], mode='bilinear', align_corners=False)
 
-        # fuse deep + shallow and predict container
+        # fuse deep + shallow
         fused = torch.cat([fused_shallow, deep_feat], dim=1)  # (B, 2*mid, H, W)
-        fused = self.fusion(fused)
-        out = self.output(fused)
+        fused = self.fusion(fused)                            # (B, mid, H, W)
+
+        # --- Sub-pixel residual placement ---
+        fused_64 = F.avg_pool2d(fused, 2)                       # (B, mid, 64, 64)
+        residual_64x4 = torch.tanh(self.res_head64(fused_64))   # (B, 12, 64, 64)
+        residual_128 = self.ps(residual_64x4) * self.res_scale  # (B, 3, 128, 128)
+
+        out = (cover_128 + residual_128).clamp(0.0, 1.0)
 
         # crop away pad (if any)
         if self.pad > 0:
             out = out[:, :, self.pad:-self.pad, self.pad:-self.pad]
-
         return out
