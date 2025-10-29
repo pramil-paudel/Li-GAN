@@ -163,7 +163,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     rev_partial = safe_partial_reconstruct(lenslessConverter, rev_secret).to(device)
     # Secret fidelity (center-focused)
     # loss_R = RevealLoss(factors=(0.7, 0.2, 0.1)).to(device)(lensless, rev_secret)
-    loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.2)
+    loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.1)
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
 
