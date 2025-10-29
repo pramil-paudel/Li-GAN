@@ -310,14 +310,14 @@ if __name__ == '__main__':
         mid_channels=96,
         out_channels=3,
         patch_size=4,
-        num_groups=5,  # outer depth
-        inner_layers=2,  # blocks per group
+        num_groups=3,  # ↓ from 5
+        inner_layers=2,
         win=8,
         num_heads=6,
         mlp_ratio=4.0,
         drop=0.0,
-        attn_drop=0.0,
-        drop_path=0.05,
+        attn_drop=0.10,  # ↑ regularization
+        drop_path=0.10,  # ↑ regularization
         use_film=True,
         pad=0
     ).to(device)
