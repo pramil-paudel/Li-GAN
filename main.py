@@ -143,7 +143,7 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
 
 def safe_partial_reconstruct(converter, x):
     if x.dim() == 3: x = x.unsqueeze(0)  # force (1,C,H,W)
-    return converter.partial_reconstruct_tensor_rev(x)
+    return converter.partial_reconstruct_tensor_rev_updated(x)
 
 
 # ============================ Core Forward ============================ #
