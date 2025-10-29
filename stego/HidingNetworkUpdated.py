@@ -303,7 +303,7 @@ class SwinHidingNet6Ch(nn.Module):
         self.pad = pad
         self.patch_size = patch_size
         self.use_film = use_film
-        self.res_scale = 0.10
+        self.res_scale = 0.30
 
         # shallow encoders
         self.shallow_cover  = nn.Sequential(
