@@ -286,88 +286,32 @@ def apply_low_pass_filter(psf_fft, image_size):
 
 import numpy as np
 
-def reconstruct_an_image_remove_checkerboard(image):
-    """
-    Input : HWC (128,128,3), uint8 or float [0,1]
-    Output: HWC uint8 (128,128,3)
-    Effects:
-      - Blurs ONLY the zero-padded border region (keeps 64x64 content intact)
-      - Applies a gentle frequency roll-off before iFFT to reduce ringing
-    """
-    # ---- input to float32 CHW [0,1] ----
-    img = np.array(image)
-    if img.ndim == 2:
-        img = np.stack([img]*3, axis=-1)
-    img = img.astype(np.float32)
-    if img.max() > 1.5:  # likely uint8
-        img *= (1.0 / 255.0)
+def reconstruct_an_image_remove_checker(image):
+    image = np.array(image)
+    # --- minimal change: use float32 for FFT math ---
+    image = image.transpose(2, 0, 1).astype(np.float32)   # was uint8
 
-    # CHW
-    img = img.transpose(2, 0, 1)  # (3,128,128)
-
-    H, W = img.shape[-2:]
-    assert (H, W) == (128, 128), f"Expected 128x128, got {(H,W)}"
-
-    # ---- A) Feather ONLY the padded border (detect zeros) ----
-    # border mask where the original is zero (typical after padding 64->128)
-    pad_mask = (np.sum(img, axis=0) == 0.0).astype(np.float32)  # (128,128), 1 for padded, 0 for content
-
-    if pad_mask.any():
-        # small 5x5 Gaussian kernel
-        k = np.array([[1, 4,  6,  4, 1],
-                      [4, 16, 24, 16, 4],
-                      [6, 24, 36, 24, 6],
-                      [4, 16, 24, 16, 4],
-                      [1, 4,  6,  4, 1]], dtype=np.float32)
-        k /= k.sum()
-
-        # reflect-pad and convolve each channel (light blur)
-        def blur2d(x):
-            xpad = np.pad(x, ((2,2),(2,2)), mode='reflect')
-            out = np.zeros_like(x)
-            for i in range(out.shape[0]):
-                for j in range(out.shape[1]):
-                    patch = xpad[i:i+5, j:j+5]
-                    out[i, j] = np.sum(patch * k)
-            return out
-
-        blurred = np.stack([blur2d(img[c]) for c in range(3)], axis=0)  # (3,128,128)
-
-        # feather only on padded region
-        pad_mask_3 = np.broadcast_to(pad_mask[None, ...], img.shape)  # (3,H,W)
-        img = img * (1.0 - pad_mask_3) + blurred * pad_mask_3
-
-    # ---- lensless deconvolution (Wiener-like) ----
     crop_img, crop_sensor, psf = create_mask_for_lensless()
     fullLength = numSensorPix + numScenePix - 1
 
     psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
 
+    # --- minimal change: epsilon in denom to avoid /0 ---
     lambda_snr = float(np.sqrt(std))
     eps = 1e-8
     denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
 
-    # forward FFT over spatial dims (1,2)
-    X = np.fft.fft2(img, s=[fullLength, fullLength], axes=[1, 2])
+    xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
 
-    # deconvolution
-    xhat_fft = (np.conjugate(psf_fft) * X) / denom  # (3,full,full)
-
-    # ---- B) gentle frequency roll-off (anti-ringing) ----
-    FH, FW = xhat_fft.shape[-2], xhat_fft.shape[-1]
-    fy = np.fft.fftfreq(FH)[:, None]  # column
-    fx = np.fft.fftfreq(FW)[None, :]  # row
+    # ✅ Minimal anti-checkerboard / anti-ringing filter (fast, no noticeable blur)
+    fy = np.fft.fftfreq(fullLength)[:, None]
+    fx = np.fft.fftfreq(fullLength)[None, :]
     freq_mag = np.sqrt(fx*fx + fy*fy)
-    # 0.35–0.5 is a good range; lower = stronger damping
-    rolloff = np.exp(- (freq_mag / 0.4)**4).astype(np.float32)
-    xhat_fft *= rolloff  # broadcast across channels
+    xhat_fft *= np.exp(- (freq_mag / 0.4)**4)  # Tweaked cutoff 0.4 → balanced (lower=stronger)
 
-    # inverse FFT and crop to scene
-    xhat = np.fft.ifft2(xhat_fft, axes=[1, 2]).real
-    xhat = np.fft.fftshift(xhat, axes=[1, 2])
-    xhat = crop_img(xhat)  # expected to crop back to (3,128,128) or scene size
+    xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
 
-    # ---- safe per-channel normalize to [0,1] ----
+    # --- minimal change: safe per-channel normalize ---
     all_zero = not np.any(xhat)
     if not all_zero:
         ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
@@ -377,9 +321,9 @@ def reconstruct_an_image_remove_checkerboard(image):
 
     xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
 
-    # ---- to uint8 HWC ----
-    out = (xhat * 255.0).clip(0, 255).astype(np.uint8).transpose(1, 2, 0)
-    return out
+    xhat = xhat * 255.0
+    xhat = xhat.transpose(1, 2, 0).astype(np.uint8)
+    return xhat
 
 
 def reconstruct_an_image(image):
@@ -834,7 +778,7 @@ def partial_reconstruct_tensor_rev_updated(rev_secret: torch.Tensor) -> torch.Te
             img128 = _pad_center_rgb_64_to_128(rgb64)         # (128,128,3) float [0,1]
 
             # Your recon expects HWC3 and already casts to float32, so pass float in [0,1]:
-            rec = reconstruct_an_image_remove_checkerboard(img128)                 # returns HWC (uint8 or float)
+            rec = reconstruct_an_image_remove_checker(img128)                 # returns HWC (uint8 or float)
 
             # Back to torch CHW [0,1]
             if rec.ndim == 2:
