@@ -303,6 +303,7 @@ class SwinHidingNet6Ch(nn.Module):
         self.pad = pad
         self.patch_size = patch_size
         self.use_film = use_film
+        self.res_scale = 0.10
 
         # shallow encoders
         self.shallow_cover  = nn.Sequential(
@@ -382,8 +383,18 @@ class SwinHidingNet6Ch(nn.Module):
         fused = self.fusion(fused)
         out = self.output(fused)
 
+        # fuse deep + shallow and predict container
+        fused = torch.cat([fused_shallow, deep_feat], dim=1)
+        fused = self.fusion(fused)
+
+        # OLD:
+        # out = self.output(fused)
+
+        # NEW: residual head (tanh cap) + skip from cover
+        residual = torch.tanh(self.output(fused)) * self.res_scale
+        out = (cover_128 + residual).clamp(0.0, 1.0)
+
         # crop away pad (if any)
         if self.pad > 0:
             out = out[:, :, self.pad:-self.pad, self.pad:-self.pad]
-
         return out
