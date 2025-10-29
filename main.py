@@ -156,8 +156,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # container = Hnet(x_lsb if stage_train else x_lsb.detach())
     container = Hnet(covers, secrets_64)
     # Cover fidelity (CombinedLoss)
-    loss_H = CombinedLoss(factors=(0.95, 0.05, 0.0)).to(device)(container, covers)
-
+    loss_H = CombinedLoss(factors=(0.8, 0.1, 0.1)).to(device)(container, covers)
     # Reveal secret
     rev_secret = Rnet(container)
 
@@ -311,15 +310,15 @@ if __name__ == '__main__':
         mid_channels=64,
         out_channels=3,
         patch_size=4,
-        num_groups=3,
+        num_groups=2,
         inner_layers=1,
-        win=8,
+        win=4,
         num_heads=4,
         mlp_ratio=4.0,
         drop=0.0,
-        attn_drop=0.12,
-        drop_path=0.12,
-        use_film=True,
+        attn_drop=0.15,
+        drop_path=0.15,
+        use_film=False,
         pad=0
     ).to(device)
 
