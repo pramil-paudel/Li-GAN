@@ -1,23 +1,20 @@
 # Author : Pramil Paudel
+# This project is an effective demonstration of covet communication with effective utilization of the lensless imaging system
 import os, re, time, socket, argparse, multiprocessing as mp
 import numpy as np
 import torch, torch.nn as nn, torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torchvision import datasets
-from torch.optim import Adam
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from tensorboardX import SummaryWriter
 import matplotlib
-
 from image_combiner import embed_lsb_2bits_batch
 from stego.HidingNetworkUpdated import SwinHidingNet6Ch
 from stego.custom_loss import CombinedLoss, RevealLoss, loss_R_collapse_resistant, loss_R_simple
+from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR, ReduceLROnPlateau
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
-# --- Project imports (same as your original logic) ---
-from stego.SwinHidingNetwork import SwinHidingNet
 from stego.SwinReveal import RevealNet as RevealNet
 from stego.Stego_Utlis import compute_metrics
 import lensless.lenslessConverter as lenslessConverter
@@ -84,6 +81,7 @@ def tfms():
     return transforms.Compose([transforms.Resize(size=processing_image_size), transforms.ToTensor()])
 
 
+# ============================ Load Data ============================ #
 def load_folders(root, bs, workers):
     def folder(p): return datasets.ImageFolder(p, tfms())
 
@@ -167,7 +165,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
 
-# ============================ Train / Eval Loops ============================ #
+# ============================ Steganographic Train Loops ============================ #
 def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
                 g_pack, optimizerH, optimizerR):
     train_cover, train_secret = loaders
@@ -233,6 +231,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     writer.add_scalar('train/sum_loss_avg', Sm.avg, epoch)
 
 
+# ============================ Evaluation Loop ============================ #
 def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer,
               g_pack, out_dir, epoch):
     cover_loader, secret_loader = loaders
@@ -360,7 +359,7 @@ if __name__ == '__main__':
     opt_H = torch.optim.AdamW(Hnet.parameters(), lr=1e-4, betas=(0.9, 0.99), weight_decay=1e-4)
     opt_R = torch.optim.AdamW(Rnet.parameters(), lr=1e-4, betas=(0.9, 0.99), weight_decay=1e-4)
     schedulerH = ReduceLROnPlateau(opt_H, mode='min', factor=0.2, patience=5, verbose=True)
-    schedulerR = ReduceLROnPlateau(opt_R, mode='min', factor=0.2, patience=8, verbose=True)
+    schedulerR = ReduceLROnPlateau(opt_R, mode='min', factor=0.2, patience=5, verbose=True)
 
     print_log(str(opt), logPath, debug=opt.debug)
     best_val = float('inf')
@@ -386,7 +385,6 @@ if __name__ == '__main__':
             schedulerR.step(val_R)
             torch.save(Hnet.state_dict(), os.path.join(out_ckpt, "netH.pth"))
             torch.save(Rnet.state_dict(), os.path.join(out_ckpt, "netR.pth"))
-
     # Final test
     eval_loop(
         'test',
