@@ -39,7 +39,7 @@ parser.add_argument('--remark', default='test')
 parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
 parser.add_argument('--hostname', default=socket.gethostname())
 parser.add_argument('--debug', type=bool, default=False)
-parser.add_argument('--beta', type=float, default=0.50)
+parser.add_argument('--beta', type=float, default=0.20)
 
 # ============================ Constants / Settings ============================ #
 processing_image_size = (128, 128)
@@ -75,8 +75,8 @@ def print_log(msg, path=None, console=True, debug=False):
 def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
-    # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
-    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
+    return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
+    # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
     # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
 
 
@@ -156,14 +156,14 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # container = Hnet(x_lsb if stage_train else x_lsb.detach())
     container = Hnet(covers, secrets_64)
     # Cover fidelity (CombinedLoss)
-    loss_H = CombinedLoss(factors=(1.0, 0.0, 0.0)).to(device)(container, covers)
+    loss_H = CombinedLoss(factors=(0.9, 0.05, 0.05)).to(device)(container, covers)
     # Reveal secret
     rev_secret = Rnet(container)
 
     rev_partial = safe_partial_reconstruct(lenslessConverter, rev_secret).to(device)
     # Secret fidelity (center-focused)
     # loss_R = RevealLoss(factors=(0.7, 0.2, 0.1)).to(device)(lensless, rev_secret)
-    loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.0)
+    loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.2)
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
 
@@ -307,17 +307,17 @@ if __name__ == '__main__':
     # Hnet = SwinHidingNet6Ch(mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
 
     Hnet = SwinHidingNet6Ch(
-        mid_channels=64,
+        mid_channels=80,
         out_channels=3,
         patch_size=4,
         num_groups=2,
-        inner_layers=1,
+        inner_layers=2,
         win=4,
         num_heads=4,
         mlp_ratio=4.0,
-        drop=0.0,
+        drop=0.05,
         attn_drop=0.15,
-        drop_path=0.15,
+        drop_path=0.2,
         use_film=False,
         pad=0
     ).to(device)

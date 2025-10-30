@@ -236,13 +236,8 @@ class RevealNet(nn.Module):
         super().__init__()
         self.scale_unsh = float(scale_unshuffle)
         self.scale_hpf = float(scale_hpf)
-        self.bypass = nn.Conv2d(3, out_ch, 1, bias=True)
-        with torch.no_grad():
-            self.bypass.weight.zero_()
-            for i in range(min(out_ch, 3)):
-                self.bypass.weight[i, i, 0, 0] = 1.0
-            self.bypass.bias.zero_()
-        self.unshuffle = nn.PixelUnshuffle(2)
+
+        self.unshuffle = nn.PixelUnshuffle(2)  # 128->64, 3->12
 
         # fixed high-pass kernels (3 per channel)
         self.register_buffer(
@@ -300,22 +295,21 @@ class RevealNet(nn.Module):
 
     def forward(self, x):
         B, C, H, W = x.shape
-        assert (H, W) == (128, 128) and C == 3, f"Expected (B,3,128,128), got {(C, H, W)}"
-        x_unsh = self.unshuffle(x)  # (B,12,64,64)
-        x_rgb64 = F.interpolate(x, size=(64, 64), mode='bicubic', align_corners=False)
-        x_hpf = self.fixed_hpf(x)
-        feat_in = torch.cat([self.scale_unsh * x_unsh,
-                             x_rgb64,
-                             self.scale_hpf * x_hpf], dim=1)
-        feat_in = self.fuse_conv(feat_in)
+        assert (H, W) == (128, 128) and C == 3, f"Expected (B,3,128,128), got {(C,H,W)}"
 
-        # 3) tokens -> transformer -> image
-        tokens, hw = self.patch_embed(feat_in)  # (B,4096,embed_dim), hw=(64,64)
-        tokens = self.rstb(tokens)  # (B,4096,embed_dim)
-        feat = self.patch_unembed(tokens, hw)  # (B,embed_dim,64,64)
+        x_unsh  = self.unshuffle(x)          # (B,12,64,64)
+        x_rgb64 = F.avg_pool2d(x, 2)         # (B,3,64,64)
+        x_hpf   = self.fixed_hpf(x)          # (B,9,64,64)
 
-        # 4) reconstruction with chroma baseline
-        delta = self.head(feat)  # (B,3,64,64)
-        baseline = self.bypass(x_rgb64)  # (B,3,64,64)
-        pred = torch.tanh(baseline + delta)  # [-1,1]
+        # ---- residual-aware scaling (no shape changes) ----
+        feat_in = torch.cat([self.scale_unsh * x_unsh, x_rgb64, self.scale_hpf * x_hpf], dim=1)  # (B,24,64,64)
+        feat_in = self.fuse_conv(feat_in)                    # (B,24,64,64)
+
+        tokens, hw = self.patch_embed(feat_in)               # (B,4096,embed_dim), hw=(64,64)
+        tokens = self.rstb(tokens)                           # (B,4096,embed_dim)
+        feat = self.patch_unembed(tokens, hw)                # (B,embed_dim,64,64)
+
+        delta = self.head(feat)                              # (B,3,64,64)
+        baseline = self.bypass(x_rgb64)                      # (B,3,64,64)
+        pred = torch.tanh(baseline + delta)                  # [-1,1]
         return pred
