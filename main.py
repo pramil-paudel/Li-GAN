@@ -214,13 +214,7 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
 
 def safe_partial_reconstruct(converter, x):
     if x.dim() == 3: x = x.unsqueeze(0)  # force (1,C,H,W)
-    return converter.partial_reconstruct_tensor_rev_updated(x)
-
-
-import torch
-import torch.nn.functional as F
-
-
+    return converter.partial_reconstruct_tensor_rev(x)
 def _resize_antialiased(x, size=(64, 64)):
     """Antialiased bicubic downsampling for smoother and colour-accurate resizing."""
     try:

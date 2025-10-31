@@ -540,7 +540,7 @@ def combined_denoise(image, gaussian_radius=1, bilateral_params=(2, 50, 50)):
 
 
 def smooth_image_gausian(image):
-    return image.filter(ImageFilter.GaussianBlur(radius=1))
+    return image.filter(ImageFilter.GaussianBlur(radius=2))
 
 
 def pad_64_to_128(image_64):
@@ -807,7 +807,7 @@ def partial_reconstruct_tensor_rev(input_tensor):
             # Apply reconstruction steps
             pil_img = Image.fromarray(img_np)
             pil_img = pad_64_to_128(pil_img)
-            # smoothed = smooth_image_gausian(pil_img)
+            smoothed = smooth_image_gausian(pil_img)
             rec_img = reconstruct_an_image(pil_img)
             # Back to tensor, normalized to [0, 1]
             rec_tensor = torch.from_numpy(rec_img.transpose(2, 0, 1).astype(np.float32)) / 255.0
