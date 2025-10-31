@@ -300,6 +300,8 @@ class RevealNet(nn.Module):
 
         self.apply(self._init_weights)
         self._init_bypass_identity()
+        for p in self.bypass.parameters():
+            p.requires_grad = False
 
     @staticmethod
     def _init_weights(m):
@@ -356,9 +358,8 @@ class RevealNet(nn.Module):
         delta = self.head(feat)                              # (B,3,64,64)
         baseline = self.bypass(x_rgb64)                      # (B,3,64,64)
 
-        # gate residual to avoid early tanh saturation
         gate = torch.clamp(self.res_gate, 0.0, 1.0)
-        pred = torch.tanh(baseline + gate * torch.tanh(delta))  # [-1,1]
+        pred = (baseline + gate * torch.tanh(delta)).clamp(-1.0, 1.0)
 
         if self.expose_aux:
             return pred, baseline, delta
