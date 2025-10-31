@@ -94,7 +94,6 @@ def tfms(train=True, img_size=128):
             interpolation=Image.Resampling.BICUBIC  # version-safe
         ),
         transforms.ToTensor(),
-        transforms.Normalize(mean=[0.5] * 3, std=[0.5] * 3)
     ])
 
 
