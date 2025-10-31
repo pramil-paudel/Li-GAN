@@ -391,13 +391,19 @@ class SwinHidingNet6Ch(nn.Module):
         fused = torch.cat([fused_shallow, deep_feat], dim=1)  # (B, 2*mid, H, W)
         fused = self.fusion(fused)                            # (B, mid, H, W)
 
+        # # --- Sub-pixel residual placement ---
+        # fused_64 = F.avg_pool2d(fused, 2)                       # (B, mid, 64, 64)
+        # residual_64x4 = torch.tanh(self.res_head64(fused_64))   # (B, 12, 64, 64)
+        # residual_128 = self.ps(residual_64x4) * self.res_scale  # (B, 3, 128, 128)
+
         # --- Sub-pixel residual placement ---
-        fused_64 = F.avg_pool2d(fused, 2)                       # (B, mid, 64, 64)
-        residual_64x4 = torch.tanh(self.res_head64(fused_64))   # (B, 12, 64, 64)
+        fused_64 = F.avg_pool2d(fused, 2)  # (B, mid, 64, 64)
+        residual_64x4 = self.res_head64(fused_64)  # (B, 12, 64, 64)
+        residual_64x4 = torch.tanh(residual_64x4)  # bound residual only
         residual_128 = self.ps(residual_64x4) * self.res_scale  # (B, 3, 128, 128)
 
-        out = torch.tanh(cover_128 + residual_128)
-
+        # Keep container in [-1,1] without saturating the cover pathway
+        out = (cover_128 + residual_128).clamp(-1.0, 1.0)
         # out = (cover_128 + residual_128).clamp(0.0, 1.0)
 
         # crop away pad (if any)
