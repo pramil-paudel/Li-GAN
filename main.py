@@ -101,7 +101,7 @@ class SharedIndexSampler(Sampler):
     def __len__(self): return self.length
 
 
-def tfms(img_size=128):
+def tfms(train=True, img_size=128):
     return transforms.Compose([
         transforms.Resize((img_size, img_size), interpolation=InterpolationMode.BICUBIC),
         transforms.ToTensor(),
