@@ -269,8 +269,8 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     x_lsb = embed_lsb_2bits_batch(covers, secrets_64)
 
     # 4) Generate container from Hiding Network
-    covers = covers.clamp(-1.0, 1.0)
-    secrets_64 = secrets_64.clamp(-1.0, 1.0)
+    # covers = covers.clamp(-1.0, 1.0)
+    # secrets_64 = secrets_64.clamp(-1.0, 1.0)
     container = Hnet(covers, secrets_64)
 
     # 5) Compute cover fidelity loss (weighted combination of pixel, SSIM, perceptual)
