@@ -45,7 +45,7 @@ parser.add_argument('--remark', default='test')
 parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
 parser.add_argument('--hostname', default=socket.gethostname())
 parser.add_argument('--debug', type=bool, default=False)
-parser.add_argument('--beta', type=float, default=0.50)
+parser.add_argument('--beta', type=float, default=0.20)
 
 # ============================ Constants / Settings ============================ #
 processing_image_size = (128, 128)
@@ -294,8 +294,12 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
 def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
                 g_pack, optimizerH, optimizerR):
     train_cover, train_secret = loaders
-    Hnet.train() if epoch < cut_off_epoch else Hnet.eval()
-    Rnet.train() if epoch < cut_off_epoch else Rnet.eval()
+    if epoch < cut_off_epoch:
+        Hnet.train()
+        Rnet.train()
+    else:
+        Hnet.eval()
+        Rnet.eval()
     if hasattr(Rnet, 'use_center_weight'): Rnet.use_center_weight = epoch < cut_off_epoch
 
     Hm, Rm, Sm = Avg(), Avg(), Avg()
@@ -360,7 +364,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
 def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer,
               g_pack, out_dir, epoch):
     cover_loader, secret_loader = loaders
-    Hnet.eval();
+    Hnet.eval()
     Rnet.eval()
     if hasattr(Rnet, 'use_center_weight'): Rnet.use_center_weight = True
 
