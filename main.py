@@ -1,17 +1,23 @@
 # Author : Pramil Paudel
 # This project is an effective demonstration of covet communication with effective utilization of the lensless imaging system
-import os, re, time, socket, argparse, multiprocessing as mp
-import numpy as np
-import torch, torch.nn as nn, torch.nn.functional as F
-from torch.utils.data import DataLoader
-from torchvision import datasets
-from torch.optim.lr_scheduler import ReduceLROnPlateau
-from tensorboardX import SummaryWriter
+import argparse
+import multiprocessing as mp
+import re
+import socket
+import time
+from PIL import Image
 import matplotlib
+import numpy as np
+import torch.nn as nn
+from tensorboardX import SummaryWriter
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.utils.data import Subset
+from torchvision import transforms
+from torchvision.transforms import InterpolationMode
+
 from image_combiner import embed_lsb_2bits_batch
 from stego.HidingNetworkUpdated import SwinHidingNet6Ch
-from stego.custom_loss import CombinedLoss, RevealLoss, loss_R_collapse_resistant, loss_R_simple
-from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR, ReduceLROnPlateau
+from stego.custom_loss import CombinedLoss, loss_R_simple
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -19,6 +25,9 @@ from stego.SwinReveal import RevealNet as RevealNet
 from stego.Stego_Utlis import compute_metrics
 import lensless.lenslessConverter as lenslessConverter
 import utils.transformed as transforms
+import os
+from torch.utils.data import DataLoader, Sampler
+from torchvision import datasets
 
 # ============================ Args (only used ones) ============================ #
 parser = argparse.ArgumentParser()
@@ -77,23 +86,101 @@ def get_device_and_root():
     # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
 
 
-def tfms():
-    return transforms.Compose([transforms.Resize(size=processing_image_size), transforms.ToTensor()])
+def tfms(train=True, img_size=128):
+    """Standard transform for cover and secret images (→ [-1, 1])"""
+    return transforms.Compose([
+        transforms.Resize(
+            (img_size, img_size),
+            interpolation=Image.Resampling.BICUBIC  # version-safe
+        ),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.5] * 3, std=[0.5] * 3)
+    ])
 
 
-# ============================ Load Data ============================ #
+class SharedIndexSampler(Sampler):
+    def __init__(self, length, shuffle):
+        self.length = length
+        self.shuffle = shuffle
+        self.generator = torch.Generator()
+
+    def set_epoch(self, epoch): self.generator.manual_seed(epoch)
+
+    def __iter__(self):
+        if self.shuffle:
+            return iter(torch.randperm(self.length, generator=self.generator).tolist())
+        return iter(range(self.length))
+
+    def __len__(self): return self.length
+
+
+def tfms(train=True, img_size=128):
+    return transforms.Compose([
+        transforms.Resize((img_size, img_size), interpolation=InterpolationMode.BICUBIC),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.5] * 3, std=[0.5] * 3)
+    ])
+
+
+def _paired_subsets(cov_ds, sec_ds):
+    """Truncate both datasets to the same smallest length to keep pairs aligned."""
+    min_len = min(len(cov_ds), len(sec_ds))
+    if len(cov_ds) != len(sec_ds):
+        print(f"[load_folders] Warning: cover/secret counts differ "
+              f"({len(cov_ds)} vs {len(sec_ds)}). Truncating to {min_len}.")
+    idx = list(range(min_len))
+    return Subset(cov_ds, idx), Subset(sec_ds, idx), min_len
+
+
 def load_folders(root, bs, workers):
-    def folder(p): return datasets.ImageFolder(p, tfms())
+    def folder(p, train): return datasets.ImageFolder(p, tfms(train=train))
 
-    mkdl = lambda p, sh, dl: DataLoader(folder(p), batch_size=bs, num_workers=workers,
-                                        pin_memory=True, shuffle=sh, drop_last=dl)
-    train_cover = mkdl(os.path.join(root, 'train_cover'), True, True)
-    train_secret = mkdl(os.path.join(root, 'train_secret'), True, True)
-    val_cover = mkdl(os.path.join(root, 'validation_cover'), False, False)
-    val_secret = mkdl(os.path.join(root, 'validation_secret'), False, False)
-    test_cover = mkdl(os.path.join(root, 'test_cover'), False, False)
-    test_secret = mkdl(os.path.join(root, 'test_secret'), False, False)
-    return train_cover, train_secret, val_cover, val_secret, test_cover, test_secret
+    def mkdl(ds, sampler, drop_last):
+        return DataLoader(ds, batch_size=bs, num_workers=workers, pin_memory=True,
+                          shuffle=False, sampler=sampler, drop_last=drop_last,
+                          persistent_workers=(workers > 0))
+
+    # ---- train ----
+    train_cov_ds = folder(os.path.join(root, 'train_cover'), train=True)
+    train_sec_ds = folder(os.path.join(root, 'train_secret'), train=True)
+    train_cov_ds, train_sec_ds, train_len = _paired_subsets(train_cov_ds, train_sec_ds)
+    train_sampler = SharedIndexSampler(train_len, shuffle=True)
+    train_cover_loader = mkdl(train_cov_ds, train_sampler, drop_last=True)
+    train_secret_loader = mkdl(train_sec_ds, train_sampler, drop_last=True)
+
+    # ---- validation ----
+    val_cov_ds = folder(os.path.join(root, 'validation_cover'), train=False)
+    val_sec_ds = folder(os.path.join(root, 'validation_secret'), train=False)
+    val_cov_ds, val_sec_ds, val_len = _paired_subsets(val_cov_ds, val_sec_ds)
+    val_sampler = SharedIndexSampler(val_len, shuffle=False)
+    val_cover_loader = mkdl(val_cov_ds, val_sampler, drop_last=False)
+    val_secret_loader = mkdl(val_sec_ds, val_sampler, drop_last=False)
+
+    # ---- test ----
+    test_cov_ds = folder(os.path.join(root, 'test_cover'), train=False)
+    test_sec_ds = folder(os.path.join(root, 'test_secret'), train=False)
+    test_cov_ds, test_sec_ds, test_len = _paired_subsets(test_cov_ds, test_sec_ds)
+    test_sampler = SharedIndexSampler(test_len, shuffle=False)
+    test_cover_loader = mkdl(test_cov_ds, test_sampler, drop_last=False)
+    test_secret_loader = mkdl(test_sec_ds, test_sampler, drop_last=False)
+
+    return (train_cover_loader, train_secret_loader,
+            val_cover_loader, val_secret_loader,
+            test_cover_loader, test_secret_loader)
+
+
+# def load_folders(root, bs, workers):
+#     def folder(p): return datasets.ImageFolder(p, tfms())
+#
+#     mkdl = lambda p, sh, dl: DataLoader(folder(p), batch_size=bs, num_workers=workers,
+#                                         pin_memory=True, shuffle=sh, drop_last=dl)
+#     train_cover = mkdl(os.path.join(root, 'train_cover'), True, True)
+#     train_secret = mkdl(os.path.join(root, 'train_secret'), True, True)
+#     val_cover = mkdl(os.path.join(root, 'validation_cover'), False, False)
+#     val_secret = mkdl(os.path.join(root, 'validation_secret'), False, False)
+#     test_cover = mkdl(os.path.join(root, 'test_cover'), False, False)
+#     test_secret = mkdl(os.path.join(root, 'test_secret'), False, False)
+#     return train_cover, train_secret, val_cover, val_secret, test_cover, test_secret
 
 
 def weights_init(m):
@@ -144,24 +231,62 @@ def safe_partial_reconstruct(converter, x):
     return converter.partial_reconstruct_tensor_rev_updated(x)
 
 
-# ============================ Core Forward ============================ #
-def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
-    # Resize secret to 64 and convert to lensless domain
-    secrets_64 = F.interpolate(secrets, size=secret_scene_processing_size, mode='bilinear', align_corners=False)
-    lensless = lenslessConverter.convert_into_lensless(secrets_64).to(covers.device)
-    # Hiding: concat cover + lensless secret
-    x_lsb = embed_lsb_2bits_batch(covers, secrets_64)
-    # container = Hnet(x_lsb if stage_train else x_lsb.detach())
-    container = Hnet(covers, secrets_64)
-    # Cover fidelity (CombinedLoss)
-    loss_H = CombinedLoss(factors=(0.9, 0.05, 0.05)).to(device)(container, covers)
-    # Reveal secret
-    rev_secret = Rnet(container)
+import torch
+import torch.nn.functional as F
 
+
+def _resize_antialiased(x, size=(64, 64)):
+    """Antialiased bicubic downsampling for smoother and colour-accurate resizing."""
+    try:
+        return F.interpolate(x, size=size, mode="bicubic", align_corners=False, antialias=True)
+    except TypeError:
+        # Fallback for older PyTorch versions without 'antialias' flag
+        return F.interpolate(x, size=size, mode="bicubic", align_corners=False)
+
+
+def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
+    """
+    Executes a forward pass through the Hiding (Hnet) and Reveal (Rnet) networks.
+
+    Steps:
+        1. Resize the secret image to match the reveal network input (default 64×64).
+        2. Convert the resized secret into the lensless (PSF) domain.
+        3. Embed the secret into the cover (diagnostic LSB embedding).
+        4. Generate the stego container via Hnet.
+        5. Compute cover fidelity loss.
+        6. Reconstruct the secret using Rnet and compute reveal loss.
+        7. Return all relevant tensors and losses for monitoring/training.
+    """
+
+    # 1) Resize secret to 64×64 using antialiased bicubic interpolation
+    secrets_64 = _resize_antialiased(secrets, size=secret_scene_processing_size)
+
+    # 2) Convert secret into lensless domain (no gradient propagation)
+    with torch.no_grad():
+        lensless = lenslessConverter.convert_into_lensless(secrets_64).to(covers.device)
+
+    # 3) Create diagnostic LSB embedding (not used directly in forward pass)
+    x_lsb = embed_lsb_2bits_batch(covers, secrets_64)
+
+    # 4) Generate container from Hiding Network
+    covers = covers.clamp(-1.0, 1.0)
+    secrets_64 = secrets_64.clamp(-1.0, 1.0)
+    container = Hnet(covers, secrets_64)
+
+    # 5) Compute cover fidelity loss (weighted combination of pixel, SSIM, perceptual)
+    loss_H = CombinedLoss(factors=(0.9, 0.05, 0.05)).to(device)(container, covers)
+
+    # 6) Reconstruct the hidden secret using the Reveal Network
+    rev_secret = Rnet(container)
+    if isinstance(rev_secret, tuple):
+        rev_secret = rev_secret[0]
+
+    # 7) Partial reconstruction for visualization (e.g., to verify decoding quality)
     rev_partial = safe_partial_reconstruct(lenslessConverter, rev_secret).to(device)
-    # Secret fidelity (center-focused)
-    # loss_R = RevealLoss(factors=(0.7, 0.2, 0.1)).to(device)(lensless, rev_secret)
+
+    # 8) Compute secret fidelity loss (e.g., MSE with small negative weight)
     loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.2)
+
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
 
