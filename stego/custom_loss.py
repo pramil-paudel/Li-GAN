@@ -50,6 +50,40 @@ class CombinedLoss(nn.Module):
                       self.factors[2] * ssim_loss)
         return total_loss
 
+class CombinedLossNew(nn.Module):
+    def __init__(self, factors=(0.9, 0.05, 0.05)):
+        """
+        factors: weights for (MSE, L1, SSIM)
+        Designed for images in [-1, 1]. If you use [0, 1], set data_range=1.0 below.
+        """
+        super().__init__()
+        self.mse = nn.MSELoss()
+        self.l1  = nn.L1Loss()
+        self.factors = factors
+
+    def forward(self, input_img, target_img):
+        # --- pixel losses on the raw tensors (no clamp) ---
+        mse  = self.mse(input_img, target_img)
+        l1   = self.l1(input_img, target_img)
+
+        # --- SSIM on a clamped copy with correct data_range ---
+        # assume tensors are in [-1,1] -> data_range = 2.0
+        inp = input_img.clamp(-1.0, 1.0)
+        tgt = target_img.clamp(-1.0, 1.0)
+
+        # If your ssim() accepts data_range, pass it; otherwise call as before.
+        try:
+            ssim_val = ssim(inp, tgt, data_range=2.0)  # returns ↑ better = closer to 1
+        except TypeError:
+            ssim_val = ssim(inp, tgt)  # fallback for older signature
+
+        ssim_loss = 1.0 - ssim_val
+
+        # --- weighted sum ---
+        w_mse, w_l1, w_ssim = self.factors
+        total = w_mse * mse + w_l1 * l1 + w_ssim * ssim_loss
+        return total
+
 class RevealLoss(nn.Module):
     """
     Lensless-friendly loss

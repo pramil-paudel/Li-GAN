@@ -16,7 +16,7 @@ from torchvision.transforms import InterpolationMode
 
 from image_combiner import embed_lsb_2bits_batch
 from stego.HidingNetworkUpdated import SwinHidingNet6Ch
-from stego.custom_loss import CombinedLoss, loss_R_simple
+from stego.custom_loss import CombinedLoss, loss_R_simple, CombinedLossNew
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -260,7 +260,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     container = Hnet(covers, secrets_64)
 
     # 5) Compute cover fidelity loss (weighted combination of pixel, SSIM, perceptual)
-    loss_H = CombinedLoss(factors=(0.9, 0.05, 0.05)).to(device)(container, covers)
+    loss_H = CombinedLossNew(factors=(0.9, 0.05, 0.05)).to(device)(container, covers)
 
     # 6) Reconstruct the hidden secret using the Reveal Network
     rev_secret = Rnet(container)
