@@ -5,14 +5,13 @@ import multiprocessing as mp
 import re
 import socket
 import time
-from PIL import Image
+
 import matplotlib
 import numpy as np
 import torch.nn as nn
 from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import Subset
-from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 
 from image_combiner import embed_lsb_2bits_batch
@@ -28,7 +27,8 @@ import utils.transformed as transforms
 import os
 from torch.utils.data import DataLoader, Sampler
 from torchvision import datasets
-
+from PIL import Image
+from torchvision import transforms
 # ============================ Args (only used ones) ============================ #
 parser = argparse.ArgumentParser()
 parser.add_argument('--dataset', default="test")
