@@ -85,18 +85,6 @@ def get_device_and_root():
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
     # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
 
-
-def tfms(train=True, img_size=128):
-    """Standard transform for cover and secret images (→ [-1, 1])"""
-    return transforms.Compose([
-        transforms.Resize(
-            (img_size, img_size),
-            interpolation=Image.Resampling.BICUBIC  # version-safe
-        ),
-        transforms.ToTensor(),
-    ])
-
-
 class SharedIndexSampler(Sampler):
     def __init__(self, length, shuffle):
         self.length = length
@@ -113,11 +101,10 @@ class SharedIndexSampler(Sampler):
     def __len__(self): return self.length
 
 
-def tfms(train=True, img_size=128):
+def tfms(img_size=128):
     return transforms.Compose([
         transforms.Resize((img_size, img_size), interpolation=InterpolationMode.BICUBIC),
         transforms.ToTensor(),
-        transforms.Normalize(mean=[0.5] * 3, std=[0.5] * 3)
     ])
 
 
