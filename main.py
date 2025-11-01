@@ -447,7 +447,7 @@ if __name__ == '__main__':
         drop=0.05,
         attn_drop=0.15,
         drop_path=0.2,
-        use_film=True,
+        use_film=False,
         pad=0
     ).to(device)
     Rnet = RevealNet(embed_dim=96, depth=6, num_heads=6, window_size=8).to(device)
