@@ -176,15 +176,13 @@ class SwinBlock(nn.Module):
 
 # --------------------- RSTB (stack of SwinBlocks) --------------------- #
 class RSTB(nn.Module):
-    def __init__(self, dim, input_resolution: Tuple[int, int],
-                 depth=6, num_heads=6, window_size=8,
-                 mlp_ratio=4.0, drop=0.0):
+    def __init__(self, dim, input_resolution: Tuple[int, int], depth=6, num_heads=6, window_size=8, mlp_ratio=4.0,
+                 drop=0.0):
         super().__init__()
         blocks = []
         for i in range(depth):
             shift = 0 if (i % 2 == 0) else window_size // 2
-            blocks.append(SwinBlock(dim, input_resolution, num_heads,
-                                    window_size, shift, mlp_ratio, drop))
+            blocks.append(SwinBlock(dim, input_resolution, num_heads, window_size, shift, mlp_ratio, drop))
         self.blocks = nn.ModuleList(blocks)
         self.conv_fuse = nn.Conv2d(dim, dim, 3, padding=1)
 
@@ -196,7 +194,7 @@ class RSTB(nn.Module):
             x = blk(x)
         feat = x.view(B, H, W, C).permute(0, 3, 1, 2).contiguous()
         feat = self.conv_fuse(feat).permute(0, 2, 3, 1).contiguous().view(B, H * W, C)
-        return residual + 0.8 * feat
+        return residual + feat
 
 
 # --------------------- Patch embed/unembed --------------------- #
