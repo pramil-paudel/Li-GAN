@@ -46,7 +46,7 @@ parser.add_argument('--remark', default='test')
 parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
 parser.add_argument('--hostname', default=socket.gethostname())
 parser.add_argument('--debug', type=bool, default=False)
-parser.add_argument('--beta', type=float, default=0.50)
+parser.add_argument('--beta', type=float, default=0.20)
 
 # ============================ Constants / Settings ============================ #
 processing_image_size = (128, 128)
@@ -414,7 +414,7 @@ if __name__ == '__main__':
      val_cover_loader, val_secret_loader,
      test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
     Hnet = SwinHidingNet6Ch(
-        mid_channels=96,
+        mid_channels=64,
         out_channels=3,
         patch_size=4,
         num_groups=2,
@@ -424,11 +424,11 @@ if __name__ == '__main__':
         mlp_ratio=4.0,
         drop=0.05,
         attn_drop=0.15,
-        drop_path=0.15,
+        drop_path=0.2,
         use_film=True,
         pad=0
     ).to(device)
-    Rnet = RevealNet(embed_dim=96, depth=8, num_heads=6, window_size=8).to(device)
+    Rnet = RevealNet(embed_dim=96, depth=4, num_heads=6, window_size=8).to(device)
     if retrain or opt.test == 'test':
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
                                         map_location='cpu'))
