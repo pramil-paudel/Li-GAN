@@ -275,67 +275,89 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
 
 
 # ============================ Steganographic Train Loops ============================ #
+# ============================ Steganographic Train Loops ============================ #
 def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
                 g_pack, optimizerH, optimizerR):
+    """
+    One training epoch with epoch-wise re-pairing:
+      - Re-seeds the shared sampler so cover/secret get a fresh, aligned permutation.
+      - Stage 1 (epoch < cut_off_epoch): joint optimization of Hnet and Rnet.
+      - Validation/test loaders remain deterministic (no reshuffle).
+    """
     train_cover, train_secret = loaders
+
+    # --- epoch-wise re-pairing (CRITICAL) ---
+    # Both train loaders use the same SharedIndexSampler instance.
+    # Calling set_epoch() here produces a fresh (but aligned) random order each epoch.
+    if hasattr(train_cover.sampler, "set_epoch"):
+        train_cover.sampler.set_epoch(epoch)
+    if hasattr(train_secret.sampler, "set_epoch"):
+        train_secret.sampler.set_epoch(epoch)
+
+    # --- train/eval modes by stage ---
     if epoch < cut_off_epoch:
         Hnet.train()
         Rnet.train()
     else:
         Hnet.eval()
         Rnet.eval()
-    if hasattr(Rnet, 'use_center_weight'): Rnet.use_center_weight = epoch < cut_off_epoch
+
+    # Some RevealNet variants expose a center-weight switch; keep consistent with stage.
+    if hasattr(Rnet, 'use_center_weight'):
+        Rnet.use_center_weight = (epoch < cut_off_epoch)
 
     Hm, Rm, Sm = Avg(), Avg(), Avg()
-    # model_G, model_D, opt_G, opt_D, scheduler_G, scheduler_D, losses, iter_losses = g_pack
 
     for i, (cb, sb) in enumerate(zip(train_cover, train_secret)):
-        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
-        secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
+        # Datasets may return (img, label); we only need the tensor.
+        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
+        secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
-        if epoch < cut_off_epoch:  # Stage 1: train H & R jointly
+        if epoch < cut_off_epoch:
+            # ---- Joint optimization (H & R) ----
             Hnet.zero_grad(set_to_none=True)
             Rnet.zero_grad(set_to_none=True)
+
             container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
-                Hnet, Rnet, covers, secrets, device, True
+                Hnet, Rnet, covers, secrets, device, stage_train=True
             )
+
             Hm.update(loss_H.item(), covers.size(0))
             Rm.update(loss_R.item(), covers.size(0))
-            # total = loss_H + opt.beta * (loss_R / (Rm.avg + 1e-6))  # normalized R-term
+
             total = loss_H + opt.beta * loss_R
             total.backward()
+
+            # Optional but usually helpful for stability with deeper RSTB:
+            # torch.nn.utils.clip_grad_norm_(Hnet.parameters(), 1.0)
+            # torch.nn.utils.clip_grad_norm_(Rnet.parameters(), 1.0)
+
             optimizerH.step()
             optimizerR.step()
-            Sm.update((loss_H.item() + loss_R.item()), covers.size(0))
 
-            def grad_sum(m):
+            Sm.update(loss_H.item() + loss_R.item(), covers.size(0))
+
+            # --- lightweight gradient diagnostics (kept; useful to detect collapse) ---
+            def _grad_sum(m):
                 s = 0.0
                 for p in m.parameters():
                     if p.grad is not None:
                         s += p.grad.abs().sum().item()
                 return s
+            print('H grad sum:', _grad_sum(Hnet))
+            print('R grad sum:', _grad_sum(Rnet))
 
-            print('H grad sum:', grad_sum(Hnet))
-            print('R grad sum:', grad_sum(Rnet))
-
-            # quick qualitative dump every 5 epochs on first batch
-            if epoch % 1 == 0 and i == 0:
+            # --- quick qualitative dump on first batch of each epoch ---
+            if i == 0:
                 with torch.no_grad():
-                    met = compute_metrics(torch.clamp(covers, 0, 1), torch.clamp(container.detach(), 0, 1))
+                    met = compute_metrics(torch.clamp(covers, 0, 1),
+                                          torch.clamp(container.detach(), 0, 1))
                 plot_grid_triplet(
-                    cover=covers, int_cont=int_cont, cont=container.detach(), secret_lensless=lensless,
-                    rec_secret=rev_secret, partial_rec=rev_partial,
+                    cover=covers, int_cont=int_cont, cont=container.detach(),
+                    secret_lensless=lensless, rec_secret=rev_secret, partial_rec=rev_partial,
                     save_path=f"{opt.outPics}/train_epoch_{epoch}_{i}.png",
                     metrics=met, n=min(5, covers.size(0))
                 )
-        # else:  # Stage 2: GAN polish (H/R fixed for fwd only)
-        #     with torch.no_grad():
-        #         container, _, rev_secret, rev_partial, _, _ = forward_h_r(Hnet, Rnet, covers, secrets, device, False)
-        #     model_G, model_D, G_loss, D_loss = G_trainer.generator_network_train(
-        #         model_G, model_D, opt_G, opt_D, scheduler_G, scheduler_D,
-        #         covers.float(), container.float(), rev_secret.float(), rev_partial.float(),
-        #         secrets.float(), epoch, i, device, opt.outPics
-        #     )
 
     msg = f"[Epoch {epoch}] H: {Hm.avg:.4f} | R: {Rm.avg:.4f} | Sum: {Sm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
@@ -414,7 +436,7 @@ if __name__ == '__main__':
      val_cover_loader, val_secret_loader,
      test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
     Hnet = SwinHidingNet6Ch(
-        mid_channels=64,
+        mid_channels=80,
         out_channels=3,
         patch_size=4,
         num_groups=2,
@@ -428,7 +450,7 @@ if __name__ == '__main__':
         use_film=True,
         pad=0
     ).to(device)
-    Rnet = RevealNet(embed_dim=96, depth=4, num_heads=6, window_size=8).to(device)
+    Rnet = RevealNet(embed_dim=96, depth=6, num_heads=6, window_size=8).to(device)
     if retrain or opt.test == 'test':
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
                                         map_location='cpu'))
