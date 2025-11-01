@@ -82,9 +82,10 @@ def print_log(msg, path=None, console=True, debug=False):
 def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
-    return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
-    # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
+    # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
+    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
     # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
+
 
 class SharedIndexSampler(Sampler):
     def __init__(self, length, shuffle):
@@ -216,6 +217,8 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
 def safe_partial_reconstruct(converter, x):
     if x.dim() == 3: x = x.unsqueeze(0)  # force (1,C,H,W)
     return converter.partial_reconstruct_tensor_rev(x)
+
+
 def _resize_antialiased(x, size=(64, 64)):
     """Antialiased bicubic downsampling for smoother and colour-accurate resizing."""
     try:
@@ -410,13 +413,8 @@ if __name__ == '__main__':
     (train_cover_loader, train_secret_loader,
      val_cover_loader, val_secret_loader,
      test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
-
-    # Models
-    # Hnet = SwinHidingNet(in_channels=3, mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
-    # Hnet = SwinHidingNet6Ch(mid_channels=96, out_channels=3, patch_size=2, num_blocks=10).to(device)
-
     Hnet = SwinHidingNet6Ch(
-        mid_channels=80,
+        mid_channels=96,
         out_channels=3,
         patch_size=4,
         num_groups=2,
@@ -426,20 +424,11 @@ if __name__ == '__main__':
         mlp_ratio=4.0,
         drop=0.05,
         attn_drop=0.15,
-        drop_path=0.2,
-        use_film=False,
+        drop_path=0.15,
+        use_film=True,
         pad=0
     ).to(device)
-
-    # Hnet = SwinHidingNetTwoInput(
-    #     mid=96,  # good default
-    #     patch_size=2,  # keep 2 for 128→64 tokens
-    #     num_blocks=6,  # depth — 6 or 8 is good
-    #     max_residual=0.05  # keep distortion small (0.03–0.08)
-    # ).to(device)
-    Rnet = RevealNet(embed_dim=96, depth=6, num_heads=6, window_size=8).to(device)
-    # Rnet = RevealNet().to(device)
-
+    Rnet = RevealNet(embed_dim=96, depth=8, num_heads=6, window_size=8).to(device)
     if retrain or opt.test == 'test':
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
                                         map_location='cpu'))
