@@ -466,6 +466,127 @@ def reconstruct_an_image_fixed(image, sigma=100, lambda_scale=1):
     return xhat
 
 
+from PIL import Image
+
+def partial_reconstruct_tensor_rev_V4(input_tensor):
+    """
+    V4: float32-safe path with range fix for Rnet outputs.
+    - Maps [-1,1] -> [0,1] once at the start.
+    - Pads 64->128 and runs FFT recon entirely in float32.
+    - Applies your original normalization + fftshift.
+    - Converts to uint8 only at the very end (for visualization/return).
+
+    Expects: input_tensor (B, C=3, 64, 64), from Rnet.
+    Returns: (B, C=3, 128, 128) in [0,1] as torch.float32.
+    """
+    outs = []
+    eps = 1e-8
+    with torch.no_grad():
+        for img_tensor in input_tensor:
+            # ---- Range fix: [-1,1] -> [0,1] (stay float32) ----
+            img01 = img_tensor.clamp(-1.0, 1.0).mul(0.5).add(0.5)        # [0,1], CHW
+            img_hwc = img01.detach().cpu().float().numpy().transpose(1, 2, 0)  # HWC float32
+
+            # ---- Pad 64 -> 128 (centered), keep float32 ----
+            assert img_hwc.shape[:2] == (64, 64), "Input must be 64×64."
+            padded = np.zeros((128, 128, img_hwc.shape[2]), dtype=np.float32)
+            h_offset = w_offset = 32
+            padded[h_offset:h_offset+64, w_offset:w_offset+64, :] = img_hwc
+
+            # ---- Reconstruction math (your logic, inlined, kept float32) ----
+            img_f = padded.transpose(2, 0, 1).astype(np.float32)  # C,H,W in [0,1]
+
+            crop_img, crop_sensor, psf = create_mask_for_lensless()
+            fullLength = numSensorPix + numScenePix - 1
+
+            psf_fft = np.fft.fft2(psf.astype(np.float32), s=[fullLength, fullLength])
+
+            lambda_snr = float(np.sqrt(std))
+            denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
+
+            xhat_fft = (np.conjugate(psf_fft) *
+                        np.fft.fft2(img_f, s=[fullLength, fullLength], axes=[1, 2])) / denom
+            xhat = np.fft.ifft2(xhat_fft, axes=[1, 2]).real
+            xhat = np.fft.fftshift(xhat, axes=[1, 2])  # preserve your original shift
+            xhat = crop_img(xhat)
+
+            # ---- Per-channel normalize to [0,1] (your logic) ----
+            if np.any(xhat):
+                ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
+                ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
+                span = np.maximum(ch_max - ch_min, eps)
+                xhat = (xhat - ch_min) / span
+
+            xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
+
+            # ---- Only now convert for return: [0,1] torch float ----
+            rec_chw01 = torch.from_numpy(xhat.transpose(1, 2, 0)).permute(2, 0, 1).contiguous().float()
+            rec_chw01 = rec_chw01.clamp(0.0, 1.0)
+            outs.append(rec_chw01)
+
+    return torch.stack(outs)
+
+
+def partial_reconstruct_tensor_rev_v3(input_tensor):
+    """
+    Combined version with range fix for Rnet outputs:
+      - Map [-1,1] → [0,1] before any uint8 conversion.
+      - Then keep your original pad → FFT recon → normalize → uint8 → tensor flow.
+    """
+    image_array = []
+    with torch.no_grad():
+        for img_tensor in input_tensor:
+            # ---- range fix for Rnet outputs ([-1,1] -> [0,1]) ----
+            img01 = img_tensor.clamp(-1.0, 1.0).mul(0.5).add(0.5)  # now in [0,1]
+
+            # ---- to uint8 HWC (as before) ----
+            img_np = (img01.cpu().numpy().transpose(1, 2, 0) * 255.0)
+            img_np = np.clip(img_np, 0, 255).astype(np.uint8)
+
+            # ---- pad 64 -> 128 (centered), same as pad_64_to_128 ----
+            assert img_np.shape[:2] == (64, 64), "Input must be 64×64."
+            padded = np.zeros((128, 128, 3), dtype=np.uint8)
+            h_offset = w_offset = 32
+            padded[h_offset:h_offset+64, w_offset:w_offset+64] = img_np
+
+            # optional PIL hop (to mirror your original flow)
+            pil_img = Image.fromarray(padded, 'RGB')
+            image = np.array(pil_img)
+
+            # ---- reconstruct_an_image (inlined; unchanged logic) ----
+            img_f = image.transpose(2, 0, 1).astype(np.float32)   # C,H,W
+
+            crop_img, crop_sensor, psf = create_mask_for_lensless()
+            fullLength = numSensorPix + numScenePix - 1
+
+            psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
+
+            lambda_snr = float(np.sqrt(std))
+            eps = 1e-8
+            denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
+
+            xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(img_f, s=[fullLength, fullLength], axes=[1, 2])) / denom
+            xhat = np.fft.ifft2(xhat_fft, axes=[1, 2]).real
+            xhat = np.fft.fftshift(xhat, axes=[1, 2])  # keep as in your original
+            xhat = crop_img(xhat)
+
+            all_zero = not np.any(xhat)
+            if not all_zero:
+                ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
+                ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
+                span = np.maximum(ch_max - ch_min, eps)
+                xhat = (xhat - ch_min) / span
+
+            xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
+            xhat = (xhat * 255.0).transpose(1, 2, 0).astype(np.uint8)
+
+            # ---- back to torch CHW in [0,1] (as before) ----
+            rec_tensor = torch.from_numpy(xhat.transpose(2, 0, 1).astype(np.float32)) / 255.0
+            rec_tensor = rec_tensor.clamp(0.0, 1.0)
+            image_array.append(rec_tensor)
+
+    return torch.stack(image_array)
+
 def reconstruct_individual_image_tensor(image):
     with torch.no_grad():
         data = image.numpy()

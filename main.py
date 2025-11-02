@@ -34,11 +34,11 @@ import lensless.lenslessConverter as lenslessConverter
 parser = argparse.ArgumentParser()
 parser.add_argument('--dataset', default="test")
 parser.add_argument('--workers', type=int, default=0)
-parser.add_argument('--batchSize', type=int, default=4)
-parser.add_argument('--niter', type=int, default=10)
+parser.add_argument('--batchSize', type=int, default=20)
+parser.add_argument('--niter', type=int, default=2)
 parser.add_argument('--lr', type=float, default=1e-4)
 parser.add_argument('--ngpu', type=int, default=1)
-parser.add_argument('--outPics', default='./training/')
+parser.add_argument('--outPics', default='./output/int_output/')
 parser.add_argument('--outckpts', default='./training/')
 parser.add_argument('--outlogs', default='./training/')
 parser.add_argument('--remark', default='test')
@@ -47,11 +47,11 @@ parser.add_argument('--hostname', default=socket.gethostname())
 parser.add_argument('--debug', type=bool, default=False)
 parser.add_argument('--beta', type=float, default=0.20)
 # =========================== GAN Iteration =======================
-parser.add_argument('--gan_niter', type=int, default=10, help='GAN phase epochs (0 = skip)')
+parser.add_argument('--gan_niter', type=int, default=200, help='GAN phase epochs (0 = skip)')
 parser.add_argument('--gan_lr', type=float, default=1e-4)
 parser.add_argument('--gan_lambda_l1', type=float, default=50.0, help='L1 weight for G')
 parser.add_argument('--gan_perm_seed', type=int, default=123, help='seed for swapped pairing')
-parser.add_argument('--gan_outdir', default='gan_outputs', help='where GAN grids are saved')
+parser.add_argument('--gan_outdir', default='output/final_output', help='where GAN grids are saved')
 
 # ============================ Constants / Settings ============================ #
 processing_image_size = (128, 128)
@@ -196,9 +196,9 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
     plt.close(fig)
 
 
-def plot_grid_gan(cover, cont, secret_lensless, rev_secret, gan_out, save_path, n=6):
-    titles = ["Cover", "Container", "Lensless Target", "Rnet Output", "GAN Output", "GAN-Rnet Δ"]
-    stacks = [cover, cont, secret_lensless, rev_secret, gan_out, gan_out - rev_secret]
+def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=6):
+    titles = ["Cover", "Container", "Clean Secret Target", "Rnet Partial", "GAN Output", "GAN-Partial Δ"]
+    stacks = [cover, cont, secret_clean, rev_partial, gan_out, gan_out - rev_partial]
     r = len(stacks); n = min(n, cover.size(0))
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
     for i in range(r):
@@ -254,7 +254,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
         rev_secret = rev_secret[0]
 
     # 7) Partial reconstruction for visualization
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev(rev_secret).to(device)
+    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V4(rev_secret).to(device)
 
     # 8) Secret fidelity loss
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
@@ -370,6 +370,10 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
 
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
                     device, opt, logPath, writer):
+    """Train the post-phase GAN: G maps Rnet partial recon → clean secret.
+    D discriminates real clean secret vs. G(rev_partial).
+    H/R stay frozen in eval mode.
+    """
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
 
     bce = nn.BCEWithLogitsLoss()
@@ -382,15 +386,21 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         with torch.no_grad():
-            container, _, _, rev_secret, _, _, lensless = forward_h_r(
+            # get partial recon from Rnet; use *clean* secret as target
+            container, _, _, rev_secret, rev_partial, _, _ = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, stage_train=False
             )
+
+        # size-match GT secret to partial recon
+        secret_target = secrets
+        if secret_target.shape[-2:] != rev_partial.shape[-2:]:
+            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
 
         # ----- D step -----
         optD.zero_grad(set_to_none=True)
         with torch.no_grad():
-            fake = G(rev_secret.detach())
-        pred_real = D(lensless)
+            fake = G(rev_partial.detach())
+        pred_real = D(secret_target)
         pred_fake = D(fake)
         d_real = bce(pred_real, torch.ones_like(pred_real))
         d_fake = bce(pred_fake, torch.zeros_like(pred_fake))
@@ -399,10 +409,10 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
 
         # ----- G step -----
         optG.zero_grad(set_to_none=True)
-        fake = G(rev_secret)
+        fake = G(rev_partial)
         pred_fake = D(fake)
         adv = bce(pred_fake, torch.ones_like(pred_fake))
-        rec = l1(fake, lensless)
+        rec = l1(fake, secret_target)
         loss_G = adv + opt.gan_lambda_l1 * rec
         loss_G.backward(); optG.step()
 
@@ -422,12 +432,15 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
         sb = next(iter(secret_loader))
         covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
-        container, _, _, rev_secret, _, _, lensless = forward_h_r(
+        container, _, _, rev_secret, rev_partial, _, _ = forward_h_r(
             Hnet, Rnet, covers, secrets, device, stage_train=False
         )
-        gan_out = G(rev_secret)
+        secret_target = secrets
+        if secret_target.shape[-2:] != rev_partial.shape[-2:]:
+            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
+        gan_out = G(rev_partial)
         save_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_b0.png")
-        plot_grid_gan(covers, container.detach(), lensless, rev_secret, gan_out, save_path, n=min(5, covers.size(0)))
+        plot_grid_gan(covers, container.detach(), secret_target, rev_partial, gan_out, save_path, n=min(5, covers.size(0)))
         print_log(f"[GAN {kind}] wrote {save_path}", logPath, debug=False)
 
 # ============================ Main ============================ #
