@@ -337,27 +337,27 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
 
             Sm.update(loss_H.item() + loss_R.item(), covers.size(0))
 
-            # --- lightweight gradient diagnostics (kept; useful to detect collapse) ---
-            def _grad_sum(m):
-                s = 0.0
-                for p in m.parameters():
-                    if p.grad is not None:
-                        s += p.grad.abs().sum().item()
-                return s
-            print('H grad sum:', _grad_sum(Hnet))
-            print('R grad sum:', _grad_sum(Rnet))
-
-            # --- quick qualitative dump on first batch of each epoch ---
-            if i == 0:
-                with torch.no_grad():
-                    met = compute_metrics(torch.clamp(covers, 0, 1),
-                                          torch.clamp(container.detach(), 0, 1))
-                plot_grid_triplet(
-                    cover=covers, int_cont=int_cont, cont=container.detach(),
-                    secret_lensless=lensless, rec_secret=rev_secret, partial_rec=rev_partial,
-                    save_path=f"{opt.outPics}/train_epoch_{epoch}_{i}.png",
-                    metrics=met, n=min(5, covers.size(0))
-                )
+            # # --- lightweight gradient diagnostics (kept; useful to detect collapse) ---
+            # def _grad_sum(m):
+            #     s = 0.0
+            #     for p in m.parameters():
+            #         if p.grad is not None:
+            #             s += p.grad.abs().sum().item()
+            #     return s
+            # print('H grad sum:', _grad_sum(Hnet))
+            # print('R grad sum:', _grad_sum(Rnet))
+            #
+            # # --- quick qualitative dump on first batch of each epoch ---
+            # if i == 0:
+            #     with torch.no_grad():
+            #         met = compute_metrics(torch.clamp(covers, 0, 1),
+            #                               torch.clamp(container.detach(), 0, 1))
+            #     plot_grid_triplet(
+            #         cover=covers, int_cont=int_cont, cont=container.detach(),
+            #         secret_lensless=lensless, rec_secret=rev_secret, partial_rec=rev_partial,
+            #         save_path=f"{opt.outPics}/train_epoch_{epoch}_{i}.png",
+            #         metrics=met, n=min(5, covers.size(0))
+            #     )
 
     msg = f"[Epoch {epoch}] H: {Hm.avg:.4f} | R: {Rm.avg:.4f} | Sum: {Sm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
@@ -369,32 +369,57 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
 # ============================ Evaluation Loop ============================ #
 def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer,
               g_pack, out_dir, epoch):
+    """
+    Evaluation loop (validation/test).
+    - Runs Hnet/Rnet in eval mode.
+    - Aggregates H (cover fidelity) and R (reveal) losses.
+    - On the first batch, saves a qualitative grid to opt.outPics for visual tracking.
+    """
     cover_loader, secret_loader = loaders
     Hnet.eval()
     Rnet.eval()
-    if hasattr(Rnet, 'use_center_weight'): Rnet.use_center_weight = True
+    if hasattr(Rnet, 'use_center_weight'):
+        Rnet.use_center_weight = True
 
     Hm, Rm = Avg(), Avg()
-    # model_G, model_D = g_pack[0], g_pack[1]
 
     with torch.no_grad():
         for i, (cb, sb) in enumerate(zip(cover_loader, secret_loader)):
-            covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
+            # Some datasets return (img, label); we only need the tensor.
+            covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
             secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
-            container, int_cont, loss_H, rev_secret, rev_partial, loss_R, _ = forward_h_r(
+
+            # Forward pass (stage_train=False)
+            container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, False
             )
+
+            # Accumulate losses
             Hm.update(loss_H.item(), covers.size(0))
             Rm.update(loss_R.item(), covers.size(0))
-            #
-            # G_tester.test_step(
-            #     model_G=model_G, model_D=model_D,
-            #     cover_images=covers.float(), container_images=container.float(),
-            #     secret_input=rev_partial.float(), gt_secret=secrets.float(),
-            #     batch=i, batch_size=covers.size(0), RESULTS_DIR=out_dir,
-            #     device=device, epoch=epoch, isValidation=(kind == 'val')
-            # )
 
+            # --- Qualitative grid: only once per eval call (first batch) ---
+            if i == 0:
+                try:
+                    met = compute_metrics(torch.clamp(covers, 0, 1),
+                                          torch.clamp(container.detach(), 0, 1))
+                except Exception:
+                    met = None  # keep going even if metric computation fails
+
+                save_path = f"{opt.outPics}/{kind}_epoch_{epoch}_b0.png"
+                plot_grid_triplet(
+                    cover=covers,
+                    int_cont=int_cont,
+                    cont=container.detach(),
+                    secret_lensless=lensless,      # true lensless target for reference
+                    rec_secret=rev_secret,
+                    partial_rec=rev_partial,
+                    save_path=save_path,
+                    metrics=met,
+                    n=min(5, covers.size(0))
+                )
+
+    # Report
     norm_R = Rm.avg / (Rm.avg + 1e-6) * Hm.avg
     total = Hm.avg + opt.beta * norm_R
     msg = (f"{kind.title()} Epoch {epoch}: H={Hm.avg:.6f} R={Rm.avg:.6f} "
@@ -404,6 +429,7 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer,
     writer.add_scalar(f'{kind}/R_loss_avg', Rm.avg, epoch)
     writer.add_scalar(f'{kind}/sum_loss_avg', total, epoch)
     return total, Rm.avg
+
 
 
 # ============================ Main ============================ #
