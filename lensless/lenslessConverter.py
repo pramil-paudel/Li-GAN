@@ -398,3 +398,100 @@ def partial_reconstruct_tensor_rev_V5(rev_partial_batch: torch.Tensor,
             outs.append(rec_chw01)
 
     return torch.stack(outs)
+
+import numpy as np
+import torch
+from typing import Optional
+
+def partial_reconstruct_tensor_rev_V6(
+    rev_partial_batch: torch.Tensor,
+    *,
+    checker_suppress: float = 0.7,   # 0..1, how much of the π,π component to remove
+    taper_strength: float = 0.10,    # 0..1, 0=no taper, 0.1 is very light
+    eps: float = 1e-8
+):
+    """
+    V6 (simple & robust):
+      - Assumes rev_partial_batch in [-1,1], shape (B,3,64,64)
+      - Converts to [0,1], pads to 128×128 (centered)
+      - Applies a light cosine taper before FFT to reduce boundary-induced ripples
+      - Same deconvolution math as before (uses globals: create_mask_for_lensless, numSensorPix, numScenePix, std)
+      - Removes checkerboard (π,π) bias component explicitly
+      - Returns (B,3,128,128) in [0,1] (torch.float32)
+
+    Notes:
+      * No guided/bilateral filters; just two spectral hygiene steps that directly target the artifacts.
+      * 'checker_suppress' can be lowered (e.g., 0.4) if colours get too flat; raise (0.8) if checker persists.
+      * 'taper_strength' ~0.05–0.15 is a good sweet spot.
+    """
+    assert rev_partial_batch.dim() == 4 and rev_partial_batch.size(1) == 3, "Expect (B,3,64,64)"
+    B, _, h, w = rev_partial_batch.shape
+    assert (h, w) == (64, 64), "Expect 64×64 inputs from Rnet"
+
+    outs = []
+    with torch.no_grad():
+        # Precompute a 128×128 cosine taper (Hann-ish, separable) once
+        H = W = 128
+        yy = np.hanning(H)
+        xx = np.hanning(W)
+        taper2d = np.outer(yy, xx).astype(np.float32)            # 0..1, max at center
+        # Mix with identity via taper_strength
+        taper2d = (1.0 - taper_strength) + taper_strength * taper2d  # ~0.9..1.0 when strength=0.1
+
+        # Precompute π,π alternating matrix for checkerboard projection (on cropped output size)
+        # We'll build it *after* crop since final size is determined by the masks.
+        # Create PSF FFT once (depends only on PSF/masks globals)
+        crop_img, crop_sensor, psf = create_mask_for_lensless()
+        fullLength = numSensorPix + numScenePix - 1
+        psf_fft = np.fft.fft2(psf.astype(np.float32), s=[fullLength, fullLength])
+        lambda_snr = float(np.sqrt(std))
+
+        for b in range(B):
+            # ---- 1) Range fix [-1,1] -> [0,1] ----
+            x = rev_partial_batch[b].clamp(-1.0, 1.0).mul(0.5).add(0.5)  # (3,64,64) in [0,1]
+
+            # ---- 2) Pad 64 -> 128 centered (float32) ----
+            padded = np.zeros((3, 128, 128), dtype=np.float32)
+            padded[:, 32:96, 32:96] = x.cpu().float().numpy()
+
+            # ---- 3) Light cosine taper to reduce boundary ringing ----
+            padded *= taper2d[None, :, :]  # broadcast over channels
+
+            # ---- 4) Deconvolution (same structure as your V4) ----
+            denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
+            X = np.fft.fft2(padded, s=[fullLength, fullLength], axes=[1, 2]).astype(np.complex64)
+            Hconj = np.conjugate(psf_fft)
+            Y = (Hconj * X) / denom
+            y = np.fft.ifft2(Y, axes=[1, 2]).real.astype(np.float32)
+            y = np.fft.fftshift(y, axes=[1, 2])
+            y = crop_img(y)  # -> (3, Hc, Wc), typically (3,128,128)
+
+            # ---- 5) Per-channel normalize to [0,1] (same spirit as before) ----
+            if np.any(y):
+                ch_min = np.amin(y, axis=(1, 2), keepdims=True)
+                ch_max = np.amax(y, axis=(1, 2), keepdims=True)
+                span = np.maximum(ch_max - ch_min, eps)
+                y = (y - ch_min) / span
+            y = np.nan_to_num(y, nan=0.0, posinf=1.0, neginf=0.0)
+
+            # ---- 6) Remove explicit checkerboard (π,π) component ----
+            C, Hc, Wc = y.shape
+            # alternating ±1 grid: (-1)^(i+j)
+            ii = np.arange(Hc, dtype=np.int32)[:, None]
+            jj = np.arange(Wc, dtype=np.int32)[None, :]
+            alt = ((ii + jj) & 1).astype(np.float32)
+            alt = 2.0 * alt - 1.0  # in {-1, +1}
+
+            # Project each channel onto 'alt' and subtract a fraction
+            # y_c' = y_c - k * mean( (y_c - mean(y_c)) * alt ) * alt
+            for c in range(C):
+                yc = y[c]
+                mu = float(yc.mean())
+                beta = float(((yc - mu) * alt).mean())
+                y[c] = np.clip(yc - checker_suppress * beta * alt, 0.0, 1.0)
+
+            # ---- 7) Back to torch ----
+            rec = torch.from_numpy(y).contiguous()  # (3,Hc,Wc) in [0,1], float32
+            outs.append(rec)
+
+    return torch.stack(outs)

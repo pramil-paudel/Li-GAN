@@ -45,7 +45,7 @@ parser.add_argument('--remark', default='test')
 parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
 parser.add_argument('--hostname', default=socket.gethostname())
 parser.add_argument('--debug', type=bool, default=False)
-parser.add_argument('--beta', type=float, default=0.20)
+parser.add_argument('--beta', type=float, default=0.30)
 # =========================== GAN Iteration =======================
 parser.add_argument('--gan_niter', type=int, default=100, help='GAN phase epochs (0 = skip)')
 parser.add_argument('--gan_lr', type=float, default=1e-4)
@@ -246,7 +246,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     container = Hnet(covers, secrets_64)
 
     # 5) Cover fidelity loss
-    loss_H = CombinedLossNew(factors=(0.9, 0.05, 0.05)).to(device)(container, covers)
+    loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
 
     # 6) Reveal the secret
     rev_secret = Rnet(container)
@@ -254,7 +254,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
         rev_secret = rev_secret[0]
 
     # 7) Partial reconstruction for visualization
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V5(rev_secret).to(device)
+    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V6(rev_secret).to(device)
 
     # 8) Secret fidelity loss
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
