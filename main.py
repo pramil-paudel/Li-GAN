@@ -478,9 +478,9 @@ if __name__ == '__main__':
         mid_channels=80,
         out_channels=3,
         patch_size=4,
-        num_groups=2,
+        num_groups=3,  # was 2 (very small bump)
         inner_layers=2,
-        win=4,
+        win=8,  # was 4 → match Rnet’s 8
         num_heads=4,
         mlp_ratio=4.0,
         drop=0.05,
@@ -488,15 +488,13 @@ if __name__ == '__main__':
         drop_path=0.2,
         use_film=False,
         pad=0,
-        res_scale=0.30
+        res_scale=0.32  # was 0.30 (tiny boost; keep an eye on cover artifacts)
     ).to(device)
     Rnet = RevealNet(
-        embed_dim=96, depth=6, num_heads=8,
-        window_size=8,
-        scale_unshuffle=2.1,
-        scale_hpf=2.4
+        embed_dim=96, depth=6, num_heads=8, window_size=8,
+        scale_unshuffle=2.3,  # was 2.1 (a hair stronger structure prior)
+        scale_hpf=2.0  # was 2.4 (a hair less noise lift)
     ).to(device)
-
     # Rnet = RevealNet(embed_dim=96, depth=6, num_heads=6, window_size=8).to(device)
 
     if retrain or opt.test == 'test':
