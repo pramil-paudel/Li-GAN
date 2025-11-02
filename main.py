@@ -188,8 +188,8 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
                             textcoords='offset points', ha='right', va='center', fontsize=10, fontweight='bold')
     if metrics:
         for j in range(min(n, len(metrics))):
-            psnr, ssim, mse = float(metrics[j]["PSNR"]), float(metrics[j]["SSIM"]), float(metrics[j]["MSE"])
-            axes[-1, j].text(0.5, -0.25, f"PSNR {psnr:.2f}\nSSIM {ssim:.3f}\nMSE {mse:.5f}",
+            psnr, ssim, mse = float(metrics[j]["PSNR"]), float(metrics[j]["SSIM"]), float(metrics[j]["RMSE"])
+            axes[-1, j].text(0.5, -0.25, f"PSNR {psnr:.2f}\nSSIM {ssim:.3f}\nRMSE {mse:.5f}",
                              ha='center', va='top', fontsize=9, transform=axes[-1, j].transAxes)
     make_dirs(os.path.dirname(save_path))
     plt.savefig(save_path, bbox_inches='tight')

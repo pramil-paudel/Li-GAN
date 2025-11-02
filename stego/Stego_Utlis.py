@@ -1,57 +1,138 @@
-import matplotlib.pyplot as plt
 import os
+import os
+from typing import Optional
 import matplotlib.pyplot as plt
 import numpy as np
-from packaging import version
-from skimage import __version__ as skimage_version
-from skimage.metrics import structural_similarity as ssim, peak_signal_noise_ratio as psnr
+from skimage.metrics import structural_similarity
 
-
+from typing import Optional
 import numpy as np
 from skimage.metrics import structural_similarity
 
 import numpy as np
-from skimage.metrics import structural_similarity
+import torch
+from typing import Optional, List, Dict
+from skimage.metrics import structural_similarity as ssim_metric
 
-def compute_metrics(batch1, batch2, crop_border=0, return_rmse=False):
+def _to_numpy_hwcx255(x: np.ndarray) -> np.ndarray:
+    """Ensure shape (H, W, C) and float64 in 0..255."""
+    if x.ndim == 4:  # (B,C,H,W) or (B,H,W,C) – handle outside per item
+        raise ValueError("Pass one image at a time to _to_numpy_hwcx255.")
+    if x.ndim == 3:
+        # Could be (C,H,W) or (H,W,C). Heuristic: if first dim is small (<=4), treat as CHW.
+        if x.shape[0] <= 4 and x.shape[0] <= x.shape[-1]:
+            x = np.transpose(x, (1, 2, 0))  # CHW -> HWC
+    elif x.ndim == 2:
+        x = x[..., None]  # H,W -> H,W,1
+    else:
+        raise ValueError(f"Unsupported ndim={x.ndim}")
+    return x.astype(np.float64)
+
+def _autorange_to_255(img: np.ndarray, force_range: Optional[str]) -> np.ndarray:
     """
-    Compute PSNR, SSIM, and MSE (optionally RMSE) between two batches of images.
-    Assumes input tensors are in (B, C, H, W) and in range [0, 1].
+    Convert an image to 0..255 float64.
+    force_range in {None, "m11", "01", "255"}.
+    Auto-detect rules (per-image):
+      - if min < -0.05 and max <= 1.05 -> assume [-1,1]
+      - elif 0 - 0.05 <= min and max <= 1.05 -> assume [0,1]
+      - elif max <= 255.5 and min >= -0.5 -> assume [0,255]
+      - else: linear rescale by min/max to [0,255] (last resort)
     """
-    batch1 = batch1.detach().cpu().numpy()
-    batch2 = batch2.detach().cpu().numpy()
+    mn, mx = float(np.nanmin(img)), float(np.nanmax(img))
+    if force_range == "m11":
+        out = (np.clip(img, -1.0, 1.0) * 0.5 + 0.5) * 255.0
+        return out
+    elif force_range == "01":
+        out = np.clip(img, 0.0, 1.0) * 255.0
+        return out
+    elif force_range == "255":
+        return np.clip(img, 0.0, 255.0)
+    # autodetect
+    if mn < -0.05 and mx <= 1.05:
+        return (np.clip(img, -1.0, 1.0) * 0.5 + 0.5) * 255.0
+    if mn >= -0.05 and mx <= 1.05:
+        return np.clip(img, 0.0, 1.0) * 255.0
+    if mn >= -0.5 and mx <= 255.5:
+        return np.clip(img, 0.0, 255.0)
+    # fallback: robust linear rescale to [0,255]
+    eps = 1e-12
+    out = (img - mn) / max(mx - mn, eps) * 255.0
+    return np.clip(out, 0.0, 255.0)
 
-    results = []
-    for img1, img2 in zip(batch1, batch2):
-        img1 = np.transpose(img1, (1, 2, 0))
-        img2 = np.transpose(img2, (1, 2, 0))
+def _safe_win_size(h: int, w: int, base: int = 7) -> int:
+    # SSIM requires odd win_size <= min(H, W)
+    m = min(h, w)
+    ws = min(base, m)
+    if ws % 2 == 0:
+        ws = max(1, ws - 1)
+    return max(3, ws)  # at least 3
 
+def _to_numpy(img):
+    if isinstance(img, torch.Tensor):
+        return img.detach().cpu().numpy()
+    return np.asarray(img)
+
+def compute_metrics(
+    batch1,
+    batch2,
+    crop_border: int = 0,
+    force_range: Optional[str] = None  # {"m11","01","255", None}
+) -> List[Dict[str, float]]:
+    """
+    Compute PSNR/SSIM/MSE_255/RMSE_255 on the 0..255 domain, regardless of input range.
+    Inputs: torch.Tensor or np.ndarray with shapes (B,C,H,W), (B,H,W,C), (C,H,W), or (H,W,C).
+    Returns: list of dicts per image with keys: PSNR, SSIM, MSE_255, RMSE_255
+    """
+    a = _to_numpy(batch1)
+    b = _to_numpy(batch2)
+
+    # Bring to batch-first list
+    def _split_to_list(x):
+        if x.ndim == 4:
+            return [x[i] for i in range(x.shape[0])]
+        else:
+            return [x]
+
+    imgs1 = _split_to_list(a)
+    imgs2 = _split_to_list(b)
+    assert len(imgs1) == len(imgs2), "Mismatched batch sizes."
+
+    out = []
+    for im1, im2 in zip(imgs1, imgs2):
+        im1 = _to_numpy_hwcx255(im1)
+        im2 = _to_numpy_hwcx255(im2)
+
+        # Convert *content* to 0..255 float64
+        im1_255 = _autorange_to_255(im1, force_range)
+        im2_255 = _autorange_to_255(im2, force_range)
+
+        # Optional border crop (on H/W)
         if crop_border > 0:
-            img1 = img1[crop_border:-crop_border, crop_border:-crop_border]
-            img2 = img2[crop_border:-crop_border, crop_border:-crop_border]
+            im1_255 = im1_255[crop_border:-crop_border, crop_border:-crop_border, ...]
+            im2_255 = im2_255[crop_border:-crop_border, crop_border:-crop_border, ...]
 
-        img1 = np.clip(img1, 0, 1)
-        img2 = np.clip(img2, 0, 1)
+        # Clamp just in case
+        im1_255 = np.clip(im1_255, 0.0, 255.0)
+        im2_255 = np.clip(im2_255, 0.0, 255.0)
 
-        mse = np.mean((img1 - img2) ** 2)
-        mse = max(mse, 1e-8)  # 🔒 Prevent exploding PSNR
-        psnr = 10 * np.log10(1.0 / mse)
+        # MSE/RMSE/PSNR in 0..255 domain
+        diff = im1_255.astype(np.float64) - im2_255.astype(np.float64)
+        mse = float(np.mean(diff * diff))
+        rmse = float(np.sqrt(max(mse, 1e-12)))
+        psnr = float(20.0 * np.log10(255.0 / max(rmse, 1e-12)))
 
-        win_size = min(7, img1.shape[0], img1.shape[1])
-        ssim_val = structural_similarity(img1, img2, data_range=1.0, channel_axis=-1, win_size=win_size)
+        # SSIM (skimage) – specify data_range=255
+        H, W, _ = im1_255.shape
+        ws = _safe_win_size(H, W, base=7)
+        ssim_val = float(ssim_metric(im1_255, im2_255, data_range=255.0, channel_axis=-1, win_size=ws))
 
-        result = {
+        out.append({
             "PSNR": psnr,
             "SSIM": ssim_val,
-            "MSE": mse
-        }
-
-        if return_rmse:
-            result["RMSE"] = np.sqrt(mse)
-
-        results.append(result)
-
-    return results
+            "MSE": mse,
+            "RMSE": rmse
+        })
+    return out
 
 
 def plot_grid_triplet_dual_metrics(cover_out, container_out, secret_out, reco_out, original_gt,
