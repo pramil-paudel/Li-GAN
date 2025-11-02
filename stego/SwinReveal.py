@@ -1,13 +1,11 @@
-# revealnet_residual_aware_v15.py
-import math
+# revealnet_residual_aware.py
 from typing import Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-# --------------------- helpers --------------------- #
+# --------------------- helpers ---------------------
 def window_partition(x, window_size: int):
     B, H, W, C = x.shape
     assert H % window_size == 0 and W % window_size == 0, \
@@ -24,7 +22,7 @@ def window_reverse(windows, window_size: int, H: int, W: int):
     return x
 
 
-# --------------------- MLP --------------------- #
+# --------------------- MLP ---------------------
 class MLP(nn.Module):
     def __init__(self, dim, mlp_ratio=4.0, drop=0.0):
         super().__init__()
@@ -35,15 +33,12 @@ class MLP(nn.Module):
         self.drop = nn.Dropout(drop)
 
     def forward(self, x):
-        x = self.fc1(x);
-        x = self.act(x);
-        x = self.drop(x)
-        x = self.fc2(x);
-        x = self.drop(x)
+        x = self.fc1(x); x = self.act(x); x = self.drop(x)
+        x = self.fc2(x); x = self.drop(x)
         return x
 
 
-# --------------------- Window Attention --------------------- #
+# --------------------- Window Attention ---------------------
 class WindowAttention(nn.Module):
     def __init__(self, dim, window_size: int, num_heads: int, qkv_bias=True, attn_drop=0.0, proj_drop=0.0):
         super().__init__()
@@ -107,10 +102,9 @@ class WindowAttention(nn.Module):
         return x
 
 
-# --------------------- Swin Block (with shift) --------------------- #
+# --------------------- Swin Block (with shift) ---------------------
 class SwinBlock(nn.Module):
-    def __init__(self, dim, input_resolution: Tuple[int, int], num_heads, window_size=8, shift_size=0, mlp_ratio=4.0,
-                 drop=0.0):
+    def __init__(self, dim, input_resolution: Tuple[int, int], num_heads, window_size=8, shift_size=0, mlp_ratio=4.0, drop=0.0):
         super().__init__()
         H, W = input_resolution
         assert 0 <= shift_size < window_size
@@ -165,8 +159,7 @@ class SwinBlock(nn.Module):
         attn_windows = attn_windows.view(-1, self.window_size, self.window_size, C)
         shifted_back = window_reverse(attn_windows, self.window_size, H, W)
 
-        x = torch.roll(shifted_back, shifts=(self.shift_size, self.shift_size),
-                       dims=(1, 2)) if self.shift_size > 0 else shifted_back
+        x = torch.roll(shifted_back, shifts=(self.shift_size, self.shift_size), dims=(1, 2)) if self.shift_size > 0 else shifted_back
         x = x.view(B, H * W, C)
 
         x = shortcut + x
@@ -174,10 +167,9 @@ class SwinBlock(nn.Module):
         return x
 
 
-# --------------------- RSTB (stack of SwinBlocks) --------------------- #
+# --------------------- RSTB (stack of SwinBlocks) ---------------------
 class RSTB(nn.Module):
-    def __init__(self, dim, input_resolution: Tuple[int, int], depth=6, num_heads=6, window_size=8, mlp_ratio=4.0,
-                 drop=0.0):
+    def __init__(self, dim, input_resolution: Tuple[int, int], depth=6, num_heads=6, window_size=8, mlp_ratio=4.0, drop=0.0):
         super().__init__()
         blocks = []
         for i in range(depth):
@@ -197,7 +189,7 @@ class RSTB(nn.Module):
         return residual + feat
 
 
-# --------------------- Patch embed/unembed --------------------- #
+# --------------------- Patch embed/unembed ---------------------
 class PatchEmbed(nn.Module):
     def __init__(self, in_ch=24, embed_dim=96):
         super().__init__()
@@ -221,39 +213,14 @@ class PatchUnembed(nn.Module):
         return x  # (B, C, H, W)
 
 
-# --------------------- Colour-space helpers (MSE-only friendly) --------------------- #
-@torch.jit.script
-def rgb_to_ycbcr(x: torch.Tensor) -> torch.Tensor:
-    """
-    x: [-1,1] RGB
-    returns: [-1,1] YCbCr
-    """
-    x01 = (x + 1.0) / 2.0
-    R, G, B = x01[:, 0:1], x01[:, 1:2], x01[:, 2:3]
-    Y = 0.299 * R + 0.587 * G + 0.114 * B
-    Cb = -0.168736 * R - 0.331264 * G + 0.5 * B + 0.5
-    Cr = 0.5 * R - 0.418688 * G - 0.081312 * B + 0.5
-    ycbcr01 = torch.cat([Y, Cb, Cr], dim=1)
-    return ycbcr01 * 2.0 - 1.0
-
-
-# --------------------- RevealNet v1.5 (surgical upgrades) --------------------- #
+# --------------------- RevealNet (Residual-aware) ---------------------
 class RevealNet(nn.Module):
     """
-    Input : (B,3,128,128) container in [-1,1]
+    Input : (B,3,128,128) container
     Output: (B,3, 64, 64) recovered secret in [-1,1]
-
-    This is your original architecture with three surgical tweaks:
-      1) Identity-initialised 1x1 colour bypass (starts colour-correct).
-      2) Learnable residual gate to avoid tanh saturation early.
-      3) Optional aux outputs (baseline, delta) to enable smarter MSE-only loss.
-
-    Usage:
-      R = RevealNetV15()
-      R.expose_aux = False  # True to return (pred, baseline, delta)
-      pred = R(container)   # in [-1,1]
+    Design: PixelUnshuffle -> concat with RGB↓2 + fixed HPF↓2 -> PatchEmbed -> RSTB stack -> conv head + residual bypass
+    Residual-aware trick: amplify unshuffle & HPF channels before tokenization.
     """
-
     def __init__(self,
                  out_ch=3,
                  embed_dim=96,
@@ -266,7 +233,6 @@ class RevealNet(nn.Module):
         super().__init__()
         self.scale_unsh = float(scale_unshuffle)
         self.scale_hpf = float(scale_hpf)
-        self.expose_aux = False  # set True during training if you want baseline/delta
 
         self.unshuffle = nn.PixelUnshuffle(2)  # 128->64, 3->12
 
@@ -274,22 +240,22 @@ class RevealNet(nn.Module):
         self.register_buffer(
             "hpf_k",
             torch.tensor(
-                [[[1, 0, -1], [2, 0, -2], [1, 0, -1]],
-                 [[1, 2, 1], [0, 0, 0], [-1, -2, -1]],
-                 [[0, 1, 0], [1, -4, 1], [0, 1, 0]]],
+                [[[1, 0, -1],[2, 0, -2],[1, 0, -1]],
+                 [[1, 2, 1],[0, 0, 0],[-1, -2, -1]],
+                 [[0, 1, 0],[1,-4, 1],[0, 1, 0]]],
                 dtype=torch.float32
-            ).view(3, 1, 3, 3)
+            ).view(3,1,3,3)
         )
 
         # fuse to 24 ch stays the same
-        self.fuse_conv = nn.Conv2d(12 + 3 + 9, 24, 3, padding=1)
+        self.fuse_conv = nn.Conv2d(12+3+9, 24, 3, padding=1)
 
         # tokenization @64x64
         self.patch_embed = PatchEmbed(in_ch=24, embed_dim=embed_dim)
         self.patch_unembed = PatchUnembed()
 
         # RSTB stack at 64x64
-        self.rstb = RSTB(dim=embed_dim, input_resolution=(64, 64), depth=depth,
+        self.rstb = RSTB(dim=embed_dim, input_resolution=(64,64), depth=depth,
                          num_heads=num_heads, window_size=window_size, mlp_ratio=mlp_ratio)
 
         # recon head
@@ -299,18 +265,10 @@ class RevealNet(nn.Module):
             nn.Conv2d(embed_dim, out_ch, 3, padding=1)
         )
 
-        # colour-preserving bypass from RGB↓2 (identity + bias=0)
-        self.bypass = nn.Conv2d(3, out_ch, 1, bias=True)
-
-        # learnable residual gate (clamped 0..1 at runtime)
-        self.res_gate = nn.Parameter(torch.tensor(0.5))
-
+        # shallow residual bypass from RGB↓2 (color preservation)
+        self.bypass = nn.Conv2d(3, out_ch, 1)
         self.apply(self._init_weights)
-        self._init_bypass_identity()
-        for p in self.bypass.parameters():
-            p.requires_grad = False
-        if self.bypass.bias is not None:
-            self.bypass.bias.requires_grad = True
+
     @staticmethod
     def _init_weights(m):
         if isinstance(m, nn.Conv2d):
@@ -322,55 +280,33 @@ class RevealNet(nn.Module):
             if m.bias is not None:
                 nn.init.zeros_(m.bias)
         elif isinstance(m, nn.LayerNorm):
-            nn.init.ones_(m.weight);
-            nn.init.zeros_(m.bias)
-
-    def _init_bypass_identity(self):
-        with torch.no_grad():
-            w = torch.zeros_like(self.bypass.weight)
-            Cout, Cin, _, _ = self.bypass.weight.shape
-            for i in range(min(Cout, Cin)):
-                w[i, i, 0, 0] = 1.0
-            self.bypass.weight.copy_(w)
-            if self.bypass.bias is not None:
-                self.bypass.bias.zero_()
+            nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
 
     def fixed_hpf(self, x):  # (B,3,128,128) -> (B,9,64,64)
         outs = []
         for c in range(x.size(1)):
-            outs.append(F.conv2d(x[:, c:c + 1], self.hpf_k, padding=1))
-        hpf = torch.cat(outs, dim=1)  # (B, 9, 128, 128)
-        hpf = F.avg_pool2d(hpf, 2)  # (B, 9, 64, 64)
+            outs.append(F.conv2d(x[:, c:c+1], self.hpf_k, padding=1))
+        hpf = torch.cat(outs, dim=1)   # (B, 9, 128, 128)
+        hpf = F.avg_pool2d(hpf, 2)     # (B, 9, 64, 64)
         return hpf
 
     def forward(self, x):
-        """
-        x: (B,3,128,128) in [-1,1]
-        Returns: (B,3,64,64) in [-1,1]
-        If self.expose_aux == True, returns tuple: (pred, baseline, delta)
-        """
         B, C, H, W = x.shape
-        assert (H, W) == (128, 128) and C == 3, f"Expected (B,3,128,128), got {(C, H, W)}"
+        assert (H, W) == (128, 128) and C == 3, f"Expected (B,3,128,128), got {(C,H,W)}"
 
-        x_unsh = self.unshuffle(x)  # (B,12,64,64)
-        # x_rgb64 = F.avg_pool2d(x, 2)  # (B,3,64,64)
-        x_rgb64 = F.interpolate(x, scale_factor=0.5, mode='bicubic', align_corners=False)
-        x_hpf = self.fixed_hpf(x)  # (B,9,64,64)
+        x_unsh  = self.unshuffle(x)          # (B,12,64,64)
+        x_rgb64 = F.avg_pool2d(x, 2)         # (B,3,64,64)
+        x_hpf   = self.fixed_hpf(x)          # (B,9,64,64)
 
         # ---- residual-aware scaling (no shape changes) ----
         feat_in = torch.cat([self.scale_unsh * x_unsh, x_rgb64, self.scale_hpf * x_hpf], dim=1)  # (B,24,64,64)
-        feat_in = self.fuse_conv(feat_in)  # (B,24,64,64)
+        feat_in = self.fuse_conv(feat_in)                    # (B,24,64,64)
 
-        tokens, hw = self.patch_embed(feat_in)  # (B,4096,embed_dim), hw=(64,64)
-        tokens = self.rstb(tokens)  # (B,4096,embed_dim)
-        feat = self.patch_unembed(tokens, hw)  # (B,embed_dim,64,64)
+        tokens, hw = self.patch_embed(feat_in)               # (B,4096,embed_dim), hw=(64,64)
+        tokens = self.rstb(tokens)                           # (B,4096,embed_dim)
+        feat = self.patch_unembed(tokens, hw)                # (B,embed_dim,64,64)
 
-        delta = self.head(feat)  # (B,3,64,64)
-        baseline = self.bypass(x_rgb64)  # (B,3,64,64)
-
-        gate = torch.clamp(self.res_gate, 0.0, 1.0)
-        pred = (baseline + gate * torch.tanh(delta)).clamp(-1.0, 1.0)
-
-        if self.expose_aux:
-            return pred, baseline, delta
+        delta = self.head(feat)                              # (B,3,64,64)
+        baseline = self.bypass(x_rgb64)                      # (B,3,64,64)
+        pred = torch.tanh(baseline + delta)                  # [-1,1]
         return pred

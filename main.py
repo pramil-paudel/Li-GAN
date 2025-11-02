@@ -209,8 +209,8 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
             psnr, ssim, mse = float(metrics[j]["PSNR"]), float(metrics[j]["SSIM"]), float(metrics[j]["MSE"])
             axes[-1, j].text(0.5, -0.25, f"PSNR {psnr:.2f}\nSSIM {ssim:.3f}\nMSE {mse:.5f}",
                              ha='center', va='top', fontsize=9, transform=axes[-1, j].transAxes)
-    make_dirs(os.path.dirname(save_path));
-    plt.savefig(save_path, bbox_inches='tight');
+    make_dirs(os.path.dirname(save_path))
+    plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
 
 
