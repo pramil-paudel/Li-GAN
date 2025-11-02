@@ -478,22 +478,25 @@ if __name__ == '__main__':
         mid_channels=80,
         out_channels=3,
         patch_size=4,
-        num_groups=2,  # back from 3
+        num_groups=2,  # keep compact — stable gradients
         inner_layers=2,
-        win=4,  # back from 8
+        win=4,  # proven better for local writing
         num_heads=4,
         mlp_ratio=4.0,
         drop=0.05,
-        attn_drop=0.10,  # softer
-        drop_path=0.10,  # softer
+        attn_drop=0.10,
+        drop_path=0.10,
         use_film=False,
         pad=0,
-        res_scale=0.30  # gentler residual
+        res_scale=0.31  # small bump from 0.30 — compromise
     ).to(device)
     Rnet = RevealNet(
-        embed_dim=96, depth=6, num_heads=8, window_size=8,
-        scale_unshuffle=2.3,  # was 2.1 (a hair stronger structure prior)
-        scale_hpf=2.0  # was 2.4 (a hair less noise lift)
+        embed_dim=112,  # slightly wider
+        depth=6,
+        num_heads=8,
+        window_size=8,
+        scale_unshuffle=2.3,  # structure-leaning
+        scale_hpf=2.0  # noise-controlled
     ).to(device)
     # Rnet = RevealNet(embed_dim=96, depth=6, num_heads=6, window_size=8).to(device)
 
