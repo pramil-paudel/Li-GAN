@@ -491,11 +491,10 @@ if __name__ == '__main__':
         res_scale=0.30
     ).to(device)
     Rnet = RevealNet(
-        embed_dim=96, depth=6,
-        num_heads=8,  # was 6
-        window_size=6,  # between 4 and 8
-        scale_unshuffle=1.8,
-        scale_hpf=3.2
+        embed_dim=96, depth=6, num_heads=8,
+        window_size=8,
+        scale_unshuffle=2.1,
+        scale_hpf=2.4
     ).to(device)
 
     # Rnet = RevealNet(embed_dim=96, depth=6, num_heads=6, window_size=8).to(device)
