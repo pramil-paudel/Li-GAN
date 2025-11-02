@@ -478,17 +478,17 @@ if __name__ == '__main__':
         mid_channels=80,
         out_channels=3,
         patch_size=4,
-        num_groups=3,  # was 2 (very small bump)
+        num_groups=2,  # back from 3
         inner_layers=2,
-        win=8,  # was 4 → match Rnet’s 8
+        win=4,  # back from 8
         num_heads=4,
         mlp_ratio=4.0,
         drop=0.05,
-        attn_drop=0.15,
-        drop_path=0.2,
+        attn_drop=0.10,  # softer
+        drop_path=0.10,  # softer
         use_film=False,
         pad=0,
-        res_scale=0.32  # was 0.30 (tiny boost; keep an eye on cover artifacts)
+        res_scale=0.30  # gentler residual
     ).to(device)
     Rnet = RevealNet(
         embed_dim=96, depth=6, num_heads=8, window_size=8,
