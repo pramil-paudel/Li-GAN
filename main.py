@@ -18,7 +18,7 @@ from torchvision.transforms import InterpolationMode
 
 from image_combiner import embed_lsb_2bits_batch
 from stego.HidingNetworkUpdated import SwinHidingNet6Ch
-from stego.custom_loss import loss_R_simple, CombinedLossNew
+from stego.custom_loss import loss_R_simple, CombinedLossNew, loss_R_simple_two
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -214,9 +214,9 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
     plt.close(fig)
 
 
-def safe_partial_reconstruct(converter, x):
-    if x.dim() == 3: x = x.unsqueeze(0)  # force (1,C,H,W)
-    return converter.partial_reconstruct_tensor_rev(x)
+# def safe_partial_reconstruct(converter, x):
+#     if x.dim() == 3: x = x.unsqueeze(0)  # force (1,C,H,W)
+#     return converter.partial_reconstruct_tensor_rev(x)
 
 
 def _resize_antialiased(x, size=(64, 64)):
@@ -266,10 +266,10 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
         rev_secret = rev_secret[0]
 
     # 7) Partial reconstruction for visualization (e.g., to verify decoding quality)
-    rev_partial = safe_partial_reconstruct(lenslessConverter, rev_secret).to(device)
+    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev(rev_secret).to(device)
 
     # 8) Compute secret fidelity loss (e.g., MSE with small negative weight)
-    loss_R = loss_R_simple(rev_secret, lensless, container, w_neg=0.2)
+    loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
 
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 

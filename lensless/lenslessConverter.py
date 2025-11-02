@@ -807,8 +807,8 @@ def partial_reconstruct_tensor_rev(input_tensor):
             # Apply reconstruction steps
             pil_img = Image.fromarray(img_np)
             pil_img = pad_64_to_128(pil_img)
-            smoothed = smooth_image_gausian(pil_img)
-            rec_img = reconstruct_an_image(smoothed)
+            # smoothed = smooth_image_gausian(pil_img)
+            rec_img = reconstruct_an_image(pil_img)
             # Back to tensor, normalized to [0, 1]
             rec_tensor = torch.from_numpy(rec_img.transpose(2, 0, 1).astype(np.float32)) / 255.0
             rec_tensor = rec_tensor.clamp(0.0, 1.0)  # Ensure valid range

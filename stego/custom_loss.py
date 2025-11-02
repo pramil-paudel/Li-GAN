@@ -267,3 +267,18 @@ def loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
     )
 
     return l_pos + w_neg * l_sep
+
+def loss_R_simple_two(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
+    # convert to same range
+    lensless_m11 = lensless01.mul(2).sub(1)
+    cover64_m11  = F.interpolate(covers01, (64, 64), mode='bicubic', align_corners=False).mul(2).sub(1)
+
+    # main loss: pull rev_secret toward lensless
+    l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
+
+    # separation: only when prediction drifts too close to cover
+    mse_to_cover = F.mse_loss(rev_secret_m11, cover64_m11)
+    l_sep = F.relu((l_pos - mse_to_cover) + margin)  # simpler, smoother hinge
+
+    # combine
+    return l_pos + w_neg * l_sep
