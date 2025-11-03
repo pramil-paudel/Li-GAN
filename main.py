@@ -1,13 +1,12 @@
 # Author : Pramil Paudel
 # This project is an effective demonstration of covert communication with effective utilization of the lensless imaging system
-
 import argparse
+import math
 import multiprocessing as mp
 import os
 import re
 import socket
 import time
-
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -25,7 +24,7 @@ from torchvision.transforms import InterpolationMode
 from image_combiner import embed_lsb_2bits_batch
 from stego.HidingNetworkUpdated import SwinHidingNet6Ch
 from stego.SwinReveal import RevealNet as RevealNet
-from stego.SimpleGAN import UNetRefiner, PatchDiscriminator128, total_variation_loss
+from stego.SimpleGAN import UNetRefiner, PatchDiscriminator128
 from stego.Stego_Utlis import compute_metrics
 from stego.custom_loss import CombinedLossNew, loss_R_simple_two
 import lensless.lenslessConverter as lenslessConverter
@@ -35,7 +34,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--dataset', default="test")
 parser.add_argument('--workers', type=int, default=0)
 parser.add_argument('--batchSize', type=int, default=4)
-parser.add_argument('--niter', type=int, default=100)
+parser.add_argument('--niter', type=int, default=2)
 parser.add_argument('--lr', type=float, default=1e-4)
 parser.add_argument('--ngpu', type=int, default=1)
 parser.add_argument('--outPics', default='./output/int_output/')
@@ -47,7 +46,7 @@ parser.add_argument('--hostname', default=socket.gethostname())
 parser.add_argument('--debug', type=bool, default=False)
 parser.add_argument('--beta', type=float, default=0.30)
 # =========================== GAN Iteration =======================
-parser.add_argument('--gan_niter', type=int, default=100, help='GAN phase epochs (0 = skip)')
+parser.add_argument('--gan_niter', type=int, default=2, help='GAN phase epochs (0 = skip)')
 parser.add_argument('--gan_lr', type=float, default=1e-4)
 parser.add_argument('--gan_lambda_l1', type=float, default=50.0, help='L1 weight for G')
 parser.add_argument('--gan_perm_seed', type=int, default=123, help='seed for swapped pairing')
@@ -59,16 +58,22 @@ secret_scene_processing_size = (64, 64)
 cut_off_epoch = 100  # switch to GAN stage after this many epochs
 retrain = False  # load pretrained H/R if True or if --test == 'test'
 
+
 # ============================ Small Utils ============================ #
 class Avg:
     def __init__(self): self.reset()
+
     def reset(self): self.sum = 0.0; self.cnt = 0
+
     @property
     def avg(self): return self.sum / max(self.cnt, 1)
+
     def update(self, v, n=1): self.sum += float(v) * n; self.cnt += n
+
 
 def make_dirs(*paths):
     for p in paths: os.makedirs(p, exist_ok=True)
+
 
 def print_log(msg, path=None, console=True, debug=False):
     if console: print(msg)
@@ -76,6 +81,7 @@ def print_log(msg, path=None, console=True, debug=False):
     make_dirs(os.path.dirname(path))
     with open(path, 'a+', encoding='utf-8') as f:
         f.write(msg + '\n')
+
 
 def gan_swapped_zip(cover_loader, secret_loader, seed: int):
     rng = np.random.default_rng(seed)
@@ -86,17 +92,21 @@ def gan_swapped_zip(cover_loader, secret_loader, seed: int):
         sb = secret_batches[idxs[i % len(secret_batches)]]
         yield cb, sb
 
+
 # ============================ Data Utils ============================ #
 class SharedIndexSampler(Sampler):
     def __init__(self, length, shuffle):
         self.length = length
         self.shuffle = shuffle
         self.generator = torch.Generator()
+
     def set_epoch(self, epoch): self.generator.manual_seed(epoch)
+
     def __iter__(self):
         if self.shuffle:
             return iter(torch.randperm(self.length, generator=self.generator).tolist())
         return iter(range(self.length))
+
     def __len__(self): return self.length
 
 
@@ -111,13 +121,15 @@ def _paired_subsets(cov_ds, sec_ds):
     """Truncate both datasets to the same smallest length to keep pairs aligned."""
     min_len = min(len(cov_ds), len(sec_ds))
     if len(cov_ds) != len(sec_ds):
-        print(f"[load_folders] Warning: cover/secret counts differ ({len(cov_ds)} vs {len(sec_ds)}). Truncating to {min_len}.")
+        print(
+            f"[load_folders] Warning: cover/secret counts differ ({len(cov_ds)} vs {len(sec_ds)}). Truncating to {min_len}.")
     idx = list(range(min_len))
     return Subset(cov_ds, idx), Subset(sec_ds, idx), min_len
 
 
 def load_folders(root, bs, workers):
     def folder(p, train): return datasets.ImageFolder(p, tfms(train=train))
+
     def mkdl(ds, sampler, drop_last):
         return DataLoader(ds, batch_size=bs, num_workers=workers, pin_memory=True,
                           shuffle=False, sampler=sampler, drop_last=drop_last,
@@ -150,6 +162,7 @@ def load_folders(root, bs, workers):
     return (train_cover_loader, train_secret_loader,
             val_cover_loader, val_secret_loader,
             test_cover_loader, test_secret_loader)
+
 
 # ============================ NN Init & Plotting ============================ #
 
@@ -199,17 +212,20 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
 def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=6):
     titles = ["Cover", "Container", "Clean Secret Target", "Rnet Partial", "GAN Output", "GAN-Partial Δ"]
     stacks = [cover, cont, secret_clean, rev_partial, gan_out, gan_out - rev_partial]
-    r = len(stacks); n = min(n, cover.size(0))
+    r = len(stacks);
+    n = min(n, cover.size(0))
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
     for i in range(r):
         for j in range(n):
             axes[i, j].axis("off")
             axes[i, j].imshow(to_grid_img(stacks[i][j]))
-            if i == 0: axes[i, j].set_title(f"#{j+1}", fontsize=11)
+            if i == 0: axes[i, j].set_title(f"#{j + 1}", fontsize=11)
         axes[i, 0].annotate(titles[i], xy=(0, 0.5), xytext=(-35, 0), xycoords='axes fraction',
                             textcoords='offset points', ha='right', va='center', fontsize=10, fontweight='bold')
     make_dirs(os.path.dirname(save_path))
-    plt.savefig(save_path, bbox_inches='tight'); plt.close(fig)
+    plt.savefig(save_path, bbox_inches='tight');
+    plt.close(fig)
+
 
 # ============================ Device & Data Root ============================ #
 
@@ -217,6 +233,7 @@ def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
     return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
+
 
 # ============================ Forward ============================ #
 
@@ -261,6 +278,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
 
     return container, x_lsb, loss_H, rev_secret, rev_partial, loss_R, lensless
 
+
 # ============================ Train Loop ============================ #
 
 def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
@@ -278,9 +296,11 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
 
     # stage modes
     if epoch < cut_off_epoch:
-        Hnet.train(); Rnet.train()
+        Hnet.train();
+        Rnet.train()
     else:
-        Hnet.eval(); Rnet.eval()
+        Hnet.eval();
+        Rnet.eval()
 
     if hasattr(Rnet, 'use_center_weight'):
         Rnet.use_center_weight = (epoch < cut_off_epoch)
@@ -288,7 +308,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     Hm, Rm, Sm = Avg(), Avg(), Avg()
 
     for i, (cb, sb) in enumerate(zip(train_cover, train_secret)):
-        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
+        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         if epoch < cut_off_epoch:
@@ -309,7 +329,8 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             # torch.nn.utils.clip_grad_norm_(Hnet.parameters(), 1.0)
             # torch.nn.utils.clip_grad_norm_(Rnet.parameters(), 1.0)
 
-            optimizerH.step(); optimizerR.step()
+            optimizerH.step();
+            optimizerR.step()
             Sm.update(loss_H.item() + loss_R.item(), covers.size(0))
 
     msg = f"[Epoch {epoch}] H: {Hm.avg:.4f} | R: {Rm.avg:.4f} | Sum: {Sm.avg:.4f}"
@@ -318,17 +339,19 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     writer.add_scalar('train/R_loss_avg', Rm.avg, epoch)
     writer.add_scalar('train/sum_loss_avg', Sm.avg, epoch)
 
+
 # ============================ Eval Loop ============================ #
 
 def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, epoch):
     cover_loader, secret_loader = loaders
-    Hnet.eval(); Rnet.eval()
+    Hnet.eval();
+    Rnet.eval()
     if hasattr(Rnet, 'use_center_weight'): Rnet.use_center_weight = True
 
     Hm, Rm = Avg(), Avg()
     with torch.no_grad():
         for i, (cb, sb) in enumerate(zip(cover_loader, secret_loader)):
-            covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
+            covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
             secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
 
             container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
@@ -366,61 +389,119 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
     writer.add_scalar(f'{kind}/sum_loss_avg', total, epoch)
     return total, Rm.avg
 
+
+# ============================ GAN Train/Eval ============================ #
+def l1_lambda_schedule(epoch: int, total: int, high: float, low: float = 12.5) -> float:
+    """
+    Cosine decay from `high` → `low` across [0 .. total-1].
+    Keeps early epochs rec-heavy, later epochs allow adversarial to shape detail.
+    """
+    if total <= 1:
+        return low
+    t = min(max(epoch / (total - 1), 0.0), 1.0)
+    return low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t))
+
+
+def smooth_labels_like(t: torch.Tensor, real: bool, eps: float = 0.05) -> torch.Tensor:
+    """
+    For BCE targets, returns randomized soft labels shaped like `t`:
+      real → uniform in [1-eps, 1]
+      fake → uniform in [0, eps]
+    """
+    if real:
+        return (1.0 - eps) + eps * torch.rand_like(t)
+    else:
+        return eps * torch.rand_like(t)
+
+
+def add_instance_noise(x: torch.Tensor, sigma: float) -> torch.Tensor:
+    """
+    Add tiny Gaussian noise to stabilize D. Use small sigma (e.g., 0.03 → 0.01).
+    """
+    if sigma <= 0:
+        return x
+    return x + sigma * torch.randn_like(x)
+
+
 # ============================ GAN Train/Eval ============================ #
 
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
-                    device, opt, logPath, writer, tv_lambda: float = 0.0):
-    """Train the post-phase GAN: G maps Rnet partial recon → clean secret.
-    D discriminates real clean secret vs. G(rev_partial).
-    H/R stay frozen in eval mode.
+                    device, opt, logPath, writer):
     """
-    Hnet.eval(); Rnet.eval(); G.train(); D.train()
+    Train the post-phase GAN:
+      - G: maps Rnet partial recon (rev_partial) → clean secret
+      - D: discriminates real clean secret vs G(rev_partial)
+    H/R stay frozen (eval mode).
+    """
+    Hnet.eval();
+    Rnet.eval();
+    G.train();
+    D.train()
 
     bce = nn.BCEWithLogitsLoss()
-    l1  = nn.L1Loss()
+    l1 = nn.L1Loss()
 
     Gm, Dm = Avg(), Avg()
 
+    # cosine-decayed L1 lambda this epoch
+    cur_l1 = l1_lambda_schedule(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=12.5)
+    writer.add_scalar('gan/l1_lambda', cur_l1, epoch)
+
     for (cb, sb) in gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch):
-        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
+        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         with torch.no_grad():
+            # R/H forward to get partial recon; target is *clean* secret
             container, _, _, rev_secret, rev_partial, _, _ = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, stage_train=False
             )
 
+        # size-match GT secret to partial recon spatially
         secret_target = secrets
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
-            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
-
-        # ---- range normalization ----
-        inp_m11    = rev_partial.mul(2.0).sub(1.0)
-        target_m11 = secret_target.mul(2.0).sub(1.0)
+            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic",
+                                          align_corners=False)
 
         # ----- D step -----
         optD.zero_grad(set_to_none=True)
         with torch.no_grad():
-            fake = G(inp_m11.detach())
-        pred_real = D(target_m11)
-        pred_fake = D(fake)
-        d_real = bce(pred_real, torch.ones_like(pred_real))
-        d_fake = bce(pred_fake, torch.zeros_like(pred_fake))
+            fake = G(rev_partial.detach())
+
+        # gentle regularization: instance noise (+ small label smoothing)
+        sigma = 0.03 if epoch < 30 else 0.01
+        real_in = add_instance_noise(secret_target, sigma=sigma)
+        fake_in = add_instance_noise(fake, sigma=sigma)
+
+        pred_real = D(real_in)
+        pred_fake = D(fake_in)
+
+        real_targets = smooth_labels_like(pred_real, real=True, eps=0.05)  # 0.95..1.0
+        fake_targets = smooth_labels_like(pred_fake, real=False, eps=0.05)  # 0..0.05
+
+        d_real = bce(pred_real, real_targets)
+        d_fake = bce(pred_fake, fake_targets)
         loss_D = 0.5 * (d_real + d_fake)
-        loss_D.backward(); optD.step()
+        loss_D.backward()
+        optD.step()
 
         # ----- G step -----
         optG.zero_grad(set_to_none=True)
-        fake = G(inp_m11)
+        fake = G(rev_partial)  # forward again without detach for grads
         pred_fake = D(fake)
-        adv = bce(pred_fake, torch.ones_like(pred_fake))
-        rec = l1(fake, target_m11)
-        tv  = total_variation_loss(fake) if tv_lambda > 0.0 else 0.0
-        loss_G = adv + opt.gan_lambda_l1 * rec + tv_lambda * tv
-        loss_G.backward(); optG.step()
+        adv = bce(pred_fake, torch.ones_like(pred_fake))  # standard "fool D"
+        rec = l1(fake, secret_target)  # identity/rec guidance
+        loss_G = adv + cur_l1 * rec
+        loss_G.backward()
+        optG.step()
 
+        # meters + logs
         Gm.update(loss_G.item(), covers.size(0))
         Dm.update(loss_D.item(), covers.size(0))
+        # log components so you can see when adv starts to matter
+        global_step = epoch * len(cover_loader)
+        writer.add_scalar('gan/adv_term', adv.item(), global_step)
+        writer.add_scalar('gan/rec_term', rec.item(), global_step)
 
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
@@ -430,40 +511,32 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
 
 def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, device, outdir, logPath):
     """
-    Qualitative snapshot:
-      Cols: Cover | Container | Clean Secret (GT) | Rnet Partial (G input) | G Output | (G−Partial)
-    All images saved in [0,1] for display.
+    Simple qualitative dump: show cover, container, GT secret, Rnet partial, and refined output.
     """
-    Hnet.eval(); Rnet.eval(); G.eval()
+    Hnet.eval();
+    Rnet.eval();
+    G.eval()
     with torch.no_grad():
         cb = next(iter(cover_loader))
         sb = next(iter(secret_loader))
-        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)   # [0,1]
-        secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)   # [0,1]
+        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
+        secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
 
         container, _, _, rev_secret, rev_partial, _, _ = forward_h_r(
             Hnet, Rnet, covers, secrets, device, stage_train=False
         )
 
-        # Prep G input/output ranges
-        inp_m11     = rev_partial.mul(2.0).sub(1.0)                       # [-1,1]
-        gan_out_m11 = G(inp_m11)                                          # [-1,1]
-        gan_out01   = gan_out_m11.add(1.0).mul(0.5).clamp(0.0, 1.0)       # [0,1] for plotting
-
-        # Size-align GT secret for fair visual (should already be 128×128)
         secret_target = secrets
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
-            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
+            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic",
+                                          align_corners=False)
+
+        gan_out = G(rev_partial)
+
+        os.makedirs(outdir, exist_ok=True)
         save_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_b0.png")
-        plot_grid_gan(
-            cover=covers,                                    # [0,1]
-            cont=container.detach().clamp(0,1),              # [0,1]
-            secret_clean=secret_target,                   # here: clean secret GT
-            rev_partial=rev_partial.clamp(0,1),               # G input (for reference)
-            gan_out=gan_out01,                               # G output [0,1]
-            save_path=save_path,
-            n=min(5, covers.size(0))
-        )
+        plot_grid_gan(covers, container.detach(), secret_target, rev_partial, gan_out, save_path,
+                      n=min(5, covers.size(0)))
         print_log(f"[GAN {kind}] wrote {save_path}", logPath, debug=False)
 
 
@@ -564,7 +637,8 @@ if __name__ == '__main__':
                 logPath=logPath, writer=writer,
                 out_dir=TRAINED_MODEL_DIRECTORY_FOR_TESTING, epoch=epoch
             )
-            schedulerH.step(val_total); schedulerR.step(val_R)
+            schedulerH.step(val_total);
+            schedulerR.step(val_R)
             torch.save(Hnet.state_dict(), os.path.join(out_ckpt, "netH.pth"))
             torch.save(Rnet.state_dict(), os.path.join(out_ckpt, "netR.pth"))
 
@@ -602,7 +676,6 @@ if __name__ == '__main__':
                 Hnet=Hnet, Rnet=Rnet,
                 G=G, D=D, optG=optG, optD=optD,
                 device=device, opt=opt, logPath=logPath, writer=writer,
-                tv_lambda=tv_lambda
             )
             gan_eval_once('val', ge, val_cover_loader, val_secret_loader, Hnet, Rnet, G, device, opt.gan_outdir,
                           logPath)
