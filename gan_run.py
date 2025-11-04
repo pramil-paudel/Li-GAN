@@ -254,8 +254,8 @@ def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_traini
     return save_path
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(in_ch=3, base=32).to(device)
-    D = PatchDiscriminator128(in_ch=3, base=64).to(device)
+    G = UNetRefiner(in_ch=3, base=128).to(device)
+    D = PatchDiscriminator128(in_ch=3, base=96).to(device)
     # Adam (no weight decay) + TTUR: G faster, D slower
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.0, betas=(0.5, 0.999))
     optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))

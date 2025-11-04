@@ -22,7 +22,7 @@ def build_args():
     parser = argparse.ArgumentParser()
     # ------------------ No of epochs ----------------------
     parser.add_argument('--niter', type=int, default=2)
-    parser.add_argument('--gan_niter', type=int, default=200, help='GAN phase epochs (0 = skip)')
+    parser.add_argument('--gan_niter', type=int, default=100, help='GAN phase epochs (0 = skip)')
     # ------------------ Rest of the other Parameters -------
     parser.add_argument('--dataset', default="test")
     parser.add_argument('--workers', type=int, default=0)
@@ -50,9 +50,9 @@ def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
-    return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
+    # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
-    # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
+    return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
 
 
 # -------------------------- main --------------------------
@@ -98,8 +98,9 @@ if __name__ == '__main__':
     ).to(device)
 
     # (optional) load pretrained
-    Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"), map_location='cpu'))
-    Rnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netR.pth"), map_location='cpu'))
+    if train_gan_only:
+        Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"), map_location='cpu'))
+        Rnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netR.pth"), map_location='cpu'))
 
     if opt.ngpu > 1:
         Hnet = nn.DataParallel(Hnet).to(device)
