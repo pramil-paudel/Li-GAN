@@ -137,7 +137,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         secret_target = to_m11(secret_target)
 
         # ---- D step ----
-        do_D = (batch_i % 5 == 0)
+        do_D = (batch_i % 10 == 0)
         if do_D:
             optD.zero_grad(set_to_none=True)
             with torch.no_grad():
@@ -324,5 +324,5 @@ def build_gan(device, opt):
     D = PatchDiscriminator128(in_ch=3, base=64).to(device)
     # Adam (no weight decay) + TTUR: G faster, D slower
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.0, betas=(0.5, 0.999))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.25, betas=(0.5, 0.999))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.1, betas=(0.5, 0.999))
     return G, D, optG, optD
