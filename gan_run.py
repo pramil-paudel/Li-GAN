@@ -8,21 +8,32 @@ import torch.nn.functional as F
 import numpy as np
 from stego_run import forward_h_r, print_log, make_dirs  # reuse core forward & logging
 from stego.SimpleGAN import UNetRefiner, PatchDiscriminator128
+import matplotlib
 
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import os
+from dataclasses import dataclass, field
+from typing import List, Dict
 
 # -------------------------- helpers --------------------------
 # helpers (put near top of file)
 def to_m11(x):  # [0,1] -> [-1,1]
     return x.mul(2.).sub(1.)
 
-def to_01(x):   # [-1,1] -> [0,1]
+
+def to_01(x):  # [-1,1] -> [0,1]
     return x.add(1.).mul(0.5)
 
+
 class Avg:
-    def __init__(self): self.sum=0.0; self.cnt=0
+    def __init__(self): self.sum = 0.0; self.cnt = 0
+
     def update(self, v, n=1): self.sum += float(v) * n; self.cnt += n
+
     @property
     def avg(self): return self.sum / max(self.cnt, 1)
+
 
 def gan_swapped_zip(cover_loader, secret_loader, seed: int):
     rng = np.random.default_rng(seed)
@@ -33,29 +44,35 @@ def gan_swapped_zip(cover_loader, secret_loader, seed: int):
         sb = secret_batches[idxs[i % len(secret_batches)]]
         yield cb, sb
 
+
 def l1_lambda_schedule(epoch: int, total: int, high: float, low: float = 6.0) -> float:  # lowered floor (was 12.5)
     if total <= 1: return low
     t = min(max(epoch / (total - 1), 0.0), 1.0)
     return low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t))
 
+
 def smooth_labels_like(t: torch.Tensor, real: bool, eps: float = 0.05) -> torch.Tensor:
     return ((1.0 - eps) + eps * torch.rand_like(t)) if real else (eps * torch.rand_like(t))
+
 
 def add_instance_noise(x: torch.Tensor, sigma: float) -> torch.Tensor:
     if sigma <= 0: return x
     return x + sigma * torch.randn_like(x)
 
+
 def _mean_rgb(x):  # tiny colour anchor helper
-    return x.mean(dim=[2,3], keepdim=True)
+    return x.mean(dim=[2, 3], keepdim=True)
+
 
 # simple viz
 def _to_grid_img(t):
     a = t.detach().cpu()
-    if a.ndim == 4 and a.size(1) in (1,3): a = a[0]
-    if a.ndim == 3 and a.size(0) in (1,3): a = a.permute(1,2,0)
+    if a.ndim == 4 and a.size(1) in (1, 3): a = a[0]
+    if a.ndim == 3 and a.size(0) in (1, 3): a = a.permute(1, 2, 0)
     a = a.numpy()
     a = (a - a.min()) / (a.max() - a.min() + 1e-8)
     return a
+
 
 def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=6):
     import matplotlib
@@ -70,30 +87,37 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
         for j in range(n):
             axes[i, j].axis("off")
             axes[i, j].imshow(_to_grid_img(stacks[i][j]))
-            if i == 0: axes[i, j].set_title(f"#{j+1}", fontsize=11)
-        axes[i, 0].annotate(titles[i], xy=(0,0.5), xytext=(-35,0), xycoords='axes fraction',
+            if i == 0: axes[i, j].set_title(f"#{j + 1}", fontsize=11)
+        axes[i, 0].annotate(titles[i], xy=(0, 0.5), xytext=(-35, 0), xycoords='axes fraction',
                             textcoords='offset points', ha='right', va='center', fontsize=10, fontweight='bold')
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
+
 
 # -------------------------- train / eval --------------------------
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
                     device, opt, logPath, writer):
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
     bce = nn.BCEWithLogitsLoss()
-    l1  = nn.L1Loss()
+    l1 = nn.L1Loss()
     Gm, Dm = Avg(), Avg()
 
-    # stronger adversarial influence earlier via lower L1; add gentle adv ramp
+    # schedules
     cur_l1 = l1_lambda_schedule(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=6.0)
     writer.add_scalar('gan/l1_lambda', cur_l1, epoch)
     t = 0.0 if opt.gan_niter <= 1 else epoch / (opt.gan_niter - 1)
     w_adv = 1.0 + 1.0 * t  # 1 → 2 across GAN training
-    adv_sum, rec_sum, n_batches = 0.0, 0.0, 0
+    writer.add_scalar('gan/w_adv', w_adv, epoch)
+
+    # running means
+    adv_sum = rec_sum = color_sum = 0.0
+    dreal_sum = dfake_sum = 0.0
+    n_adv = n_rec = n_color = 0
+    n_dreal = n_dfake = 0
 
     for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch)):
-        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
+        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         with torch.no_grad():
@@ -101,16 +125,17 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                 Hnet, Rnet, covers, secrets, device, stage_train=False
             )
 
-        # size-match + ensure [0,1] scale into GAN
+        # match size + clamp + map to [-1,1]
         secret_target = secrets
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
             secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
-        rev_partial   = rev_partial.clamp(0, 1)
+        rev_partial = rev_partial.clamp(0, 1)
         secret_target = secret_target.clamp(0, 1)
         rev_partial = to_m11(rev_partial)
         secret_target = to_m11(secret_target)
+
         # ---- D step ----
-        do_D = (batch_i % 3 == 0)
+        do_D = (batch_i % 5 == 0)
         if do_D:
             optD.zero_grad(set_to_none=True)
             with torch.no_grad():
@@ -120,16 +145,21 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             fake_in = add_instance_noise(fake, sigma=sigma)
             pred_real = D(real_in)
             pred_fake = D(fake_in)
-            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True,  eps=0.05))
+            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True, eps=0.05))
             d_fake = bce(pred_fake, smooth_labels_like(pred_fake, real=False, eps=0.05))
             loss_D = 0.5 * (d_real + d_fake)
             loss_D.backward()
 
-            # Skip D update if it's already too strong (gives G room)
             if loss_D.item() > 0.15:
                 optD.step()
             else:
                 optD.zero_grad(set_to_none=True)
+
+            Dm.update(loss_D.item(), covers.size(0))
+            dreal_sum += float(d_real.item()); n_dreal += 1
+            dfake_sum += float(d_fake.item()); n_dfake += 1
+            writer.add_scalar('gan/d_real', d_real.item(), epoch * 1000 + batch_i)
+            writer.add_scalar('gan/d_fake', d_fake.item(), epoch * 1000 + batch_i)
 
         # ---- G step ----
         optG.zero_grad(set_to_none=True)
@@ -137,43 +167,51 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         pred_fake = D(fake)
         adv = bce(pred_fake, torch.ones_like(pred_fake))
         rec = l1(fake, secret_target)
-        # tiny colour anchor to prevent greying
         color_pen = (_mean_rgb(fake) - _mean_rgb(secret_target)).abs().mean() * 1.0
         loss_G = w_adv * adv + cur_l1 * rec + color_pen
         loss_G.backward()
         optG.step()
 
         Gm.update(loss_G.item(), covers.size(0))
-        Dm.update(loss_D.item(), covers.size(0))
-        writer.add_scalar('gan/adv_term', adv.item(), epoch)
-        writer.add_scalar('gan/rec_term', rec.item(), epoch)
 
+        # track component means
+        adv_sum += float(adv.item()); n_adv += 1
+        rec_sum += float(rec.item()); n_rec += 1
+        color_sum += float(color_pen.item()); n_color += 1
+
+        # (optional) batch-level traces
+        writer.add_scalar('gan/adv_term', adv.item(), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/rec_term', rec.item(), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/color_pen', color_pen.item(), epoch * 1000 + batch_i)
+
+    # epoch summary
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
     writer.add_scalar('gan/G_loss_avg', Gm.avg, epoch)
     writer.add_scalar('gan/D_loss_avg', Dm.avg, epoch)
-    adv_sum += float(adv.item())
-    rec_sum += float(rec.item())
-    n_batches += 1
 
-    adv_mean = adv_sum / max(1, n_batches)
-    rec_mean = rec_sum / max(1, n_batches)
     return {
         "g_loss": Gm.avg,
         "d_loss": Dm.avg,
-        "adv": adv_mean,
-        "rec": rec_mean,
+        "adv": adv_sum / max(1, n_adv),
+        "rec": rec_sum / max(1, n_rec),
+        "color_pen": color_sum / max(1, n_color),
+        "d_real": dreal_sum / max(1, n_dreal),
+        "d_fake": dfake_sum / max(1, n_dfake),
         "l1_lambda": cur_l1,
         "w_adv": w_adv,
     }
 
 
+
 def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, device, outdir, logPath):
-    Hnet.eval(); Rnet.eval(); G.eval()
+    Hnet.eval();
+    Rnet.eval();
+    G.eval()
     with torch.no_grad():
         cb = next(iter(cover_loader))
         sb = next(iter(secret_loader))
-        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
+        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
 
         container, _, _, rev_secret, rev_partial, _, _ = forward_h_r(
@@ -182,8 +220,9 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
         secret_target = secrets
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
-            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
-        rev_partial   = rev_partial.clamp(0, 1)
+            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic",
+                                          align_corners=False)
+        rev_partial = rev_partial.clamp(0, 1)
         secret_target = secret_target.clamp(0, 1)
 
         gan_out = G(rev_partial)
@@ -195,80 +234,92 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
                       n=min(5, covers.size(0)))
         print_log(f"[GAN {kind}] wrote {save_path}", logPath, debug=False)
 
-# -------------------------- training history + plots --------------------------
-from dataclasses import dataclass, field
-from typing import List, Dict
 
+# -------------------------- training history + plots --------------------------
 @dataclass
 class GanHistory:
+    # totals
     g_loss: List[float] = field(default_factory=list)
     d_loss: List[float] = field(default_factory=list)
-    adv:    List[float] = field(default_factory=list)
-    rec:    List[float] = field(default_factory=list)
+
+    # generator components
+    adv: List[float] = field(default_factory=list)
+    rec: List[float] = field(default_factory=list)
+    color_pen: List[float] = field(default_factory=list)
+
+    # discriminator components
+    d_real: List[float] = field(default_factory=list)
+    d_fake: List[float] = field(default_factory=list)
+
+    # schedules
     l1_lambda: List[float] = field(default_factory=list)
-    w_adv:  List[float] = field(default_factory=list)
+    w_adv: List[float] = field(default_factory=list)
 
     def append(self, stats: Dict[str, float]):
         self.g_loss.append(float(stats["g_loss"]))
         self.d_loss.append(float(stats["d_loss"]))
         self.adv.append(float(stats["adv"]))
         self.rec.append(float(stats["rec"]))
+        self.color_pen.append(float(stats["color_pen"]))
+        self.d_real.append(float(stats["d_real"]))
+        self.d_fake.append(float(stats["d_fake"]))
         self.l1_lambda.append(float(stats["l1_lambda"]))
         self.w_adv.append(float(stats["w_adv"]))
 
-def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_training_curves.png"):
-    """
-    Saves a single compact figure with:
-      (Top)    G vs D loss
-      (Middle) Adversarial vs L1(rec)
-      (Bottom) λ_L1 schedule and w_adv ramp
-    """
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import os
 
+def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_training_curves.png", keep_every_epoch: bool = False, epoch: int = None):
     os.makedirs(outdir, exist_ok=True)
     x = list(range(len(history.g_loss)))
+    if not x:
+        return None
 
-    fig, axes = plt.subplots(3, 1, figsize=(10, 10), dpi=110)
+    fig, axes = plt.subplots(4, 1, figsize=(10, 13), dpi=110)
 
-    # 1) G vs D
+    # 1) totals
     axes[0].plot(x, history.g_loss, label="G loss")
     axes[0].plot(x, history.d_loss, label="D loss")
     axes[0].set_title("GAN: Generator vs Discriminator Loss")
-    axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("Loss")
-    axes[0].grid(True, alpha=0.3)
-    axes[0].legend()
+    axes[0].set_xlabel("Epoch"); axes[0].set_ylabel("Loss")
+    axes[0].grid(True, alpha=0.3); axes[0].legend()
 
-    # 2) adv vs rec
+    # 2) G components
     axes[1].plot(x, history.adv, label="adv (BCE)")
     axes[1].plot(x, history.rec, label="rec (L1)")
-    axes[1].set_title("GAN: Adversarial vs Reconstruction Terms")
-    axes[1].set_xlabel("Epoch")
-    axes[1].set_ylabel("Value")
-    axes[1].grid(True, alpha=0.3)
-    axes[1].legend()
+    axes[1].plot(x, history.color_pen, label="color_pen")
+    axes[1].set_title("Generator Terms")
+    axes[1].set_xlabel("Epoch"); axes[1].set_ylabel("Value")
+    axes[1].grid(True, alpha=0.3); axes[1].legend()
 
-    # 3) λ_L1 and w_adv
-    axes[2].plot(x, history.l1_lambda, label="λ_L1")
-    axes[2].plot(x, history.w_adv, label="w_adv")
-    axes[2].set_title("Schedules: L1 Weight and Adv Ramp")
-    axes[2].set_xlabel("Epoch")
-    axes[2].set_ylabel("Weight")
-    axes[2].grid(True, alpha=0.3)
-    axes[2].legend()
+    # 3) D components
+    axes[2].plot(x, history.d_real, label="D real")
+    axes[2].plot(x, history.d_fake, label="D fake")
+    axes[2].plot(x, history.d_loss, label="D total", linestyle="--")
+    axes[2].set_title("Discriminator Terms")
+    axes[2].set_xlabel("Epoch"); axes[2].set_ylabel("Loss")
+    axes[2].grid(True, alpha=0.3); axes[2].legend()
+
+    # 4) schedules
+    axes[3].plot(x, history.l1_lambda, label="λ_L1")
+    axes[3].plot(x, history.w_adv, label="w_adv")
+    axes[3].set_title("Schedules: L1 Weight and Adv Ramp")
+    axes[3].set_xlabel("Epoch"); axes[3].set_ylabel("Weight")
+    axes[3].grid(True, alpha=0.3); axes[3].legend()
 
     plt.tight_layout()
+
+    # overwrite single file by default; or save per-epoch snapshots if requested
+    if keep_every_epoch and epoch is not None:
+        fname = f"gan_training_curves_e{epoch:03d}.png"
     save_path = os.path.join(outdir, fname)
     plt.savefig(save_path, bbox_inches="tight")
     plt.close(fig)
     return save_path
+
+
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
     G = UNetRefiner(in_ch=3, base=128).to(device)
-    D = PatchDiscriminator128(in_ch=3, base=96).to(device)
+    D = PatchDiscriminator128(in_ch=3, base=64).to(device)
     # Adam (no weight decay) + TTUR: G faster, D slower
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.0, betas=(0.5, 0.999))
     optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.25, betas=(0.5, 0.999))

@@ -17,6 +17,7 @@ from stego_run import (
 )
 from gan_run import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
 
+
 # -------------------------- args --------------------------
 def build_args():
     parser = argparse.ArgumentParser()
@@ -99,8 +100,10 @@ if __name__ == '__main__':
 
     # (optional) load pretrained
     if train_gan_only:
-        Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"), map_location='cpu'))
-        Rnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netR.pth"), map_location='cpu'))
+        Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
+                                        map_location='cpu'))
+        Rnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netR.pth"),
+                                        map_location='cpu'))
 
     if opt.ngpu > 1:
         Hnet = nn.DataParallel(Hnet).to(device)
@@ -165,7 +168,7 @@ if __name__ == '__main__':
             gan_eval_once('val', ge, val_cover_loader, val_secret_loader, Hnet, Rnet, G,
                           device, opt.gan_outdir, logPath)
 
-        plot_path = plot_gan_training(history, opt.gan_outdir)
+            plot_path = plot_gan_training(history, opt.gan_outdir)
         print_log(f"[GAN] Curves saved to {plot_path}", logPath, debug=False)
 
         gan_eval_once('test', opt.gan_niter, test_cover_loader, test_secret_loader, Hnet, Rnet, G,
