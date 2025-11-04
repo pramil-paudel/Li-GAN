@@ -25,7 +25,7 @@ def build_args():
     parser = argparse.ArgumentParser()
     # ------------------ No of epochs ----------------------
     parser.add_argument('--niter', type=int, default=100)
-    parser.add_argument('--gan_niter', type=int, default=100, help='GAN phase epochs (0 = skip)')
+    parser.add_argument('--gan_niter', type=int, default=300, help='GAN phase epochs (0 = skip)')
     # ------------------ Rest of the other Parameters -------
     parser.add_argument('--dataset', default="test")
     parser.add_argument('--workers', type=int, default=0)
@@ -57,19 +57,9 @@ def get_device_and_root():
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
     # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
 
-
-def d_sched(epoch):
-    cycles = 3
-    t = epoch / max(1, opt.gan_niter - 1)
-    return 0.05 + 0.20 * 0.5 * (1 - math.cos(2 * math.pi * cycles * t))
-
-
-def g_sched(epoch):
-    warm = 3
-    if epoch < warm: return (epoch + 1) / warm
-    t = min(1.0, (epoch - warm) / max(1, opt.gan_niter - 1 - warm))
-    return 0.30 + 0.70 * 0.5 * (1 + math.cos(math.pi * t))
-
+# cosine cool-down for G; gentle decay for D (TTUR preserved)
+g_sched = lambda e: 0.5 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.gan_niter - 1))))
+d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.gan_niter - 1)))) / 2.0
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
