@@ -1,4 +1,5 @@
 import argparse
+import math
 import multiprocessing as mp
 import os
 import re
@@ -9,13 +10,14 @@ import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from gan_run import build_gan, gan_train_epoch, gan_eval_once
+from gan_run import build_gan, gan_train_epoch, gan_eval_once, compute_l1_lambda, compute_w_adv, compute_d_controls
 from stego.HidingNetworkUpdated import SwinHidingNet6Ch
 from stego.SwinReveal import RevealNet as RevealNet
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop
 )
 from gan_run import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
+from torch.optim.lr_scheduler import LambdaLR
 
 
 # -------------------------- args --------------------------
@@ -51,9 +53,22 @@ def get_device_and_root():
     if torch.cuda.is_available():
         return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
-    # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
+    return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
-    return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
+    # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
+
+
+def d_sched(epoch):
+    cycles = 3
+    t = epoch / max(1, opt.gan_niter - 1)
+    return 0.05 + 0.20 * 0.5 * (1 - math.cos(2 * math.pi * cycles * t))
+
+
+def g_sched(epoch):
+    warm = 3
+    if epoch < warm: return (epoch + 1) / warm
+    t = min(1.0, (epoch - warm) / max(1, opt.gan_niter - 1 - warm))
+    return 0.30 + 0.70 * 0.5 * (1 + math.cos(math.pi * t))
 
 
 # -------------------------- main --------------------------
@@ -154,7 +169,12 @@ if __name__ == '__main__':
     if opt.gan_niter > 0:
         make_dirs(opt.gan_outdir)
         G, D, optG, optD = build_gan(device, opt)
+        schedG = LambdaLR(optG, lr_lambda=g_sched)
+        schedD = LambdaLR(optD, lr_lambda=d_sched)
         for ge in range(opt.gan_niter):
+            cur_l1 = compute_l1_lambda(ge, opt.gan_niter, opt.gan_lambda_l1, low=8.0)
+            w_adv = compute_w_adv(ge, opt.gan_niter)
+            d_stride, sigma_epoch = compute_d_controls(ge, cycle_len=getattr(opt, "gan_d_cycle", 20))
             stats = gan_train_epoch(
                 ge,
                 cover_loader=train_cover_loader,
@@ -162,6 +182,7 @@ if __name__ == '__main__':
                 Hnet=Hnet, Rnet=Rnet,
                 G=G, D=D, optG=optG, optD=optD,
                 device=device, opt=opt, logPath=logPath, writer=writer,
+                cur_l1=cur_l1, w_adv=w_adv, d_stride=d_stride, sigma_epoch=sigma_epoch
             )
             history.append(stats)
 
@@ -169,10 +190,11 @@ if __name__ == '__main__':
                           device, opt.gan_outdir, logPath)
 
             plot_path = plot_gan_training(history, opt.gan_outdir)
-        print_log(f"[GAN] Curves saved to {plot_path}", logPath, debug=False)
 
+            print_log(f"[GAN] Curves saved to {plot_path}", logPath, debug=False)
+            schedG.step()
+            schedD.step()
         gan_eval_once('test', opt.gan_niter, test_cover_loader, test_secret_loader, Hnet, Rnet, G,
                       device, opt.gan_outdir, logPath)
-
     writer.close()
     print("completed !!")

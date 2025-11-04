@@ -16,6 +16,7 @@ import os
 from dataclasses import dataclass, field
 from typing import List, Dict
 
+
 # -------------------------- helpers --------------------------
 # helpers (put near top of file)
 def to_m11(x):  # [0,1] -> [-1,1]
@@ -97,29 +98,67 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     plt.close(fig)
 
 
+def compute_l1_lambda(epoch, total, high, low=8.0):
+    if total <= 1: return low
+    t = min(max(epoch / (total - 1), 0.0), 1.0)
+    return low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t))
+
+
+def compute_w_adv(epoch, total):
+    t = 0.0 if total <= 1 else epoch / (total - 1)
+    # late taper to avoid collapse
+    w = 1.0 + 1.0 * t
+    if t > 0.85:
+        w *= 1.0 - 0.5 * (t - 0.85) / 0.15
+    return w
+
+
+def compute_d_controls(epoch, cycle_len=20):
+    phase = (epoch % cycle_len) / max(1, cycle_len)
+    d_strength = 0.5 * (1.0 - math.cos(2 * math.pi * phase))  # 0..1
+    stride_min, stride_max = 3, 9
+    d_stride = int(round(stride_max - d_strength * (stride_max - stride_min)))
+    sigma = 0.00 + d_strength * (0.06 - 0.00)
+    return d_stride, sigma
+
+
+def g_sched(epoch):
+    warm = 3
+    if epoch < warm: return (epoch + 1) / warm
+    t = min(1.0, (epoch - warm) / max(1, opt.gan_niter - 1 - warm))
+    return 0.30 + 0.70 * 0.5 * (1 + math.cos(math.pi * t))
+
+
 # -------------------------- train / eval --------------------------
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
-                    device, opt, logPath, writer):
+                    device, opt, logPath, writer,
+                    cur_l1=None, w_adv=None, d_stride=None, sigma_epoch=None):
+    # ---- use provided controls (fallbacks only if None) ----
+    if cur_l1 is None:
+        cur_l1 = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
+    if w_adv is None:
+        w_adv = compute_w_adv(epoch, total=opt.gan_niter)
+    if d_stride is None or sigma_epoch is None:
+        d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
+
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
     bce = nn.BCEWithLogitsLoss()
-    l1 = nn.L1Loss()
+    l1  = nn.L1Loss()
     Gm, Dm = Avg(), Avg()
 
-    # schedules
-    cur_l1 = l1_lambda_schedule(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=6.0)
+    # log the schedules that are actually used
     writer.add_scalar('gan/l1_lambda', cur_l1, epoch)
-    t = 0.0 if opt.gan_niter <= 1 else epoch / (opt.gan_niter - 1)
-    w_adv = 1.0 + 1.0 * t  # 1 → 2 across GAN training
     writer.add_scalar('gan/w_adv', w_adv, epoch)
+    writer.add_scalar('gan/d_stride', d_stride, epoch)
+    writer.add_scalar('gan/sigma_epoch', sigma_epoch, epoch)
 
-    # running means
     adv_sum = rec_sum = color_sum = 0.0
     dreal_sum = dfake_sum = 0.0
     n_adv = n_rec = n_color = 0
     n_dreal = n_dfake = 0
 
     for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch)):
-        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
+        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         with torch.no_grad():
@@ -127,32 +166,33 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                 Hnet, Rnet, covers, secrets, device, stage_train=False
             )
 
-        # match size + clamp + map to [-1,1]
+        # size / scale
         secret_target = secrets
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
             secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
-        rev_partial = rev_partial.clamp(0, 1)
-        secret_target = secret_target.clamp(0, 1)
-        rev_partial = to_m11(rev_partial)
-        secret_target = to_m11(secret_target)
+        rev_partial   = to_m11(rev_partial.clamp(0, 1))
+        secret_target = to_m11(secret_target.clamp(0, 1))
 
-        # ---- D step ----
-        do_D = (batch_i % 10 == 0)
+        # ---- D step (cyclic stride + noise) ----
+        do_D = (batch_i % d_stride == 0)
         if do_D:
             optD.zero_grad(set_to_none=True)
             with torch.no_grad():
                 fake = G(rev_partial.detach())
-            sigma = 0.03 if epoch < 30 else 0.01
-            real_in = add_instance_noise(secret_target, sigma=sigma)
-            fake_in = add_instance_noise(fake, sigma=sigma)
+
+            real_in = add_instance_noise(secret_target, sigma=sigma_epoch)
+            fake_in = add_instance_noise(fake,          sigma=sigma_epoch)
+
             pred_real = D(real_in)
             pred_fake = D(fake_in)
-            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True, eps=0.05))
+
+            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True,  eps=0.05))
             d_fake = bce(pred_fake, smooth_labels_like(pred_fake, real=False, eps=0.05))
             loss_D = 0.5 * (d_real + d_fake)
             loss_D.backward()
 
             if loss_D.item() > 0.15:
+                torch.nn.utils.clip_grad_norm_(D.parameters(), 0.5)
                 optD.step()
             else:
                 optD.zero_grad(set_to_none=True)
@@ -167,43 +207,40 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         optG.zero_grad(set_to_none=True)
         fake = G(rev_partial)
         pred_fake = D(fake)
-        adv = bce(pred_fake, torch.ones_like(pred_fake))
-        rec = l1(fake, secret_target)
-        color_pen = (_mean_rgb(fake) - _mean_rgb(secret_target)).abs().mean() * 1.0
-        loss_G = w_adv * adv + cur_l1 * rec + color_pen
+
+        adv   = bce(pred_fake, torch.ones_like(pred_fake))
+        rec   = l1(fake, secret_target)
+        color = (_mean_rgb(fake) - _mean_rgb(secret_target)).abs().mean() * 1.0
+
+        loss_G = w_adv * adv + cur_l1 * rec + color
         loss_G.backward()
+        torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
         optG.step()
 
         Gm.update(loss_G.item(), covers.size(0))
 
-        # track component means
-        adv_sum += float(adv.item()); n_adv += 1
-        rec_sum += float(rec.item()); n_rec += 1
-        color_sum += float(color_pen.item()); n_color += 1
+        adv_sum   += float(adv.item());   n_adv   += 1
+        rec_sum   += float(rec.item());   n_rec   += 1
+        color_sum += float(color.item()); n_color += 1
 
-        # (optional) batch-level traces
-        writer.add_scalar('gan/adv_term', adv.item(), epoch * 1000 + batch_i)
-        writer.add_scalar('gan/rec_term', rec.item(), epoch * 1000 + batch_i)
-        writer.add_scalar('gan/color_pen', color_pen.item(), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/adv_term',   adv.item(),   epoch * 1000 + batch_i)
+        writer.add_scalar('gan/rec_term',   rec.item(),   epoch * 1000 + batch_i)
+        writer.add_scalar('gan/color_pen',  color.item(), epoch * 1000 + batch_i)
 
-    # epoch summary
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
     writer.add_scalar('gan/G_loss_avg', Gm.avg, epoch)
     writer.add_scalar('gan/D_loss_avg', Dm.avg, epoch)
 
     return {
-        "g_loss": Gm.avg,
-        "d_loss": Dm.avg,
+        "g_loss": Gm.avg, "d_loss": Dm.avg,
         "adv": adv_sum / max(1, n_adv),
         "rec": rec_sum / max(1, n_rec),
         "color_pen": color_sum / max(1, n_color),
         "d_real": dreal_sum / max(1, n_dreal),
         "d_fake": dfake_sum / max(1, n_dfake),
-        "l1_lambda": cur_l1,
-        "w_adv": w_adv,
+        "l1_lambda": cur_l1, "w_adv": w_adv,
     }
-
 
 
 def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, device, outdir, logPath):
@@ -269,7 +306,8 @@ class GanHistory:
         self.w_adv.append(float(stats["w_adv"]))
 
 
-def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_training_curves.png", keep_every_epoch: bool = False, epoch: int = None):
+def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_training_curves.png",
+                      keep_every_epoch: bool = False, epoch: int = None):
     os.makedirs(outdir, exist_ok=True)
     x = list(range(len(history.g_loss)))
     if not x:
@@ -281,31 +319,39 @@ def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_traini
     axes[0].plot(x, history.g_loss, label="G loss")
     axes[0].plot(x, history.d_loss, label="D loss")
     axes[0].set_title("GAN: Generator vs Discriminator Loss")
-    axes[0].set_xlabel("Epoch"); axes[0].set_ylabel("Loss")
-    axes[0].grid(True, alpha=0.3); axes[0].legend()
+    axes[0].set_xlabel("Epoch");
+    axes[0].set_ylabel("Loss")
+    axes[0].grid(True, alpha=0.3);
+    axes[0].legend()
 
     # 2) G components
     axes[1].plot(x, history.adv, label="adv (BCE)")
     axes[1].plot(x, history.rec, label="rec (L1)")
     axes[1].plot(x, history.color_pen, label="color_pen")
     axes[1].set_title("Generator Terms")
-    axes[1].set_xlabel("Epoch"); axes[1].set_ylabel("Value")
-    axes[1].grid(True, alpha=0.3); axes[1].legend()
+    axes[1].set_xlabel("Epoch");
+    axes[1].set_ylabel("Value")
+    axes[1].grid(True, alpha=0.3);
+    axes[1].legend()
 
     # 3) D components
     axes[2].plot(x, history.d_real, label="D real")
     axes[2].plot(x, history.d_fake, label="D fake")
     axes[2].plot(x, history.d_loss, label="D total", linestyle="--")
     axes[2].set_title("Discriminator Terms")
-    axes[2].set_xlabel("Epoch"); axes[2].set_ylabel("Loss")
-    axes[2].grid(True, alpha=0.3); axes[2].legend()
+    axes[2].set_xlabel("Epoch");
+    axes[2].set_ylabel("Loss")
+    axes[2].grid(True, alpha=0.3);
+    axes[2].legend()
 
     # 4) schedules
     axes[3].plot(x, history.l1_lambda, label="λ_L1")
     axes[3].plot(x, history.w_adv, label="w_adv")
     axes[3].set_title("Schedules: L1 Weight and Adv Ramp")
-    axes[3].set_xlabel("Epoch"); axes[3].set_ylabel("Weight")
-    axes[3].grid(True, alpha=0.3); axes[3].legend()
+    axes[3].set_xlabel("Epoch");
+    axes[3].set_ylabel("Weight")
+    axes[3].grid(True, alpha=0.3);
+    axes[3].legend()
 
     plt.tight_layout()
 
@@ -323,6 +369,11 @@ def build_gan(device, opt):
     G = UNetRefiner(in_ch=3, base=128).to(device)
     D = PatchDiscriminator128(in_ch=3, base=64).to(device)
     # Adam (no weight decay) + TTUR: G faster, D slower
-    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.0, betas=(0.5, 0.999))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.1, betas=(0.5, 0.999))
+    # --- build_gan(...) ---
+    optG = torch.optim.Adam(G.parameters(),
+                            lr=opt.gan_lr * 2.6,  # was *2.0
+                            betas=(0.5, 0.99))  # quicker adaptation
+    optD = torch.optim.Adam(D.parameters(),
+                            lr=opt.gan_lr * 0.08,  # was *0.10
+                            betas=(0.5, 0.999))
     return G, D, optG, optD
