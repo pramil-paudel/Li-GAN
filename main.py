@@ -21,7 +21,7 @@ from gan_run import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_
 def build_args():
     parser = argparse.ArgumentParser()
     # ------------------ No of epochs ----------------------
-    parser.add_argument('--niter', type=int, default=2)
+    parser.add_argument('--niter', type=int, default=100)
     parser.add_argument('--gan_niter', type=int, default=100, help='GAN phase epochs (0 = skip)')
     # ------------------ Rest of the other Parameters -------
     parser.add_argument('--dataset', default="test")
@@ -152,14 +152,6 @@ if __name__ == '__main__':
         make_dirs(opt.gan_outdir)
         G, D, optG, optD = build_gan(device, opt)
         for ge in range(opt.gan_niter):
-            gan_train_epoch(
-                ge,
-                cover_loader=train_cover_loader,
-                secret_loader=train_secret_loader,
-                Hnet=Hnet, Rnet=Rnet,
-                G=G, D=D, optG=optG, optD=optD,
-                device=device, opt=opt, logPath=logPath, writer=writer,
-            )
             stats = gan_train_epoch(
                 ge,
                 cover_loader=train_cover_loader,
@@ -172,9 +164,12 @@ if __name__ == '__main__':
 
             gan_eval_once('val', ge, val_cover_loader, val_secret_loader, Hnet, Rnet, G,
                           device, opt.gan_outdir, logPath)
+
         plot_path = plot_gan_training(history, opt.gan_outdir)
         print_log(f"[GAN] Curves saved to {plot_path}", logPath, debug=False)
+
         gan_eval_once('test', opt.gan_niter, test_cover_loader, test_secret_loader, Hnet, Rnet, G,
                       device, opt.gan_outdir, logPath)
+
     writer.close()
     print("completed !!")

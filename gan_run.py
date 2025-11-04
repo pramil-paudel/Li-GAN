@@ -11,6 +11,13 @@ from stego.SimpleGAN import UNetRefiner, PatchDiscriminator128
 
 
 # -------------------------- helpers --------------------------
+# helpers (put near top of file)
+def to_m11(x):  # [0,1] -> [-1,1]
+    return x.mul(2.).sub(1.)
+
+def to_01(x):   # [-1,1] -> [0,1]
+    return x.add(1.).mul(0.5)
+
 class Avg:
     def __init__(self): self.sum=0.0; self.cnt=0
     def update(self, v, n=1): self.sum += float(v) * n; self.cnt += n
@@ -70,7 +77,6 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
 
-
 # -------------------------- train / eval --------------------------
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
                     device, opt, logPath, writer):
@@ -86,7 +92,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     w_adv = 1.0 + 1.0 * t  # 1 → 2 across GAN training
     adv_sum, rec_sum, n_batches = 0.0, 0.0, 0
 
-    for (cb, sb) in gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch):
+    for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch)):
         covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
@@ -101,26 +107,29 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
         rev_partial   = rev_partial.clamp(0, 1)
         secret_target = secret_target.clamp(0, 1)
-
+        rev_partial = to_m11(rev_partial)
+        secret_target = to_m11(secret_target)
         # ---- D step ----
-        optD.zero_grad(set_to_none=True)
-        with torch.no_grad():
-            fake = G(rev_partial.detach())
-        sigma = 0.03 if epoch < 30 else 0.01
-        real_in = add_instance_noise(secret_target, sigma=sigma)
-        fake_in = add_instance_noise(fake, sigma=sigma)
-        pred_real = D(real_in)
-        pred_fake = D(fake_in)
-        d_real = bce(pred_real, smooth_labels_like(pred_real, real=True,  eps=0.05))
-        d_fake = bce(pred_fake, smooth_labels_like(pred_fake, real=False, eps=0.05))
-        loss_D = 0.5 * (d_real + d_fake)
-        loss_D.backward()
-
-        # Skip D update if it's already too strong (gives G room)
-        if loss_D.item() > 0.15:
-            optD.step()
-        else:
+        do_D = (batch_i % 3 == 0)
+        if do_D:
             optD.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                fake = G(rev_partial.detach())
+            sigma = 0.03 if epoch < 30 else 0.01
+            real_in = add_instance_noise(secret_target, sigma=sigma)
+            fake_in = add_instance_noise(fake, sigma=sigma)
+            pred_real = D(real_in)
+            pred_fake = D(fake_in)
+            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True,  eps=0.05))
+            d_fake = bce(pred_fake, smooth_labels_like(pred_fake, real=False, eps=0.05))
+            loss_D = 0.5 * (d_real + d_fake)
+            loss_D.backward()
+
+            # Skip D update if it's already too strong (gives G room)
+            if loss_D.item() > 0.15:
+                optD.step()
+            else:
+                optD.zero_grad(set_to_none=True)
 
         # ---- G step ----
         optG.zero_grad(set_to_none=True)
@@ -143,6 +152,9 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     print_log(msg, logPath, debug=opt.debug)
     writer.add_scalar('gan/G_loss_avg', Gm.avg, epoch)
     writer.add_scalar('gan/D_loss_avg', Dm.avg, epoch)
+    adv_sum += float(adv.item())
+    rec_sum += float(rec.item())
+    n_batches += 1
 
     adv_mean = adv_sum / max(1, n_batches)
     rec_mean = rec_sum / max(1, n_batches)
@@ -175,6 +187,7 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
         secret_target = secret_target.clamp(0, 1)
 
         gan_out = G(rev_partial)
+        gan_out = to_01(gan_out).clamp(0, 1)
 
         os.makedirs(outdir, exist_ok=True)
         save_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_b0.png")
@@ -258,5 +271,5 @@ def build_gan(device, opt):
     D = PatchDiscriminator128(in_ch=3, base=96).to(device)
     # Adam (no weight decay) + TTUR: G faster, D slower
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.0, betas=(0.5, 0.999))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.25, betas=(0.5, 0.999))
     return G, D, optG, optD
