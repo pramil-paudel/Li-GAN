@@ -45,8 +45,10 @@ def gan_swapped_zip(cover_loader, secret_loader, seed: int):
         yield cb, sb
 
 
-def l1_lambda_schedule(epoch: int, total: int, high: float, low: float = 6.0) -> float:  # lowered floor (was 12.5)
-    if total <= 1: return low
+def l1_lambda_schedule(epoch: int, total: int, high: float, low: float = 3.0) -> float:
+    """Cosine decay: high → low over total epochs (lower floor to give GAN room)."""
+    if total <= 1:
+        return low
     t = min(max(epoch / (total - 1), 0.0), 1.0)
     return low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t))
 
