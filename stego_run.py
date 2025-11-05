@@ -169,7 +169,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
         rev_secret = rev_secret[0]
 
     # 7) Partial reconstruction (for viz)
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V6(rev_secret).to(device)
+    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7(rev_secret).to(device)
 
     # 8) Secret fidelity
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
