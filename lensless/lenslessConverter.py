@@ -1,20 +1,11 @@
-import numpy as np
-import torch
-from PIL import Image, ImageFilter
 from scipy.signal import max_len_seq
-import matplotlib.pyplot as plt
-import cv2
-import numpy as np
-from PIL import Image, ImageFilter
-import random
-import torch
-import numpy as np
 from PIL import Image
 from typing import Optional
 import numpy as np
 import torch
-
-
+import numpy as np
+import torch
+from PIL import Image
 
 numScenePix = 64
 numMaskPix = 63
@@ -204,6 +195,7 @@ def create_mask_for_lensless_second_version():
 
     return crop_img, crop_sensor, psf
 
+
 def convert_image_to_lensless(image):
     # This returns an image with noise and lensless transformation
     crop_img, crop_sensor, psf = create_mask_for_lensless()
@@ -222,6 +214,42 @@ def convert_image_to_lensless(image):
     y_im = 255 * y_im
     y_im = y_im.transpose(1, 2, 0).astype(np.uint8)
     return y_im
+
+
+def reconstruct_an_image(image):
+    image = np.array(image)
+    # --- minimal change: use float32 for FFT math ---
+    image = image.transpose(2, 0, 1).astype(np.float32)  # was uint8
+
+    crop_img, crop_sensor, psf = create_mask_for_lensless()
+    fullLength = numSensorPix + numScenePix - 1
+
+    psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
+
+    # --- minimal change: epsilon in denom to avoid /0 ---
+    lambda_snr = float(np.sqrt(std))
+    eps = 1e-8
+    denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
+
+    xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
+    xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
+
+    # --- minimal change: safe per-channel normalize ---
+    all_zero = not np.any(xhat)
+    if not all_zero:
+        # per-channel min/max with keepdims
+        ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
+        ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
+        span = np.maximum(ch_max - ch_min, eps)
+        xhat = (xhat - ch_min) / span
+
+    # --- minimal change: scrub NaN/Inf just in case ---
+    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
+
+    xhat = xhat * 255.0
+    xhat = xhat.transpose(1, 2, 0).astype(np.uint8)
+    return xhat
+
 
 def convert_into_lensless(input_tensor, center_size=(64, 64)):
     image_array = []
@@ -245,18 +273,21 @@ def convert_into_lensless(input_tensor, center_size=(64, 64)):
             image_array.append(center_patch.transpose(2, 0, 1))
     return torch.from_numpy(np.stack(image_array)).float()
 
+
 def _to01_from_m11(t: torch.Tensor) -> torch.Tensor:
     # Map [-1,1] -> [0,1] safely
     return t.clamp(-1.0, 1.0).mul(0.5).add(0.5)
 
+
 def _down_to_64_hwc01(x_chw01: torch.Tensor) -> np.ndarray:
     # x_chw01: (3,H,W) torch float in [0,1]
-    if x_chw01.shape[-2:] != (64,64):
+    if x_chw01.shape[-2:] != (64, 64):
         x_chw01 = torch.nn.functional.interpolate(
-            x_chw01.unsqueeze(0), size=(64,64),
+            x_chw01.unsqueeze(0), size=(64, 64),
             mode="bicubic", align_corners=False
         ).squeeze(0)
-    return x_chw01.detach().cpu().float().numpy().transpose(1,2,0)
+    return x_chw01.detach().cpu().float().numpy().transpose(1, 2, 0)
+
 
 def _gaussian_prefilter_hwc01(img_hwc01: np.ndarray, sigma_space: float = 0.8) -> np.ndarray:
     # Super-light, separable 3×3-ish smoothing via box-gauss approximation.
@@ -269,12 +300,13 @@ def _gaussian_prefilter_hwc01(img_hwc01: np.ndarray, sigma_space: float = 0.8) -
     w = np.array([1, 2, 1], dtype=np.float32)
     w = w / w.sum()
     # Horizontal
-    tmp = np.pad(img_hwc01, ((0,0),(pad,pad),(0,0)), mode='edge')
-    tmp = (w[0]*tmp[:,0:W,:] + w[1]*tmp[:,1:W+1,:] + w[2]*tmp[:,2:W+2,:])
+    tmp = np.pad(img_hwc01, ((0, 0), (pad, pad), (0, 0)), mode='edge')
+    tmp = (w[0] * tmp[:, 0:W, :] + w[1] * tmp[:, 1:W + 1, :] + w[2] * tmp[:, 2:W + 2, :])
     # Vertical
-    tmp2 = np.pad(tmp, ((pad,pad),(0,0),(0,0)), mode='edge')
-    out = (w[0]*tmp2[0:H,:,:] + w[1]*tmp2[1:H+1,:,:] + w[2]*tmp2[2:H+2,:,:])
+    tmp2 = np.pad(tmp, ((pad, pad), (0, 0), (0, 0)), mode='edge')
+    out = (w[0] * tmp2[0:H, :, :] + w[1] * tmp2[1:H + 1, :, :] + w[2] * tmp2[2:H + 2, :, :])
     return out
+
 
 def _joint_bilateral_hwc01(src_hwc01: np.ndarray,
                            guide_hwc01: np.ndarray,
@@ -300,18 +332,18 @@ def _joint_bilateral_hwc01(src_hwc01: np.ndarray,
 
     # Pad arrays for easy neighborhood access
     pad = R
-    src_pad   = np.pad(src_hwc01,   ((pad,pad),(pad,pad),(0,0)), mode='edge')
-    guide_pad = np.pad(guide_hwc01, ((pad,pad),(pad,pad),(0,0)), mode='edge')
+    src_pad = np.pad(src_hwc01, ((pad, pad), (pad, pad), (0, 0)), mode='edge')
+    guide_pad = np.pad(guide_hwc01, ((pad, pad), (pad, pad), (0, 0)), mode='edge')
 
     # Iterate over neighborhood offsets
-    for dy in range(-R, R+1):
-        for dx in range(-R, R+1):
+    for dy in range(-R, R + 1):
+        for dx in range(-R, R + 1):
             # spatial weight (scalar)
-            w_spatial = np.exp(-(dx*dx + dy*dy) / s2).astype(np.float32)
+            w_spatial = np.exp(-(dx * dx + dy * dy) / s2).astype(np.float32)
 
             # gather neighbor slices
-            nb_src   = src_pad[pad+dy:pad+dy+H, pad+dx:pad+dx+W, :]    # H×W×C
-            nb_guide = guide_pad[pad+dy:pad+dy+H, pad+dx:pad+dx+W, :]  # H×W×C
+            nb_src = src_pad[pad + dy:pad + dy + H, pad + dx:pad + dx + W, :]  # H×W×C
+            nb_guide = guide_pad[pad + dy:pad + dy + H, pad + dx:pad + dx + W, :]  # H×W×C
 
             # range weight from guide (per-pixel, per-channel → reduce to per-pixel)
             diff = nb_guide - guide_hwc01
@@ -325,6 +357,7 @@ def _joint_bilateral_hwc01(src_hwc01: np.ndarray,
 
     out /= np.maximum(norm, 1e-8)
     return np.clip(out, 0.0, 1.0).astype(np.float32)
+
 
 def partial_reconstruct_tensor_rev_V5(rev_partial_batch: torch.Tensor,
                                       container_batch: Optional[torch.Tensor] = None,
@@ -345,7 +378,7 @@ def partial_reconstruct_tensor_rev_V5(rev_partial_batch: torch.Tensor,
             rev_chw = rev_partial_batch[b]  # 3×64×64 (in [-1,1])
             # [-1,1] → [0,1]
             rev01_chw = _to01_from_m11(rev_chw)
-            rev01_hwc = rev01_chw.detach().cpu().float().numpy().transpose(1,2,0)  # 64×64×3
+            rev01_hwc = rev01_chw.detach().cpu().float().numpy().transpose(1, 2, 0)  # 64×64×3
 
             # Guidance (downscale container to 64×64 if provided)
             if use_guided and (container_batch is not None):
@@ -364,7 +397,7 @@ def partial_reconstruct_tensor_rev_V5(rev_partial_batch: torch.Tensor,
             # ---- Pad 64 -> 128 (centered), keep float32 ----
             padded = np.zeros((128, 128, 3), dtype=np.float32)
             h_offset = w_offset = 32
-            padded[h_offset:h_offset+64, w_offset:w_offset+64, :] = filt_hwc
+            padded[h_offset:h_offset + 64, w_offset:w_offset + 64, :] = filt_hwc
 
             # ---- Reconstruction math (same as V4) ----
             img_f = padded.transpose(2, 0, 1).astype(np.float32)  # C,H,W
@@ -399,16 +432,13 @@ def partial_reconstruct_tensor_rev_V5(rev_partial_batch: torch.Tensor,
 
     return torch.stack(outs)
 
-import numpy as np
-import torch
-from typing import Optional
 
 def partial_reconstruct_tensor_rev_V6(
-    rev_partial_batch: torch.Tensor,
-    *,
-    checker_suppress: float = 0.7,   # 0..1, how much of the π,π component to remove
-    taper_strength: float = 0.10,    # 0..1, 0=no taper, 0.1 is very light
-    eps: float = 1e-8
+        rev_partial_batch: torch.Tensor,
+        *,
+        checker_suppress: float = 0.7,  # 0..1, how much of the π,π component to remove
+        taper_strength: float = 0.10,  # 0..1, 0=no taper, 0.1 is very light
+        eps: float = 1e-8
 ):
     """
     V6 (simple & robust):
@@ -434,7 +464,7 @@ def partial_reconstruct_tensor_rev_V6(
         H = W = 128
         yy = np.hanning(H)
         xx = np.hanning(W)
-        taper2d = np.outer(yy, xx).astype(np.float32)            # 0..1, max at center
+        taper2d = np.outer(yy, xx).astype(np.float32)  # 0..1, max at center
         # Mix with identity via taper_strength
         taper2d = (1.0 - taper_strength) + taper_strength * taper2d  # ~0.9..1.0 when strength=0.1
 
@@ -493,5 +523,59 @@ def partial_reconstruct_tensor_rev_V6(
             # ---- 7) Back to torch ----
             rec = torch.from_numpy(y).contiguous()  # (3,Hc,Wc) in [0,1], float32
             outs.append(rec)
+
+    return torch.stack(outs)
+
+
+import numpy as np
+import torch
+from PIL import Image
+
+def partial_reconstruct_tensor_rev_V7(
+    lensless_center_batch: torch.Tensor,   # (B,3,64,64) lensless center patches in [-1,1] or [0,1]
+) -> torch.Tensor:
+    """
+    Steps (exactly as specified):
+      1) Keep the original 64×64 *lensless* center patch.
+      2) Treat that patch as a scene; call convert_image_to_lensless -> full 128×128 lensless estimate.
+      3) Paste the original 64×64 lensless patch into the center of that 128×128 estimate.
+      4) Send the 128×128 lensless image to reconstruct_an_image (your existing recon).
+      5) Return the reconstructed *space-domain* image as a tensor in [0,1].
+
+    Output: (B,3,H,W) float in [0,1]
+    """
+    assert lensless_center_batch.dim() == 4 and lensless_center_batch.size(1) == 3, \
+        "Expect (B,3,64,64) lensless center patches"
+
+    B = lensless_center_batch.size(0)
+    outs = []
+
+    with torch.no_grad():
+        for b in range(B):
+            # 1) original 64×64 lensless patch -> uint8 HWC
+            patch = lensless_center_batch[b]
+            if patch.min() < 0:  # support [-1,1] or [0,1]
+                patch01 = patch.clamp(-1, 1).mul(0.5).add(0.5)
+            else:
+                patch01 = patch.clamp(0, 1)
+            patch_u8 = (patch01.cpu().numpy() * 255.0).round().astype(np.uint8)   # (3,64,64)
+            patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))                      # (64,64,3)
+
+            # 2) “pretend as scene” → lensless full frame (expects 128×128 from your pipeline)
+            y_est_u8 = convert_image_to_lensless(Image.fromarray(patch_hwc_u8))    # (Hs,Ws,3) uint8
+            Hs, Ws, _ = y_est_u8.shape
+
+            # 3) paste original 64×64 lensless patch into center
+            ys = (Hs - 64) // 2
+            xs = (Ws - 64) // 2
+            y_est_u8[ys:ys+64, xs:xs+64, :] = patch_hwc_u8
+
+            # 4) send to your reconstruction (lensless 128×128 -> space domain)
+            rec_u8 = reconstruct_an_image(y_est_u8)                                # (H,W,3) uint8 (0..255)
+
+            # 5) to torch CHW in [0,1]
+            rec = rec_u8.astype(np.float32) / 255.0
+            rec_chw = torch.from_numpy(np.transpose(rec, (2, 0, 1))).contiguous()
+            outs.append(rec_chw)
 
     return torch.stack(outs)
