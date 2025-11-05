@@ -366,7 +366,7 @@ def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_traini
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(in_ch=3, base=128).to(device)
+    G = UNetRefiner(in_ch=3, base=64).to(device)
     D = PatchDiscriminator128(in_ch=3, base=64).to(device)
     # Adam (no weight decay) + TTUR: G faster, D slower
     # --- build_gan(...) ---
