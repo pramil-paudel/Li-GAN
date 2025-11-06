@@ -15,8 +15,10 @@ import matplotlib.pyplot as plt
 import os
 from dataclasses import dataclass, field
 from typing import List, Dict
-
-
+from torchvision.models import vgg16, VGG16_Weights
+import os
+import matplotlib as mpl
+from matplotlib.ticker import MaxNLocator
 # -------------------------- helpers --------------------------
 # helpers (put near top of file)
 def to_m11(x):  # [0,1] -> [-1,1]
@@ -128,6 +130,68 @@ def g_sched(epoch):
     t = min(1.0, (epoch - warm) / max(1, opt.gan_niter - 1 - warm))
     return 0.30 + 0.70 * 0.5 * (1 + math.cos(math.pi * t))
 
+#--------------------------- Feature Extractor -------------------
+class VGGPerceptual(torch.nn.Module):
+    """
+    Lightweight VGG16 feature extractor for perceptual loss.
+    Returns features from shallow/mid layers to capture edges & textures.
+    """
+    def __init__(self, resize_to_224=False):
+        super().__init__()
+        assert vgg16 is not None, "torchvision is required for VGG perceptual loss"
+        weights = VGG16_Weights.IMAGENET1K_V1 if VGG16_Weights is not None else None
+        vgg = vgg16(weights=weights).features.eval()
+        # freeze
+        for p in vgg.parameters(): p.requires_grad_(False)
+        # slices roughly up to relu1_2, relu2_2, relu3_3, relu4_3
+        cut_idx = [4, 9, 16, 23]  # (inclusive endpoints)
+        self.blocks = torch.nn.ModuleList([
+            torch.nn.Sequential(*[vgg[i] for i in range(0,  cut_idx[0]+1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[0]+1, cut_idx[1]+1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[1]+1, cut_idx[2]+1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[2]+1, cut_idx[3]+1)]),
+        ])
+        self.resize_to_224 = resize_to_224
+        # imagenet norm buffers
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1,3,1,1))
+        self.register_buffer("std",  torch.tensor([0.229, 0.224, 0.225]).view(1,3,1,1))
+
+    @torch.no_grad()
+    def _prep(self, x):  # x in [0,1]
+        if self.resize_to_224:
+            x = F.interpolate(x, size=(224,224), mode="bilinear", align_corners=False)
+        return (x - self.mean) / self.std
+
+    def forward(self, x):  # x in [0,1]
+        x = self._prep(x)
+        feats = []
+        cur = x
+        for blk in self.blocks:
+            cur = blk(cur)
+            feats.append(cur)
+        return feats
+
+
+def perceptual_loss(vgg: VGGPerceptual, x01: torch.Tensor, y01: torch.Tensor) -> torch.Tensor:
+    """
+    x01, y01 in [0,1]. Uses L1 over multi-layer VGG features.
+    """
+    fx = vgg(x01)
+    fy = vgg(y01)
+    loss = 0.0
+    for a, b in zip(fx, fy):
+        loss = loss + torch.mean(torch.abs(a - b))
+    return loss
+
+def compute_w_perc(epoch: int, total: int, max_w: float = 0.12, start_frac: float = 0.25) -> float:
+    """
+    Linearly ramps from 0 → max_w after start_frac of training.
+    Keeps it gentle so it doesn't fight L1 early.
+    """
+    if total <= 1: return max_w
+    t = epoch / (total - 1)
+    if t <= start_frac: return 0.0
+    return max_w * min(1.0, (t - start_frac) / max(1e-6, 1.0 - start_frac))
 
 # -------------------------- train / eval --------------------------
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
@@ -156,6 +220,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     dreal_sum = dfake_sum = 0.0
     n_adv = n_rec = n_color = 0
     n_dreal = n_dfake = 0
+    perc_sum = n_perc =0
 
     for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch)):
         covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
@@ -204,28 +269,45 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             writer.add_scalar('gan/d_fake', d_fake.item(), epoch * 1000 + batch_i)
 
         # ---- G step ----
+        # ---- G step ----
         optG.zero_grad(set_to_none=True)
         fake = G(rev_partial)
         pred_fake = D(fake)
 
-        adv   = bce(pred_fake, torch.ones_like(pred_fake))
-        rec   = l1(fake, secret_target)
-        color = (_mean_rgb(fake) - _mean_rgb(secret_target)).abs().mean() * 1.0
+        adv = bce(pred_fake, torch.ones_like(pred_fake))
+        rec = l1(fake, secret_target)
 
-        loss_G = w_adv * adv + cur_l1 * rec + color
+        # VGG perceptual (cache once)
+        if not hasattr(gan_train_epoch, "_vgg"):
+            gan_train_epoch._vgg = VGGPerceptual(resize_to_224=False).to(device).eval()
+
+        # compute on [0,1]
+        fake_01 = to_01(fake).clamp(0, 1)
+        tgt_01 = to_01(secret_target).clamp(0, 1)
+        p_loss = perceptual_loss(gan_train_epoch._vgg, fake_01, tgt_01)
+        w_perc = compute_w_perc(epoch, opt.gan_niter, max_w=0.12, start_frac=0.25)
+
+        # final loss (no color term)
+        loss_G = w_adv * adv + cur_l1 * rec + w_perc * p_loss
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
         optG.step()
 
+        # logging
+        writer.add_scalar('gan/adv_term', adv.item(), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/rec_term', rec.item(), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/perc_term', p_loss.item(), epoch * 1000 + batch_i)
+
         Gm.update(loss_G.item(), covers.size(0))
-
-        adv_sum   += float(adv.item());   n_adv   += 1
-        rec_sum   += float(rec.item());   n_rec   += 1
-        color_sum += float(color.item()); n_color += 1
-
-        writer.add_scalar('gan/adv_term',   adv.item(),   epoch * 1000 + batch_i)
-        writer.add_scalar('gan/rec_term',   rec.item(),   epoch * 1000 + batch_i)
-        writer.add_scalar('gan/color_pen',  color.item(), epoch * 1000 + batch_i)
+        adv_sum += float(adv.item());
+        n_adv += 1
+        rec_sum += float(rec.item());
+        n_rec += 1
+        # track perc averages too
+        if 'perc_sum' not in locals():
+            perc_sum = 0.0; n_perc = 0
+        perc_sum += float(p_loss.item())
+        n_perc += 1
 
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
@@ -236,10 +318,10 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         "g_loss": Gm.avg, "d_loss": Dm.avg,
         "adv": adv_sum / max(1, n_adv),
         "rec": rec_sum / max(1, n_rec),
-        "color_pen": color_sum / max(1, n_color),
+        "perc": perc_sum / max(1, n_perc),
         "d_real": dreal_sum / max(1, n_dreal),
         "d_fake": dfake_sum / max(1, n_dfake),
-        "l1_lambda": cur_l1, "w_adv": w_adv,
+        "l1_lambda": cur_l1, "w_adv": w_adv, "w_perc": w_perc,
     }
 
 
@@ -277,37 +359,55 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 # -------------------------- training history + plots --------------------------
 @dataclass
 class GanHistory:
-    # totals
     g_loss: List[float] = field(default_factory=list)
     d_loss: List[float] = field(default_factory=list)
-
-    # generator components
     adv: List[float] = field(default_factory=list)
     rec: List[float] = field(default_factory=list)
-    color_pen: List[float] = field(default_factory=list)
-
-    # discriminator components
+    perc: List[float] = field(default_factory=list)   # <-- new
     d_real: List[float] = field(default_factory=list)
     d_fake: List[float] = field(default_factory=list)
-
-    # schedules
     l1_lambda: List[float] = field(default_factory=list)
     w_adv: List[float] = field(default_factory=list)
+    w_perc: List[float] = field(default_factory=list) # <-- new
 
     def append(self, stats: Dict[str, float]):
         self.g_loss.append(float(stats["g_loss"]))
         self.d_loss.append(float(stats["d_loss"]))
         self.adv.append(float(stats["adv"]))
         self.rec.append(float(stats["rec"]))
-        self.color_pen.append(float(stats["color_pen"]))
+        self.perc.append(float(stats["perc"]))
         self.d_real.append(float(stats["d_real"]))
         self.d_fake.append(float(stats["d_fake"]))
         self.l1_lambda.append(float(stats["l1_lambda"]))
         self.w_adv.append(float(stats["w_adv"]))
+        self.w_perc.append(float(stats["w_perc"]))
 
 
-def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_training_curves.png",
+def plot_gan_training(history, outdir: str, fname: str = "gan_training_curves.png",
                       keep_every_epoch: bool = False, epoch: int = None):
+    # ---- visual style (no logic changes to your plots) ----
+    mpl.rcParams.update({
+        "font.size": 12,
+        "font.family": "DejaVu Sans",
+        "axes.titlesize": 14,
+        "axes.labelsize": 12,
+        "axes.edgecolor": "#444444",
+        "axes.linewidth": 1.0,
+        "axes.grid": True,
+        "grid.color": "#CCCCCC",
+        "grid.alpha": 0.4,
+        "legend.frameon": False,
+        "legend.loc": "best",
+        "lines.linewidth": 2.2,
+        "lines.solid_capstyle": "round",
+        "axes.titlepad": 10,
+        "axes.labelpad": 6,
+        "savefig.dpi": 110,
+    })
+    COLOR_CYCLE = ["#1f77b4", "#ff7f0e", "#2ca02c",
+                   "#d62728", "#9467bd", "#8c564b", "#e377c2"]
+    plt.rcParams["axes.prop_cycle"] = plt.cycler(color=COLOR_CYCLE)
+
     os.makedirs(outdir, exist_ok=True)
     x = list(range(len(history.g_loss)))
     if not x:
@@ -315,23 +415,31 @@ def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_traini
 
     fig, axes = plt.subplots(4, 1, figsize=(10, 13), dpi=110)
 
+    # light canvas + clean panels
+    fig.patch.set_facecolor("#f8f9fa")   # soft off-white
+    for ax in axes:
+        ax.set_facecolor("#ffffff")      # white plot area
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))  # integer epochs
+
     # 1) totals
     axes[0].plot(x, history.g_loss, label="G loss")
     axes[0].plot(x, history.d_loss, label="D loss")
     axes[0].set_title("GAN: Generator vs Discriminator Loss")
-    axes[0].set_xlabel("Epoch");
+    axes[0].set_xlabel("Epoch")
     axes[0].set_ylabel("Loss")
-    axes[0].grid(True, alpha=0.3);
+    axes[0].grid(True, alpha=0.4)
     axes[0].legend()
 
     # 2) G components
-    axes[1].plot(x, history.adv, label="adv (BCE)")
-    axes[1].plot(x, history.rec, label="rec (L1)")
-    axes[1].plot(x, history.color_pen, label="color_pen")
+    axes[1].plot(x, history.adv,  label="adv (BCE)")
+    axes[1].plot(x, history.rec,  label="rec (L1)")
+    axes[1].plot(x, history.perc, label="perc (VGG)")
     axes[1].set_title("Generator Terms")
-    axes[1].set_xlabel("Epoch");
+    axes[1].set_xlabel("Epoch")
     axes[1].set_ylabel("Value")
-    axes[1].grid(True, alpha=0.3);
+    axes[1].grid(True, alpha=0.4)
     axes[1].legend()
 
     # 3) D components
@@ -339,21 +447,24 @@ def plot_gan_training(history: GanHistory, outdir: str, fname: str = "gan_traini
     axes[2].plot(x, history.d_fake, label="D fake")
     axes[2].plot(x, history.d_loss, label="D total", linestyle="--")
     axes[2].set_title("Discriminator Terms")
-    axes[2].set_xlabel("Epoch");
+    axes[2].set_xlabel("Epoch")
     axes[2].set_ylabel("Loss")
-    axes[2].grid(True, alpha=0.3);
+    axes[2].grid(True, alpha=0.4)
     axes[2].legend()
 
     # 4) schedules
     axes[3].plot(x, history.l1_lambda, label="λ_L1")
-    axes[3].plot(x, history.w_adv, label="w_adv")
+    axes[3].plot(x, history.w_adv,     label="w_adv")
+    axes[3].plot(x, history.w_perc,    label="w_perc")
     axes[3].set_title("Schedules: L1 Weight and Adv Ramp")
-    axes[3].set_xlabel("Epoch");
+    axes[3].set_xlabel("Epoch")
     axes[3].set_ylabel("Weight")
-    axes[3].grid(True, alpha=0.3);
+    axes[3].grid(True, alpha=0.4)
     axes[3].legend()
 
-    plt.tight_layout()
+    # overall title + tidy spacing
+    fig.suptitle("GAN Training Summary", fontsize=16, weight="bold", y=1.02)
+    plt.tight_layout(pad=2.0, h_pad=2.0)
 
     # overwrite single file by default; or save per-epoch snapshots if requested
     if keep_every_epoch and epoch is not None:
