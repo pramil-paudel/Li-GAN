@@ -100,19 +100,23 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     plt.close(fig)
 
 
-def compute_l1_lambda(epoch, total, high, low=8.0):
+def compute_l1_lambda(epoch, total, high, low=1.0, pivot=0.4):
     if total <= 1: return low
-    t = min(max(epoch / (total - 1), 0.0), 1.0)
+    t = min(epoch / max(1, int(total * pivot)), 1.0)     # finish decay early
     return low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t))
 
-
-def compute_w_adv(epoch, total):
-    t = 0.0 if total <= 1 else epoch / (total - 1)
-    # late taper to avoid collapse
-    w = 1.0 + 1.0 * t
-    if t > 0.85:
-        w *= 1.0 - 0.5 * (t - 0.85) / 0.15
-    return w
+def compute_w_adv(epoch, total, peak=3.5, warm=0.10, hold=0.65, tail=0.25):
+    T = max(total-1, 1)
+    t = epoch / T
+    if t < warm:
+        # 0.5 → peak (smooth)
+        return 0.5 + (peak-0.5) * 0.5 * (1 - math.cos(math.pi * t / warm))
+    elif t < warm + hold:
+        return peak
+    else:
+        # cosine down to ~1.0
+        u = (t - warm - hold) / max(tail, 1e-6)
+        return 1.0 + (peak - 1.0) * 0.5 * (1 - math.cos(math.pi * max(0.0, 1.0-u)))
 
 
 def compute_d_controls(epoch, cycle_len=20):
@@ -183,11 +187,7 @@ def perceptual_loss(vgg: VGGPerceptual, x01: torch.Tensor, y01: torch.Tensor) ->
         loss = loss + torch.mean(torch.abs(a - b))
     return loss
 
-def compute_w_perc(epoch: int, total: int, max_w: float = 0.12, start_frac: float = 0.25) -> float:
-    """
-    Linearly ramps from 0 → max_w after start_frac of training.
-    Keeps it gentle so it doesn't fight L1 early.
-    """
+def compute_w_perc(epoch, total, max_w=0.28, start_frac=0.10):
     if total <= 1: return max_w
     t = epoch / (total - 1)
     if t <= start_frac: return 0.0
