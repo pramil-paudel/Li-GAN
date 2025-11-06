@@ -162,9 +162,6 @@ if __name__ == '__main__':
         schedG = LambdaLR(optG, lr_lambda=g_sched)
         schedD = LambdaLR(optD, lr_lambda=d_sched)
         for ge in range(opt.gan_niter):
-            cur_l1 = compute_l1_lambda(ge, opt.gan_niter, opt.gan_lambda_l1, low=8.0)
-            w_adv = compute_w_adv(ge, opt.gan_niter)
-            d_stride, sigma_epoch = compute_d_controls(ge, cycle_len=getattr(opt, "gan_d_cycle", 20))
             stats = gan_train_epoch(
                 ge,
                 cover_loader=train_cover_loader,
@@ -172,7 +169,6 @@ if __name__ == '__main__':
                 Hnet=Hnet, Rnet=Rnet,
                 G=G, D=D, optG=optG, optD=optD,
                 device=device, opt=opt, logPath=logPath, writer=writer,
-                cur_l1=cur_l1, w_adv=w_adv, d_stride=d_stride, sigma_epoch=sigma_epoch
             )
             history.append(stats)
 
