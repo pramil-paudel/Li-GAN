@@ -100,23 +100,82 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     plt.close(fig)
 
 
-def compute_l1_lambda(epoch, total, high, low=1.0, pivot=0.4):
-    if total <= 1: return low
-    t = min(epoch / max(1, int(total * pivot)), 1.0)     # finish decay early
-    return low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t))
+import math
 
-def compute_w_adv(epoch, total, peak=3.5, warm=0.10, hold=0.65, tail=0.25):
-    T = max(total-1, 1)
-    t = epoch / T
-    if t < warm:
-        # 0.5 → peak (smooth)
-        return 0.5 + (peak-0.5) * 0.5 * (1 - math.cos(math.pi * t / warm))
-    elif t < warm + hold:
-        return peak
+def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
+                      pivot=0.4, mse_start=0.55, mse_max_share=0.7):
+    """
+    Structural control:
+    - L1 decays early for stability and structure.
+    - Gradually blends MSE for PSNR optimization after ~55% of training.
+
+    Returns:
+        lambda_l1 : L1 loss weight
+        alpha_mse : fraction of reconstruction using MSE (0→mse_max_share)
+    """
+    if total <= 1:
+        return low, mse_max_share
+
+    # L1 decay (cosine to low by pivot)
+    t_l1 = min(epoch / max(1, int(total * pivot)), 1.0)
+    lambda_l1 = low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t_l1))
+
+    # MSE share ramp
+    t = epoch / (total - 1)
+    if t <= mse_start:
+        alpha_mse = 0.0
     else:
-        # cosine down to ~1.0
-        u = (t - warm - hold) / max(tail, 1e-6)
-        return 1.0 + (peak - 1.0) * 0.5 * (1 - math.cos(math.pi * max(0.0, 1.0-u)))
+        u = (t - mse_start) / max(1e-6, 1.0 - mse_start)
+        alpha_mse = mse_max_share * 0.5 * (1 - math.cos(math.pi * min(1.0, u)))
+
+    return float(lambda_l1), float(alpha_mse)
+
+
+def compute_w_adv(epoch, total, peak=3.5, warm=0.1, hold=0.55, end=0.7):
+    """
+    Adversarial schedule:
+    - Small warm-up (stability)
+    - Hold during mid phase for realism
+    - Strong cosine taper late (avoid hallucination)
+    """
+    T = max(total - 1, 1)
+    t = epoch / T
+
+    if t < warm:
+        return 0.5 + (peak - 0.5) * 0.5 * (1 - math.cos(math.pi * t / warm))
+    if t < warm + hold:
+        return float(peak)
+
+    # Late taper
+    u = (t - warm - hold) / max(1e-6, 1.0 - (warm + hold))
+    return float(end + (peak - end) * 0.5 * (1 + math.cos(math.pi * min(1.0, u))))
+
+
+def compute_w_perc(epoch, total, mid_max=0.18, max_w=0.32,
+                   start_frac=0.1, boost_start=0.7):
+    """
+    Perceptual schedule:
+    - Ramps gradually after start_frac
+    - Late boost after 70% of training
+    """
+    if total <= 1:
+        return max_w
+
+    t = epoch / (total - 1)
+
+    # Early ramp (structure + texture formation)
+    if t <= start_frac:
+        base = 0.0
+    else:
+        base = mid_max * min(1.0, (t - start_frac) / max(1e-6, 0.5 - start_frac))
+
+    # Late boost for perceptual refinement
+    if t > boost_start:
+        u = (t - boost_start) / max(1e-6, 1.0 - boost_start)
+        extra = (max_w - mid_max) * 0.5 * (1 - math.cos(math.pi * min(1.0, u)))
+        base = mid_max + extra
+
+    return float(min(max_w, base))
 
 
 def compute_d_controls(epoch, cycle_len=20):
@@ -187,11 +246,7 @@ def perceptual_loss(vgg: VGGPerceptual, x01: torch.Tensor, y01: torch.Tensor) ->
         loss = loss + torch.mean(torch.abs(a - b))
     return loss
 
-def compute_w_perc(epoch, total, max_w=0.28, start_frac=0.10):
-    if total <= 1: return max_w
-    t = epoch / (total - 1)
-    if t <= start_frac: return 0.0
-    return max_w * min(1.0, (t - start_frac) / max(1e-6, 1.0 - start_frac))
+
 
 # -------------------------- train / eval --------------------------
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
