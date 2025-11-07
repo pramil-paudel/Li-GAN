@@ -254,7 +254,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                     cur_l1=None, w_adv=None, d_stride=None, sigma_epoch=None):
     # ---- use provided controls (fallbacks only if None) ----
     if cur_l1 is None:
-        cur_l1 = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
+        cur_l1, alpha_mse = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
     if w_adv is None:
         w_adv = compute_w_adv(epoch, total=opt.gan_niter)
     if d_stride is None or sigma_epoch is None:
