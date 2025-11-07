@@ -19,6 +19,8 @@ from torchvision.models import vgg16, VGG16_Weights
 import os
 import matplotlib as mpl
 from matplotlib.ticker import MaxNLocator
+
+
 # -------------------------- helpers --------------------------
 # helpers (put near top of file)
 def to_m11(x):  # [0,1] -> [-1,1]
@@ -102,6 +104,7 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
 
 import math
 
+
 def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
                       pivot=0.4, mse_start=0.55, mse_max_share=0.7):
     """
@@ -131,51 +134,43 @@ def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
     return float(lambda_l1), float(alpha_mse)
 
 
-def compute_w_adv(epoch, total, peak=3.5, warm=0.1, hold=0.55, end=0.7):
+import math
+
+
+def compute_w_adv(epoch, total, peak=3.0, warm=0.15, hold=0.35, end=0.7):
     """
-    Adversarial schedule:
-    - Small warm-up (stability)
-    - Hold during mid phase for realism
-    - Strong cosine taper late (avoid hallucination)
+    Earlier taper: warm (15%) → hold (35%) → taper (last 50%).
+    Starts from a very small base so early adversarial pressure is minimal.
     """
     T = max(total - 1, 1)
     t = epoch / T
+    base = 0.15  # smaller early pressure
 
     if t < warm:
-        return 0.5 + (peak - 0.5) * 0.5 * (1 - math.cos(math.pi * t / warm))
+        # ramp base -> peak
+        return base + (peak - base) * 0.5 * (1 - math.cos(math.pi * t / warm))
     if t < warm + hold:
         return float(peak)
 
-    # Late taper
+    # taper to end over the remaining time
     u = (t - warm - hold) / max(1e-6, 1.0 - (warm + hold))
     return float(end + (peak - end) * 0.5 * (1 + math.cos(math.pi * min(1.0, u))))
 
 
 def compute_w_perc(epoch, total, mid_max=0.18, max_w=0.32,
-                   start_frac=0.1, boost_start=0.7):
+                   start_frac=0.10, boost_start=0.70):
     """
-    Perceptual schedule:
-    - Ramps gradually after start_frac
-    - Late boost after 70% of training
+    Tie perceptual weight to adversarial (≈ equal across training)
+    with a light EMA and clamped to [0, max_w].
     """
-    if total <= 1:
-        return max_w
-
-    t = epoch / (total - 1)
-
-    # Early ramp (structure + texture formation)
-    if t <= start_frac:
-        base = 0.0
-    else:
-        base = mid_max * min(1.0, (t - start_frac) / max(1e-6, 0.5 - start_frac))
-
-    # Late boost for perceptual refinement
-    if t > boost_start:
-        u = (t - boost_start) / max(1e-6, 1.0 - boost_start)
-        extra = (max_w - mid_max) * 0.5 * (1 - math.cos(math.pi * min(1.0, u)))
-        base = mid_max + extra
-
-    return float(min(max_w, base))
+    target = compute_w_adv(epoch, total)  # mirror adv
+    ratio = 1.0  # ~equal; tweak if desired
+    target = ratio * float(target)
+    # smooth a bit to avoid jitter
+    if not hasattr(compute_w_perc, "_ema"):
+        compute_w_perc._ema = target
+    compute_w_perc._ema = 0.85 * compute_w_perc._ema + 0.15 * target
+    return float(max(0.0, min(max_w, compute_w_perc._ema)))
 
 
 def compute_d_controls(epoch, cycle_len=20):
@@ -193,12 +188,14 @@ def g_sched(epoch):
     t = min(1.0, (epoch - warm) / max(1, opt.gan_niter - 1 - warm))
     return 0.30 + 0.70 * 0.5 * (1 + math.cos(math.pi * t))
 
-#--------------------------- Feature Extractor -------------------
+
+# --------------------------- Feature Extractor -------------------
 class VGGPerceptual(torch.nn.Module):
     """
     Lightweight VGG16 feature extractor for perceptual loss.
     Returns features from shallow/mid layers to capture edges & textures.
     """
+
     def __init__(self, resize_to_224=False):
         super().__init__()
         assert vgg16 is not None, "torchvision is required for VGG perceptual loss"
@@ -209,20 +206,20 @@ class VGGPerceptual(torch.nn.Module):
         # slices roughly up to relu1_2, relu2_2, relu3_3, relu4_3
         cut_idx = [4, 9, 16, 23]  # (inclusive endpoints)
         self.blocks = torch.nn.ModuleList([
-            torch.nn.Sequential(*[vgg[i] for i in range(0,  cut_idx[0]+1)]),
-            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[0]+1, cut_idx[1]+1)]),
-            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[1]+1, cut_idx[2]+1)]),
-            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[2]+1, cut_idx[3]+1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(0, cut_idx[0] + 1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[0] + 1, cut_idx[1] + 1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[1] + 1, cut_idx[2] + 1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[2] + 1, cut_idx[3] + 1)]),
         ])
         self.resize_to_224 = resize_to_224
         # imagenet norm buffers
-        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1,3,1,1))
-        self.register_buffer("std",  torch.tensor([0.229, 0.224, 0.225]).view(1,3,1,1))
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
     @torch.no_grad()
     def _prep(self, x):  # x in [0,1]
         if self.resize_to_224:
-            x = F.interpolate(x, size=(224,224), mode="bilinear", align_corners=False)
+            x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
         return (x - self.mean) / self.std
 
     def forward(self, x):  # x in [0,1]
@@ -247,7 +244,6 @@ def perceptual_loss(vgg: VGGPerceptual, x01: torch.Tensor, y01: torch.Tensor) ->
     return loss
 
 
-
 # -------------------------- train / eval --------------------------
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
                     device, opt, logPath, writer,
@@ -260,9 +256,12 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     if d_stride is None or sigma_epoch is None:
         d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
 
-    Hnet.eval(); Rnet.eval(); G.train(); D.train()
+    Hnet.eval();
+    Rnet.eval();
+    G.train();
+    D.train()
     bce = nn.BCEWithLogitsLoss()
-    l1  = nn.L1Loss()
+    l1 = nn.L1Loss()
     Gm, Dm = Avg(), Avg()
 
     # log the schedules that are actually used
@@ -275,10 +274,10 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     dreal_sum = dfake_sum = 0.0
     n_adv = n_rec = n_color = 0
     n_dreal = n_dfake = 0
-    perc_sum = n_perc =0
+    perc_sum = n_perc = 0
 
     for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch)):
-        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
+        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         with torch.no_grad():
@@ -289,8 +288,9 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # size / scale
         secret_target = secrets
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
-            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic", align_corners=False)
-        rev_partial   = to_m11(rev_partial.clamp(0, 1))
+            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic",
+                                          align_corners=False)
+        rev_partial = to_m11(rev_partial.clamp(0, 1))
         secret_target = to_m11(secret_target.clamp(0, 1))
 
         # ---- D step (cyclic stride + noise) ----
@@ -301,12 +301,12 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                 fake = G(rev_partial.detach())
 
             real_in = add_instance_noise(secret_target, sigma=sigma_epoch)
-            fake_in = add_instance_noise(fake,          sigma=sigma_epoch)
+            fake_in = add_instance_noise(fake, sigma=sigma_epoch)
 
             pred_real = D(real_in)
             pred_fake = D(fake_in)
 
-            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True,  eps=0.05))
+            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True, eps=0.05))
             d_fake = bce(pred_fake, smooth_labels_like(pred_fake, real=False, eps=0.05))
             loss_D = 0.5 * (d_real + d_fake)
             loss_D.backward()
@@ -318,8 +318,10 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                 optD.zero_grad(set_to_none=True)
 
             Dm.update(loss_D.item(), covers.size(0))
-            dreal_sum += float(d_real.item()); n_dreal += 1
-            dfake_sum += float(d_fake.item()); n_dfake += 1
+            dreal_sum += float(d_real.item());
+            n_dreal += 1
+            dfake_sum += float(d_fake.item());
+            n_dfake += 1
             writer.add_scalar('gan/d_real', d_real.item(), epoch * 1000 + batch_i)
             writer.add_scalar('gan/d_fake', d_fake.item(), epoch * 1000 + batch_i)
 
@@ -360,7 +362,8 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         n_rec += 1
         # track perc averages too
         if 'perc_sum' not in locals():
-            perc_sum = 0.0; n_perc = 0
+            perc_sum = 0.0;
+            n_perc = 0
         perc_sum += float(p_loss.item())
         n_perc += 1
 
@@ -418,12 +421,12 @@ class GanHistory:
     d_loss: List[float] = field(default_factory=list)
     adv: List[float] = field(default_factory=list)
     rec: List[float] = field(default_factory=list)
-    perc: List[float] = field(default_factory=list)   # <-- new
+    perc: List[float] = field(default_factory=list)  # <-- new
     d_real: List[float] = field(default_factory=list)
     d_fake: List[float] = field(default_factory=list)
     l1_lambda: List[float] = field(default_factory=list)
     w_adv: List[float] = field(default_factory=list)
-    w_perc: List[float] = field(default_factory=list) # <-- new
+    w_perc: List[float] = field(default_factory=list)  # <-- new
 
     def append(self, stats: Dict[str, float]):
         self.g_loss.append(float(stats["g_loss"]))
@@ -471,9 +474,9 @@ def plot_gan_training(history, outdir: str, fname: str = "gan_training_curves.pn
     fig, axes = plt.subplots(4, 1, figsize=(10, 13), dpi=110)
 
     # light canvas + clean panels
-    fig.patch.set_facecolor("#f8f9fa")   # soft off-white
+    fig.patch.set_facecolor("#f8f9fa")  # soft off-white
     for ax in axes:
-        ax.set_facecolor("#ffffff")      # white plot area
+        ax.set_facecolor("#ffffff")  # white plot area
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))  # integer epochs
@@ -488,8 +491,8 @@ def plot_gan_training(history, outdir: str, fname: str = "gan_training_curves.pn
     axes[0].legend()
 
     # 2) G components
-    axes[1].plot(x, history.adv,  label="adv (BCE)")
-    axes[1].plot(x, history.rec,  label="rec (L1)")
+    axes[1].plot(x, history.adv, label="adv (BCE)")
+    axes[1].plot(x, history.rec, label="rec (L1)")
     axes[1].plot(x, history.perc, label="perc (VGG)")
     axes[1].set_title("Generator Terms")
     axes[1].set_xlabel("Epoch")
@@ -509,8 +512,8 @@ def plot_gan_training(history, outdir: str, fname: str = "gan_training_curves.pn
 
     # 4) schedules
     axes[3].plot(x, history.l1_lambda, label="λ_L1")
-    axes[3].plot(x, history.w_adv,     label="w_adv")
-    axes[3].plot(x, history.w_perc,    label="w_perc")
+    axes[3].plot(x, history.w_adv, label="w_adv")
+    axes[3].plot(x, history.w_perc, label="w_perc")
     axes[3].set_title("Schedules: L1 Weight and Adv Ramp")
     axes[3].set_xlabel("Epoch")
     axes[3].set_ylabel("Weight")
