@@ -347,7 +347,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # w_perc = 0
 
         # final loss (no color term)
-        # w_adv=0
+        w_adv=0
         loss_G = w_adv * adv + cur_l1 * rec + w_perc * p_loss
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
