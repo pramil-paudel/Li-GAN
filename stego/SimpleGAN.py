@@ -125,12 +125,17 @@ class PatchDiscriminator128(nn.Module):
     def __init__(self, in_ch=3, base=64):
         super().__init__()
         # No BN on first layer (common PatchGAN recipe)
+        import torch.nn.utils as utils
+
         layers = [
-            nn.Conv2d(in_ch, base, 4, 2, 1), nn.LeakyReLU(0.2, inplace=True),          # 128 -> 64
-            nn.Conv2d(base, base*2, 4, 2, 1), nn.BatchNorm2d(base*2), nn.LeakyReLU(0.2, inplace=True),  # 64 -> 32
-            nn.Conv2d(base*2, base*4, 4, 2, 1), nn.BatchNorm2d(base*4), nn.LeakyReLU(0.2, inplace=True),# 32 -> 16
-            nn.Conv2d(base*4, base*8, 4, 2, 1), nn.BatchNorm2d(base*8), nn.LeakyReLU(0.2, inplace=True),# 16 -> 8
-            nn.Conv2d(base*8, 1, 4, 1, 1)  # -> ~7×7 logits map
+            utils.spectral_norm(nn.Conv2d(in_ch, base, 4, 2, 1)), nn.LeakyReLU(0.2, inplace=True),
+            utils.spectral_norm(nn.Conv2d(base, base * 2, 4, 2, 1)), nn.BatchNorm2d(base * 2),
+            nn.LeakyReLU(0.2, inplace=True),
+            utils.spectral_norm(nn.Conv2d(base * 2, base * 4, 4, 2, 1)), nn.BatchNorm2d(base * 4),
+            nn.LeakyReLU(0.2, inplace=True),
+            utils.spectral_norm(nn.Conv2d(base * 4, base * 8, 4, 2, 1)), nn.BatchNorm2d(base * 8),
+            nn.LeakyReLU(0.2, inplace=True),
+            utils.spectral_norm(nn.Conv2d(base * 8, 1, 4, 1, 1))
         ]
         self.model = nn.Sequential(*layers)
         self._init_weights()
