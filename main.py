@@ -99,14 +99,14 @@ if __name__ == '__main__':
         num_groups=2,
         inner_layers=3,
         win=4,
-        num_heads=5,
+        num_heads=8,
         mlp_ratio=4.5,
         drop=0.018,
         attn_drop=0.035,
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.40  # 0.36 → 0.40 (stronger residual path for detail preservation)
+        res_scale=0.40
     ).to(device)
     # Hnet = SwinHidingNet6Ch(
     #     mid_channels=80, out_channels=3, patch_size=4,
