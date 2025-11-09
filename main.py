@@ -39,7 +39,7 @@ def build_args():
     parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
     parser.add_argument('--hostname', default=socket.gethostname())
     parser.add_argument('--debug', type=bool, default=False)
-    parser.add_argument('--beta', type=float, default=0.20)
+    parser.add_argument('--beta', type=float, default=0.50)
     # GAN
     parser.add_argument('--gan_lr', type=float, default=1e-4)
     parser.add_argument('--gan_lambda_l1', type=float, default=50.0, help='L1 weight for G')
