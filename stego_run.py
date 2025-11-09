@@ -73,7 +73,7 @@ def load_folders(root, bs, workers):
     def mkdl(ds, sampler, drop_last):
         return DataLoader(
             ds, batch_size=bs, num_workers=workers, pin_memory=True,
-            shuffle=True, sampler=sampler, drop_last=drop_last,
+            shuffle=False, sampler=sampler, drop_last=drop_last,
             persistent_workers=(workers > 0)
         )
     # train
