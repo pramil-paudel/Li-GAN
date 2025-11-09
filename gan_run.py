@@ -343,10 +343,11 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         fake_01 = to_01(fake).clamp(0, 1)
         tgt_01 = to_01(secret_target).clamp(0, 1)
         p_loss = perceptual_loss(gan_train_epoch._vgg, fake_01, tgt_01)
-        # w_perc = compute_w_perc(epoch, opt.gan_niter, max_w=0.12, start_frac=0.25)
-        w_perc = 0
+        w_perc = compute_w_perc(epoch, opt.gan_niter, max_w=0.12, start_frac=0.25)
+        # w_perc = 0
 
         # final loss (no color term)
+        # w_adv=0
         loss_G = w_adv * adv + cur_l1 * rec + w_perc * p_loss
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
