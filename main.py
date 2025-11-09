@@ -90,13 +90,31 @@ if __name__ == '__main__':
      test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
 
     # nets
+    # PSNR-oriented, small bump in capacity & lower regs
     Hnet = SwinHidingNet6Ch(
-        mid_channels=80, out_channels=3, patch_size=4,
-        num_groups=2, inner_layers=2, win=4,
-        num_heads=4, mlp_ratio=4.0,
-        drop=0.05, attn_drop=0.10, drop_path=0.10,
-        use_film=False, pad=0, res_scale=0.31
+        mid_channels=92,  # 80 → 92 (≈15% bump for finer detail)
+        out_channels=3,
+        patch_size=4,
+        num_groups=2,
+        inner_layers=3,  # 2 → 3 (slightly deeper; good for PSNR)
+        win=4,
+        num_heads=4,  # keep heads stable for convergence
+        mlp_ratio=4.25,  # 4.0 → 4.25 (tiny width boost)
+        drop=0.02,  # lower regularization helps PSNR
+        attn_drop=0.04,
+        drop_path=0.06,
+        use_film=False,
+        pad=0,
+        res_scale=0.36  # 0.31 → 0.36 (stronger residual, crisper recon)
     ).to(device)
+
+    # Hnet = SwinHidingNet6Ch(
+    #     mid_channels=80, out_channels=3, patch_size=4,
+    #     num_groups=2, inner_layers=2, win=4,
+    #     num_heads=4, mlp_ratio=4.0,
+    #     drop=0.05, attn_drop=0.10, drop_path=0.10,
+    #     use_film=False, pad=0, res_scale=0.31
+    # ).to(device)
 
     Rnet = RevealNet(
         embed_dim=112, depth=6, num_heads=8, window_size=8,
