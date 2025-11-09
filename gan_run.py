@@ -80,6 +80,14 @@ def _to_grid_img(t):
     a = (a - a.min()) / (a.max() - a.min() + 1e-8)
     return a
 
+def d_hinge_losses(pred_real, pred_fake):
+    # D loss components
+    d_real = F.relu(1.0 - pred_real).mean()
+    d_fake = F.relu(1.0 + pred_fake).mean()
+    return d_real, d_fake, (d_real + d_fake)
+
+def g_hinge_loss(pred_fake):
+    return -pred_fake.mean()
 
 def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=6):
     import matplotlib
@@ -100,9 +108,6 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
-
-
-import math
 
 
 def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
@@ -256,11 +261,10 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     if d_stride is None or sigma_epoch is None:
         d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
 
-    Hnet.eval();
-    Rnet.eval();
-    G.train();
+    Hnet.eval()
+    Rnet.eval()
+    G.train()
     D.train()
-    bce = nn.BCEWithLogitsLoss()
     l1 = nn.L1Loss()
     Gm, Dm = Avg(), Avg()
 
@@ -306,9 +310,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             pred_real = D(real_in)
             pred_fake = D(fake_in)
 
-            d_real = bce(pred_real, smooth_labels_like(pred_real, real=True, eps=0.05))
-            d_fake = bce(pred_fake, smooth_labels_like(pred_fake, real=False, eps=0.05))
-            loss_D = 0.5 * (d_real + d_fake)
+            d_real, d_fake, loss_D = d_hinge_losses(pred_real, pred_fake)
             loss_D.backward()
 
             if loss_D.item() > 0.15:
@@ -326,14 +328,13 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             writer.add_scalar('gan/d_fake', d_fake.item(), epoch * 1000 + batch_i)
 
         # ---- G step ----
-        # ---- G step ----
         optG.zero_grad(set_to_none=True)
         fake = G(rev_partial)
         pred_fake = D(fake)
 
-        adv = bce(pred_fake, torch.ones_like(pred_fake))
+        pred_fake = D(fake)
+        adv = g_hinge_loss(pred_fake)
         rec = l1(fake, secret_target)
-
         # VGG perceptual (cache once)
         if not hasattr(gan_train_epoch, "_vgg"):
             gan_train_epoch._vgg = VGGPerceptual(resize_to_224=False).to(device).eval()
@@ -357,13 +358,13 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         writer.add_scalar('gan/perc_term', p_loss.item(), epoch * 1000 + batch_i)
 
         Gm.update(loss_G.item(), covers.size(0))
-        adv_sum += float(adv.item());
+        adv_sum += float(adv.item())
         n_adv += 1
-        rec_sum += float(rec.item());
+        rec_sum += float(rec.item())
         n_rec += 1
         # track perc averages too
         if 'perc_sum' not in locals():
-            perc_sum = 0.0;
+            perc_sum = 0.0
             n_perc = 0
         perc_sum += float(p_loss.item())
         n_perc += 1
@@ -492,7 +493,7 @@ def plot_gan_training(history, outdir: str, fname: str = "gan_training_curves.pn
     axes[0].legend()
 
     # 2) G components
-    axes[1].plot(x, history.adv, label="adv (BCE)")
+    axes[1].plot(x, history.adv, label="adv (hinge)")
     axes[1].plot(x, history.rec, label="rec (L1)")
     axes[1].plot(x, history.perc, label="perc (VGG)")
     axes[1].set_title("Generator Terms")

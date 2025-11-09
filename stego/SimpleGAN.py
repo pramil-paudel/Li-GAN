@@ -148,7 +148,6 @@ class PatchDiscriminator128(nn.Module):
                 nn.init.normal_(m.weight, 1.0, 0.02)
                 nn.init.zeros_(m.bias)
 
-
 # ------------------------------------------------------------
 #                    Utility: TV Loss (optional)
 # ------------------------------------------------------------
