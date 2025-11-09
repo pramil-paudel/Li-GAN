@@ -63,7 +63,7 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = True
+    train_gan_only = False
     opt = build_args()
 
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()

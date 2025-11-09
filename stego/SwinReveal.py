@@ -268,6 +268,16 @@ class RevealNet(nn.Module):
         # shallow residual bypass from RGB↓2 (color preservation)
         self.bypass = nn.Conv2d(3, out_ch, 1)
         self.apply(self._init_weights)
+        if self.bypass.weight.shape[0] == self.bypass.weight.shape[1] == 3:
+            nn.init.zeros_(self.bypass.weight)
+            for c in range(3):
+                self.bypass.weight.data[c, c, 0, 0] = 1.0
+        else:
+            nn.init.dirac_(self.bypass.weight)
+        nn.init.zeros_(self.bypass.bias)
+        last = self.head[-1]
+        nn.init.zeros_(last.weight)
+        nn.init.zeros_(last.bias)
 
     @staticmethod
     def _init_weights(m):
@@ -282,13 +292,11 @@ class RevealNet(nn.Module):
         elif isinstance(m, nn.LayerNorm):
             nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
 
-    def fixed_hpf(self, x):  # (B,3,128,128) -> (B,9,64,64)
-        outs = []
-        for c in range(x.size(1)):
-            outs.append(F.conv2d(x[:, c:c+1], self.hpf_k, padding=1))
-        hpf = torch.cat(outs, dim=1)   # (B, 9, 128, 128)
-        hpf = F.avg_pool2d(hpf, 2)     # (B, 9, 64, 64)
-        return hpf
+    def fixed_hpf(self, x):
+        k = self.hpf_k.to(dtype=x.dtype, device=x.device)  # ensure same dtype/device
+        outs = [F.conv2d(x[:, c:c + 1], k, padding=1) for c in range(x.size(1))]
+        hpf = torch.cat(outs, dim=1)
+        return F.avg_pool2d(hpf, 2)
 
     def forward(self, x):
         B, C, H, W = x.shape

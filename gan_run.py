@@ -1,7 +1,5 @@
 # gan_run.py
 # Post-phase refiner GAN: utilities, train loop, and qualitative eval.
-import os
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -9,18 +7,15 @@ import numpy as np
 from stego_run import forward_h_r, print_log, make_dirs  # reuse core forward & logging
 from stego.SimpleGAN import UNetRefiner, PatchDiscriminator128
 import matplotlib
-
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import os
 from dataclasses import dataclass, field
 from typing import List, Dict
 from torchvision.models import vgg16, VGG16_Weights
 import os
 import matplotlib as mpl
 from matplotlib.ticker import MaxNLocator
-
-
+import math
 # -------------------------- helpers --------------------------
 # helpers (put near top of file)
 def to_m11(x):  # [0,1] -> [-1,1]
@@ -66,6 +61,69 @@ def add_instance_noise(x: torch.Tensor, sigma: float) -> torch.Tensor:
     if sigma <= 0: return x
     return x + sigma * torch.randn_like(x)
 
+def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
+                      pivot=0.4, mse_start=0.55, mse_max_share=0.7):
+    """
+    Structural control:
+    - L1 decays early for stability and structure.
+    - Gradually blends MSE for PSNR optimization after ~55% of training.
+
+    Returns:
+        lambda_l1 : L1 loss weight
+        alpha_mse : fraction of reconstruction using MSE (0→mse_max_share)
+    """
+    if total <= 1:
+        return low, mse_max_share
+
+    # L1 decay (cosine to low by pivot)
+    t_l1 = min(epoch / max(1, int(total * pivot)), 1.0)
+    lambda_l1 = low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t_l1))
+
+    # MSE share ramp
+    t = epoch / (total - 1)
+    if t <= mse_start:
+        alpha_mse = 0.0
+    else:
+        u = (t - mse_start) / max(1e-6, 1.0 - mse_start)
+        alpha_mse = mse_max_share * 0.5 * (1 - math.cos(math.pi * min(1.0, u)))
+
+    return float(lambda_l1), float(alpha_mse)
+
+def compute_w_adv(epoch, total, peak=3.0, warm=0.15, hold=0.35, end=0.7):
+    """
+    Earlier taper: warm (15%) → hold (35%) → taper (last 50%).
+    Starts from a very small base so early adversarial pressure is minimal.
+    """
+    T = max(total - 1, 1)
+    t = epoch / T
+    base = 0.15  # smaller early pressure
+
+    if t < warm:
+        # ramp base -> peak
+        return base + (peak - base) * 0.5 * (1 - math.cos(math.pi * t / warm))
+    if t < warm + hold:
+        return float(peak)
+
+    # taper to end over the remaining time
+    u = (t - warm - hold) / max(1e-6, 1.0 - (warm + hold))
+    return float(end + (peak - end) * 0.5 * (1 + math.cos(math.pi * min(1.0, u))))
+
+
+def compute_w_perc(epoch, total, mid_max=0.18, max_w=0.32,
+                   start_frac=0.10, boost_start=0.70):
+    """
+    Tie perceptual weight to adversarial (≈ equal across training)
+    with a light EMA and clamped to [0, max_w].
+    """
+    target = compute_w_adv(epoch, total)  # mirror adv
+    ratio = 1.0  # ~equal; tweak if desired
+    target = ratio * float(target)
+    # smooth a bit to avoid jitter
+    if not hasattr(compute_w_perc, "_ema"):
+        compute_w_perc._ema = target
+    compute_w_perc._ema = 0.85 * compute_w_perc._ema + 0.15 * target
+    return float(max(0.0, min(max_w, compute_w_perc._ema)))
+
 
 def _mean_rgb(x):  # tiny colour anchor helper
     return x.mean(dim=[2, 3], keepdim=True)
@@ -108,75 +166,6 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
-
-
-def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
-                      pivot=0.4, mse_start=0.55, mse_max_share=0.7):
-    """
-    Structural control:
-    - L1 decays early for stability and structure.
-    - Gradually blends MSE for PSNR optimization after ~55% of training.
-
-    Returns:
-        lambda_l1 : L1 loss weight
-        alpha_mse : fraction of reconstruction using MSE (0→mse_max_share)
-    """
-    if total <= 1:
-        return low, mse_max_share
-
-    # L1 decay (cosine to low by pivot)
-    t_l1 = min(epoch / max(1, int(total * pivot)), 1.0)
-    lambda_l1 = low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t_l1))
-
-    # MSE share ramp
-    t = epoch / (total - 1)
-    if t <= mse_start:
-        alpha_mse = 0.0
-    else:
-        u = (t - mse_start) / max(1e-6, 1.0 - mse_start)
-        alpha_mse = mse_max_share * 0.5 * (1 - math.cos(math.pi * min(1.0, u)))
-
-    return float(lambda_l1), float(alpha_mse)
-
-
-import math
-
-
-def compute_w_adv(epoch, total, peak=3.0, warm=0.15, hold=0.35, end=0.7):
-    """
-    Earlier taper: warm (15%) → hold (35%) → taper (last 50%).
-    Starts from a very small base so early adversarial pressure is minimal.
-    """
-    T = max(total - 1, 1)
-    t = epoch / T
-    base = 0.15  # smaller early pressure
-
-    if t < warm:
-        # ramp base -> peak
-        return base + (peak - base) * 0.5 * (1 - math.cos(math.pi * t / warm))
-    if t < warm + hold:
-        return float(peak)
-
-    # taper to end over the remaining time
-    u = (t - warm - hold) / max(1e-6, 1.0 - (warm + hold))
-    return float(end + (peak - end) * 0.5 * (1 + math.cos(math.pi * min(1.0, u))))
-
-
-def compute_w_perc(epoch, total, mid_max=0.18, max_w=0.32,
-                   start_frac=0.10, boost_start=0.70):
-    """
-    Tie perceptual weight to adversarial (≈ equal across training)
-    with a light EMA and clamped to [0, max_w].
-    """
-    target = compute_w_adv(epoch, total)  # mirror adv
-    ratio = 1.0  # ~equal; tweak if desired
-    target = ratio * float(target)
-    # smooth a bit to avoid jitter
-    if not hasattr(compute_w_perc, "_ema"):
-        compute_w_perc._ema = target
-    compute_w_perc._ema = 0.85 * compute_w_perc._ema + 0.15 * target
-    return float(max(0.0, min(max_w, compute_w_perc._ema)))
-
 
 def compute_d_controls(epoch, cycle_len=20):
     phase = (epoch % cycle_len) / max(1, cycle_len)
