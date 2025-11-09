@@ -89,22 +89,14 @@ def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
 
     return float(lambda_l1), float(alpha_mse)
 
-def compute_w_adv(epoch, total, peak=3.0, warm=0.15, hold=0.35, end=0.7):
-    """
-    Earlier taper: warm (15%) → hold (35%) → taper (last 50%).
-    Starts from a very small base so early adversarial pressure is minimal.
-    """
+def compute_w_adv(epoch, total, peak=0.25, warm=0.20, hold=0.40, end=0.05):
     T = max(total - 1, 1)
     t = epoch / T
-    base = 0.15  # smaller early pressure
-
+    base = 0.02
     if t < warm:
-        # ramp base -> peak
         return base + (peak - base) * 0.5 * (1 - math.cos(math.pi * t / warm))
     if t < warm + hold:
         return float(peak)
-
-    # taper to end over the remaining time
     u = (t - warm - hold) / max(1e-6, 1.0 - (warm + hold))
     return float(end + (peak - end) * 0.5 * (1 + math.cos(math.pi * min(1.0, u))))
 
@@ -336,7 +328,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # w_perc = 0
 
         # final loss (no color term)
-        w_adv=0
+        # w_adv=0
         loss_G = w_adv * adv + cur_l1 * rec + w_perc * p_loss
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
@@ -529,8 +521,6 @@ def plot_gan_training(history, outdir: str, fname: str = "gan_training_curves.pn
 def build_gan(device, opt):
     G = UNetRefiner(in_ch=3, base=64).to(device)
     D = PatchDiscriminator128(in_ch=3, base=64).to(device)
-    # Adam (no weight decay) + TTUR: G faster, D slower
-    # --- build_gan(...) ---
     optG = torch.optim.Adam(G.parameters(),
                             lr=opt.gan_lr * 2.6,  # was *2.0
                             betas=(0.5, 0.99))  # quicker adaptation

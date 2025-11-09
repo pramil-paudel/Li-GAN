@@ -5,12 +5,10 @@ import os
 import re
 import socket
 import time
-
 import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from gan_run import build_gan, gan_train_epoch, gan_eval_once, compute_l1_lambda, compute_w_adv, compute_d_controls
 from stego.HidingNetworkUpdated import SwinHidingNet6Ch
 from stego.SwinReveal import RevealNet as RevealNet
 from stego_run import (
@@ -63,13 +61,14 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = False
+    train_gan_only = True
     opt = build_args()
 
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
     opt.batchSize = default_bs
 
-    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_03_2025_03-27-52_AM_test/"
+    # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_03_2025_03-27-52_AM_test/"
+    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_09_2025_01-25-56_PM_test/"
 
     # exp naming & paths
     cur_time = time.strftime('%b_%d_%Y_%I-%M-%S_%p', time.localtime())
@@ -89,9 +88,7 @@ if __name__ == '__main__':
      val_cover_loader, val_secret_loader,
      test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
 
-    # nets
-    # PSNR-oriented, small bump in capacity & lower regs
-    # PSNR-enhanced: slightly higher capacity, moderate depth, balanced regularization
+    # Hiding and Revealing Network for the stego purpose
     Hnet = SwinHidingNet6Ch(
         mid_channels=104,
         out_channels=3,
@@ -108,14 +105,6 @@ if __name__ == '__main__':
         pad=0,
         res_scale=0.40
     ).to(device)
-    # Hnet = SwinHidingNet6Ch(
-    #     mid_channels=80, out_channels=3, patch_size=4,
-    #     num_groups=2, inner_layers=2, win=4,
-    #     num_heads=4, mlp_ratio=4.0,
-    #     drop=0.05, attn_drop=0.10, drop_path=0.10,
-    #     use_film=False, pad=0, res_scale=0.31
-    # ).to(device)
-
     Rnet = RevealNet(
         embed_dim=112, depth=6, num_heads=8, window_size=8,
         scale_unshuffle=2.3, scale_hpf=2.0
