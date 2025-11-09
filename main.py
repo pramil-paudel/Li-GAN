@@ -91,23 +91,23 @@ if __name__ == '__main__':
 
     # nets
     # PSNR-oriented, small bump in capacity & lower regs
+    # PSNR-enhanced: slightly higher capacity, moderate depth, balanced regularization
     Hnet = SwinHidingNet6Ch(
-        mid_channels=92,  # 80 → 92 (≈15% bump for finer detail)
+        mid_channels=104,
         out_channels=3,
         patch_size=4,
         num_groups=2,
-        inner_layers=3,  # 2 → 3 (slightly deeper; good for PSNR)
+        inner_layers=3,
         win=4,
-        num_heads=4,  # keep heads stable for convergence
-        mlp_ratio=4.25,  # 4.0 → 4.25 (tiny width boost)
-        drop=0.02,  # lower regularization helps PSNR
-        attn_drop=0.04,
-        drop_path=0.06,
+        num_heads=5,
+        mlp_ratio=4.5,
+        drop=0.018,
+        attn_drop=0.035,
+        drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.36  # 0.31 → 0.36 (stronger residual, crisper recon)
+        res_scale=0.40  # 0.36 → 0.40 (stronger residual path for detail preservation)
     ).to(device)
-
     # Hnet = SwinHidingNet6Ch(
     #     mid_channels=80, out_channels=3, patch_size=4,
     #     num_groups=2, inner_layers=2, win=4,
