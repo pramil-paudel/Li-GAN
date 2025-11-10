@@ -569,7 +569,7 @@ def plot_gan_training(history, outdir: str, fname: str = "gan_training_curves.pn
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(in_ch=3, base=64).to(device)
+    G = UNetRefiner(in_ch=3, base=64, res_scale=0.30).to(device)
     D = PatchDiscriminator128(in_ch=3, base=64).to(device)
     optG = torch.optim.Adam(G.parameters(),
                             lr=opt.gan_lr * 2.6,  # was *2.0

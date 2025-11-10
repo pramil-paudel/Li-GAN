@@ -19,13 +19,19 @@ class ConvGNAct(nn.Module):
     def forward(self, x): return self.act(self.norm(self.conv(x)))
 
 class SE(nn.Module):
-    def __init__(self, ch, r=8):
+    def __init__(self, r=8):
         super().__init__()
-        m = max(4, ch // r)
-        self.fc = nn.Sequential(nn.AdaptiveAvgPool2d(1),
-                                nn.Conv2d(ch, m, 1), nn.ReLU(True),
-                                nn.Conv2d(m, ch, 1), nn.Sigmoid())
-    def forward(self, x): return x * self.fc(x)
+        self.r=r; self.fc1=None; self.fc2=None
+    def forward(self, x):
+        ch = x.size(1)
+        if self.fc1 is None:
+            m = max(4, ch // self.r)
+            self.fc1 = nn.Conv2d(ch, m, 1).to(x.device)
+            self.fc2 = nn.Conv2d(m, ch, 1).to(x.device)
+        s = F.adaptive_avg_pool2d(x, 1)
+        s = F.relu(self.fc1(s), inplace=True)
+        s = torch.sigmoid(self.fc2(s))
+        return x * s
 
 class ResBlock(nn.Module):
     def __init__(self, ch, dil=1):
