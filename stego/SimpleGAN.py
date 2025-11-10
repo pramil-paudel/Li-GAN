@@ -59,28 +59,24 @@ class Down(nn.Module):
         return y
 
 class Up(nn.Module):
-    def __init__(self, in_ch, skip_ch, out_ch):
+    def __init__(self, in_ch, out_ch):
         super().__init__()
-        # upsample path → out_ch
         self.up = nn.Sequential(
             nn.Upsample(scale_factor=2, mode='nearest'),
-            ConvGNAct(in_ch, out_ch, k=3, s=1, p=1)
+            ConvGNAct(in_ch, out_ch, 3, 1, 1)
         )
-        # project skip → out_ch (fixes any mismatch)
-        self.skip_proj = nn.Sequential(
-            nn.Conv2d(skip_ch, out_ch, kernel_size=1, bias=False),
-            gn(out_ch)
-        )
-        # now fuse expects exactly 2*out_ch channels
-        self.fuse = ConvGNAct(out_ch * 2, out_ch, k=3, s=1, p=1)
+        # lazy projection: infers in_channels on first call
+        self.skip_proj = nn.LazyConv2d(out_ch, kernel_size=1, bias=False)
+        self.skip_norm = gn(out_ch)
+        self.fuse = ConvGNAct(out_ch * 2, out_ch, 3, 1, 1)
         self.rb   = ResBlock(out_ch)
 
     def forward(self, x, skip):
         x = self.up(x)
         if x.size()[2:] != skip.size()[2:]:
             x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
-        skip = self.skip_proj(skip)
-        x = torch.cat([x, skip], dim=1)   # 2*out_ch
+        skip = self.skip_norm(self.skip_proj(skip))  # adapts to 256 or 512, etc.
+        x = torch.cat([x, skip], dim=1)
         x = self.fuse(x)
         return self.rb(x)
 
@@ -112,10 +108,10 @@ class UNetRefiner(nn.Module):
         )
 
         # decoder
-        self.u4 = Up(base*8, base*8, base*4)
-        self.u3 = Up(base*4, base*4, base*2)
-        self.u2 = Up(base*2, base*2, base)
-        self.u1 = Up(base,   base,   base)
+        self.u4 = Up(in_ch=base * 8, out_ch=base * 4)
+        self.u3 = Up(in_ch=base * 4, out_ch=base * 2)
+        self.u2 = Up(in_ch=base * 2, out_ch=base)
+        self.u1 = Up(in_ch=base, out_ch=base)
 
         self.head = nn.Conv2d(base, in_ch, 1)
 
