@@ -525,15 +525,14 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    # Generator & Discriminator
     G = UNetRefiner(in_ch=3, base=64, res_scale=0.30).to(device)
     D = PatchDiscriminator128(in_ch=3, base=64).to(device)
 
+    # 🔧 Materialize any Lazy / deferred modules (e.g., skip_proj) BEFORE building optimizers
+    with torch.no_grad():
+        _ = G(torch.zeros(1, 3, 128, 128, device=device))
+
     # TTUR: slower D
-    optG = torch.optim.Adam(G.parameters(),
-                            lr=opt.gan_lr * 2.6,
-                            betas=(0.5, 0.99))
-    optD = torch.optim.Adam(D.parameters(),
-                            lr=opt.gan_lr * 0.08,
-                            betas=(0.5, 0.999))
+    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.6, betas=(0.5, 0.99))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.08, betas=(0.5, 0.999))
     return G, D, optG, optD
