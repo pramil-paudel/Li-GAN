@@ -90,10 +90,10 @@ def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
 
     return float(lambda_l1), float(alpha_mse)
 
-def compute_w_adv(epoch, total, peak=0.25, warm=0.20, hold=0.40, end=0.05):
+def compute_w_adv(epoch, total, peak=0.15, warm=0.25, hold=0.35, end=0.03):
     T = max(total - 1, 1)
     t = epoch / T
-    base = 0.02
+    base = 0.01
     if t < warm:
         return base + (peak - base) * 0.5 * (1 - math.cos(math.pi * t / warm))
     if t < warm + hold:
@@ -378,7 +378,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # w_perc = 0
 
         # final loss (no color term)
-        w_adv=0
+        # w_adv=0
         loss_G = w_adv * adv + cur_l1 * rec + w_perc * p_loss
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
