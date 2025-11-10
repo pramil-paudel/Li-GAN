@@ -5,7 +5,7 @@
 # - Generator output: (B,3,128,128)  in [-1,1] (tanh)
 # - Discriminator input: (B,3,128,128); output: (B,1,~7,~7) patch logits
 import torch, torch.nn as nn, torch.nn.functional as F
-
+from torch.nn.parameter import UninitializedParameter
 # ------------- small helpers -------------
 def gn(ch, num_groups=32):
     return nn.GroupNorm(num_groups=min(num_groups, ch), num_channels=ch)
@@ -65,17 +65,28 @@ class Up(nn.Module):
             nn.Upsample(scale_factor=2, mode='nearest'),
             ConvGNAct(in_ch, out_ch, 3, 1, 1)
         )
-        # lazy projection: infers in_channels on first call
-        self.skip_proj = nn.LazyConv2d(out_ch, kernel_size=1, bias=False)
+        # defer creating the 1×1 skip projection until we know skip channels
+        self.skip_proj = None      # will become nn.Conv2d(skip_ch, out_ch, 1, bias=False)
         self.skip_norm = gn(out_ch)
         self.fuse = ConvGNAct(out_ch * 2, out_ch, 3, 1, 1)
         self.rb   = ResBlock(out_ch)
+
+    def _ensure_skip_proj(self, skip):
+        if self.skip_proj is None:
+            in_ch = skip.size(1)
+            proj = nn.Conv2d(in_ch, self.skip_norm.num_channels, kernel_size=1, bias=False)
+            # register & move to correct device
+            self.skip_proj = proj.to(skip.device)
 
     def forward(self, x, skip):
         x = self.up(x)
         if x.size()[2:] != skip.size()[2:]:
             x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
-        skip = self.skip_norm(self.skip_proj(skip))  # adapts to 256 or 512, etc.
+
+        self._ensure_skip_proj(skip)
+        skip = self.skip_proj(skip)
+        skip = self.skip_norm(skip)
+
         x = torch.cat([x, skip], dim=1)
         x = self.fuse(x)
         return self.rb(x)
@@ -134,12 +145,22 @@ class UNetRefiner(nn.Module):
         delta = self.head(z)
         y = x_in + self.res_scale * delta
         return torch.tanh(y)
-
     def _init(self):
         for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, nonlinearity="leaky_relu")
-                if m.bias is not None: nn.init.zeros_(m.bias)
+            # initialize Conv / ConvTranspose only if weight is materialized
+            if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
+                w = getattr(m, "weight", None)
+                if isinstance(w, UninitializedParameter):
+                    continue  # LazyConv2d not yet built; skip
+                nn.init.kaiming_normal_(w, nonlinearity="leaky_relu")
+                b = getattr(m, "bias", None)
+                if b is not None and not isinstance(b, UninitializedParameter):
+                    nn.init.zeros_(b)
+
+            elif isinstance(m, (nn.GroupNorm, nn.BatchNorm2d)):
+                # normal layers are safe to init directly
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
 
 # ------------------------------------------------------------
 #              Discriminator: PatchGAN for 128×128
