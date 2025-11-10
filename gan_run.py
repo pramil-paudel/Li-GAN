@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
+from stego.Stego_Utlis import compute_metrics
 from stego_run import forward_h_r, print_log, make_dirs  # reuse core forward & logging
 from stego.SimpleGAN import UNetRefiner, PatchDiscriminator128
 import matplotlib
@@ -139,22 +140,48 @@ def d_hinge_losses(pred_real, pred_fake):
 def g_hinge_loss(pred_fake):
     return -pred_fake.mean()
 
-def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=6):
+def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=6,
+                  crop_border: int = 0, force_range: str = None):
+    import os, numpy as np
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+
     titles = ["Cover", "Container", "Clean Secret Target", "Rnet Partial", "GAN Output", "GAN-Partial Δ"]
     stacks = [cover, cont, secret_clean, rev_partial, gan_out, gan_out - rev_partial]
     r = len(stacks)
     n = min(n, cover.size(0))
+
+    # ---- compute metrics between secret_clean and gan_out (first n) ----
+    sec_n   = secret_clean[:n]
+    gan_n   = gan_out[:n]
+    mets    = compute_metrics(sec_n, gan_n, crop_border=crop_border, force_range=force_range)
+    psnrs   = np.array([m["PSNR"] for m in mets], dtype=float)
+    ssims   = np.array([m["SSIM"] for m in mets], dtype=float)
+    rmses   = np.array([m["RMSE"] for m in mets], dtype=float)
+    psnr_m, ssim_m, rmse_m = psnrs.mean(), ssims.mean(), rmses.mean()
+
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
     for i in range(r):
         for j in range(n):
-            axes[i, j].axis("off")
-            axes[i, j].imshow(_to_grid_img(stacks[i][j]))
-            if i == 0: axes[i, j].set_title(f"#{j + 1}", fontsize=11)
+            ax = axes[i, j]
+            ax.axis("off")
+            ax.imshow(_to_grid_img(stacks[i][j]))
+            if i == 0:
+                ax.set_title(f"#{j + 1}", fontsize=11)
+            # annotate per-sample metrics on the GAN row
+            if titles[i] == "GAN Output":
+                ax.set_title(f"PSNR {psnrs[j]:.2f} dB • SSIM {ssims[j]:.3f} • RMSE {rmses[j]:.2f}",
+                             fontsize=9)
+
+        # row label
         axes[i, 0].annotate(titles[i], xy=(0, 0.5), xytext=(-35, 0), xycoords='axes fraction',
-                            textcoords='offset points', ha='right', va='center', fontsize=10, fontweight='bold')
+                            textcoords='offset points', ha='right', va='center',
+                            fontsize=10, fontweight='bold')
+
+    fig.suptitle(f"GAN Grid — Avg PSNR {psnr_m:.2f} dB • SSIM {ssim_m:.3f} • RMSE {rmse_m:.2f}",
+                 fontsize=14, y=0.995)
+
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
