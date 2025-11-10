@@ -61,16 +61,26 @@ class Down(nn.Module):
 class Up(nn.Module):
     def __init__(self, in_ch, skip_ch, out_ch):
         super().__init__()
-        self.up   = nn.Sequential(nn.Upsample(scale_factor=2, mode='nearest'),
-                                  ConvGNAct(in_ch, out_ch, k=3, s=1, p=1))
-        self.fuse = ConvGNAct(out_ch + skip_ch, out_ch, k=3, s=1, p=1)
+        # upsample path → out_ch
+        self.up = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode='nearest'),
+            ConvGNAct(in_ch, out_ch, k=3, s=1, p=1)
+        )
+        # project skip → out_ch (fixes any mismatch)
+        self.skip_proj = nn.Sequential(
+            nn.Conv2d(skip_ch, out_ch, kernel_size=1, bias=False),
+            gn(out_ch)
+        )
+        # now fuse expects exactly 2*out_ch channels
+        self.fuse = ConvGNAct(out_ch * 2, out_ch, k=3, s=1, p=1)
         self.rb   = ResBlock(out_ch)
-        self.se   = SE(skip_ch)
+
     def forward(self, x, skip):
         x = self.up(x)
         if x.size()[2:] != skip.size()[2:]:
             x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
-        x = torch.cat([x, self.se(skip)], dim=1)
+        skip = self.skip_proj(skip)
+        x = torch.cat([x, skip], dim=1)   # 2*out_ch
         x = self.fuse(x)
         return self.rb(x)
 
