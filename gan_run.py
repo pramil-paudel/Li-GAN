@@ -436,37 +436,40 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             gan_train_epoch._vgg = VGGPerceptual(resize_to_224=False).to(device).eval()
 
         fake_01 = to_01(fake).clamp(0, 1)
-        tgt_01  = to_01(secret_target).clamp(0, 1)
-        p_loss  = perceptual_loss(gan_train_epoch._vgg, fake_01, tgt_01)
+        tgt_01 = to_01(secret_target).clamp(0, 1)
 
-        # weights (per-epoch): decayed adv + tied perc
-        w_perc, w_adv_now = compute_w_perc(epoch, opt.gan_niter, tie=1.0, max_w=0.12, decay_start=0.6)
+        # pixel losses (PSNR-friendly)
+        mse = F.mse_loss(fake_01, tgt_01)
+        l1u = (fake_01 - tgt_01).abs().mean()
 
-        # plateau guard on L1
-        plateau = gan_train_epoch._plat.update(rec.item())
-        if plateau:
-            w_perc *= 0.5
-            w_adv_now *= 0.5
+        # schedule: L1↔MSE blend (we’ll override alpha per phase below)
+        cur_l1, alpha_mse = compute_l1_lambda(
+            epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=12.0,
+            pivot=0.45, mse_start=0.40, mse_max_share=0.75
+        )
+        rec = (1.0 - alpha_mse) * l1u + alpha_mse * mse
+        p_loss = perceptual_loss(gan_train_epoch._vgg, fake_01, tgt_01)
+        T = opt.gan_niter
+        tfrac = epoch / max(T - 1, 1)
 
-        # feature matching when D overconfident
-        d_overconf = (Dm.avg > 0.9) if Dm.cnt > 0 else False
-        fm_loss = 0.0; λ_fm = 0.0
-        if d_overconf:
-            with torch.no_grad():
-                real_feats = discriminator_features(D, secret_target)
-            fake_feats = discriminator_features(D, fake)
-            for rf, ff in zip(real_feats, fake_feats):
-                fm_loss = fm_loss + torch.mean(torch.abs(rf.detach() - ff))
-            λ_fm = 2.0
-
-        # final loss
+        if tfrac < 0.15:
+            w_adv_now = 0.0
+            w_perc = 0.0
+            alpha_mse = 0.70
+        elif tfrac < 0.45:
+            w_adv_now = 0.0
+            w_perc = 0.04
+        else:
+            w_adv_now = 0.0
+            w_perc = 0.00
+        rec = (1.0 - alpha_mse) * l1u + alpha_mse * mse
         λ_tv = 1e-5
-        loss_G = w_adv_now * adv + cur_l1 * rec + w_perc * p_loss + λ_fm * fm_loss + λ_tv * tv_loss(fake)
+        loss_G = cur_l1 * rec + w_perc * p_loss + λ_tv * tv_loss(fake)
         loss_G.backward()
-        torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
-        optG.step()
-
-        # logging
+        clip_val = 1.0 if epoch < 8 else 5.0
+        torch.nn.utils.clip_grad_norm_(G.parameters(), clip_val)
+        optG.step();
+        G.lr_sched.step()
         writer.add_scalar('gan/adv_term',  adv.item(), epoch * 1000 + batch_i)
         writer.add_scalar('gan/rec_term',  rec.item(), epoch * 1000 + batch_i)
         writer.add_scalar('gan/perc_term', p_loss.item(), epoch * 1000 + batch_i)
@@ -525,14 +528,13 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(in_ch=3, base=64, res_scale=0.30).to(device)
+    G = UNetRefiner(in_ch=3, base=64, res_scale=0.48).to(device)  # ↑ correction capacity
     D = PatchDiscriminator128(in_ch=3, base=64).to(device)
-
-    # 🔧 Materialize any Lazy / deferred modules (e.g., skip_proj) BEFORE building optimizers
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 128, 128, device=device))
 
-    # TTUR: slower D
-    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.6, betas=(0.5, 0.99))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.08, betas=(0.5, 0.999))
+    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 4.0, betas=(0.5, 0.99))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.05, betas=(0.5, 0.999))
+    G.lr_sched = torch.optim.lr_scheduler.CosineAnnealingLR(optG, T_max=opt.gan_niter, eta_min=opt.gan_lr * 0.5)
+
     return G, D, optG, optD
