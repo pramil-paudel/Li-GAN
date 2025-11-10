@@ -4,115 +4,130 @@
 # - Generator input:  (B,3,128,128)  e.g., rev_partial upscaled or your recovered secret @ 128
 # - Generator output: (B,3,128,128)  in [-1,1] (tanh)
 # - Discriminator input: (B,3,128,128); output: (B,1,~7,~7) patch logits
+import torch, torch.nn as nn, torch.nn.functional as F
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+# ------------- small helpers -------------
+def gn(ch, num_groups=32):
+    return nn.GroupNorm(num_groups=min(num_groups, ch), num_channels=ch)
 
-# ------------------------------------------------------------
-#                   Building Blocks
-# ------------------------------------------------------------
-class ConvBnRelu2d(nn.Module):
-    def __init__(self, in_ch, out_ch, kernel_size=3, padding=1):
+class ConvGNAct(nn.Module):
+    def __init__(self, in_ch, out_ch, k=3, s=1, p=1):
         super().__init__()
-        self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=kernel_size, padding=padding, bias=False)
-        self.bn   = nn.BatchNorm2d(out_ch)
-        self.relu = nn.ReLU(inplace=True)
+        self.conv = nn.Conv2d(in_ch, out_ch, k, s, p, bias=False)
+        self.norm = gn(out_ch)
+        self.act  = nn.LeakyReLU(0.1, inplace=True)
+    def forward(self, x): return self.act(self.norm(self.conv(x)))
 
-    def forward(self, x):
-        return self.relu(self.bn(self.conv(x)))
-
-
-class StackEncoder(nn.Module):
-    """Two convs + maxpool; returns (skip, downsampled)"""
-    def __init__(self, in_ch, out_ch, kernel_size=3):
+class SE(nn.Module):
+    def __init__(self, ch, r=8):
         super().__init__()
-        self.encode = nn.Sequential(
-            ConvBnRelu2d(in_ch,  out_ch, kernel_size=kernel_size, padding=1),
-            ConvBnRelu2d(out_ch, out_ch, kernel_size=kernel_size, padding=1)
+        m = max(4, ch // r)
+        self.fc = nn.Sequential(nn.AdaptiveAvgPool2d(1),
+                                nn.Conv2d(ch, m, 1), nn.ReLU(True),
+                                nn.Conv2d(m, ch, 1), nn.Sigmoid())
+    def forward(self, x): return x * self.fc(x)
+
+class ResBlock(nn.Module):
+    def __init__(self, ch, dil=1):
+        super().__init__()
+        p = dil
+        self.c1 = ConvGNAct(ch, ch, k=3, s=1, p=p)
+        self.c1.conv.dilation = (dil, dil)
+        self.c2 = nn.Sequential(
+            nn.Conv2d(ch, ch, 3, 1, p, dilation=dil, bias=False),
+            gn(ch)
         )
-        self.pool = nn.MaxPool2d(2, 2)
-
+        self.act = nn.LeakyReLU(0.1, inplace=True)
     def forward(self, x):
-        y = self.encode(x)
-        y_down = self.pool(y)
-        return y, y_down
+        y = self.c2(self.c1(x))
+        return self.act(x + y)
 
-
-class StackDecoder(nn.Module):
-    """Up-conv + concat skip + two convs"""
-    def __init__(self, in_ch, skip_ch, out_ch, kernel_size=3):
+class Down(nn.Module):
+    def __init__(self, in_ch, out_ch):
         super().__init__()
-        self.up = nn.ConvTranspose2d(in_ch, out_ch, kernel_size=2, stride=2)
-        self.decode = nn.Sequential(
-            ConvBnRelu2d(out_ch + skip_ch, out_ch, kernel_size=kernel_size, padding=1),
-            ConvBnRelu2d(out_ch, out_ch, kernel_size=kernel_size, padding=1)
-        )
+        self.ds = ConvGNAct(in_ch, out_ch, k=3, s=2, p=1)   # learnable downsample
+        self.rb = ResBlock(out_ch)
+    def forward(self, x):
+        y = self.ds(x)
+        y = self.rb(y)
+        return y
 
+class Up(nn.Module):
+    def __init__(self, in_ch, skip_ch, out_ch):
+        super().__init__()
+        self.up   = nn.Sequential(nn.Upsample(scale_factor=2, mode='nearest'),
+                                  ConvGNAct(in_ch, out_ch, k=3, s=1, p=1))
+        self.fuse = ConvGNAct(out_ch + skip_ch, out_ch, k=3, s=1, p=1)
+        self.rb   = ResBlock(out_ch)
+        self.se   = SE(skip_ch)
     def forward(self, x, skip):
         x = self.up(x)
-        # safe align if pooled shapes rounded
         if x.size()[2:] != skip.size()[2:]:
             x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
-        x = torch.cat([x, skip], dim=1)
-        return self.decode(x)
+        x = torch.cat([x, self.se(skip)], dim=1)
+        x = self.fuse(x)
+        return self.rb(x)
 
-
-# ------------------------------------------------------------
-#                   Generator: U-Net Refiner
-# ------------------------------------------------------------
+# ------------- Generator: Residual Refiner -------------
 class UNetRefiner(nn.Module):
     """
-    A moderately deep U-Net for 128×128 refinement.
-    Input : (B,3,128,128)
-    Output: (B,3,128,128) in [-1,1] (tanh)
+    Refiner for 128×128 images.
+    Predicts a residual Δ and returns tanh(x_in + res_scale * Δ) in [-1,1].
     """
-    def __init__(self, in_ch=3, base=32):
+    def __init__(self, in_ch=3, base=48, res_scale=0.25):
         super().__init__()
-        # 128 -> 64 -> 32 -> 16 -> 8
-        self.down1 = StackEncoder(in_ch,     base)      # 128 -> 64
-        self.down2 = StackEncoder(base,      base * 2)  # 64  -> 32
-        self.down3 = StackEncoder(base * 2,  base * 4)  # 32  -> 16
-        self.down4 = StackEncoder(base * 4,  base * 8)  # 16  -> 8
+        self.res_scale = res_scale
 
-        self.center = ConvBnRelu2d(base * 8, base * 8)
+        # encoder
+        self.stem = nn.Sequential(
+            ConvGNAct(in_ch, base, 3, 1, 1),
+            ConvGNAct(base,   base, 3, 1, 1),
+        )
+        self.d1 = Down(base,      base*2)   # 128 -> 64
+        self.d2 = Down(base*2,    base*4)   # 64  -> 32
+        self.d3 = Down(base*4,    base*8)   # 32  -> 16
+        self.d4 = Down(base*8,    base*8)   # 16  -> 8
 
-        # 8 -> 16 -> 32 -> 64 -> 128
-        self.up4 = StackDecoder(base * 8, base * 8, base * 4)
-        self.up3 = StackDecoder(base * 4, base * 4, base * 2)
-        self.up2 = StackDecoder(base * 2, base * 2, base)
-        self.up1 = StackDecoder(base,     base,     base)
+        # bottleneck (with dilations for larger RF)
+        self.mid = nn.Sequential(
+            ResBlock(base*8, dil=1),
+            ResBlock(base*8, dil=2),
+            ResBlock(base*8, dil=4),
+        )
 
-        self.out_conv = nn.Conv2d(base, in_ch, kernel_size=1)
+        # decoder
+        self.u4 = Up(base*8, base*8, base*4)
+        self.u3 = Up(base*4, base*4, base*2)
+        self.u2 = Up(base*2, base*2, base)
+        self.u1 = Up(base,   base,   base)
 
-        self._init_weights()
+        self.head = nn.Conv2d(base, in_ch, 1)
 
-    def forward(self, x):
-        d1, x = self.down1(x)   # d1: (B, base, 128,128), x: (B, base, 64,64)
-        d2, x = self.down2(x)   # d2: (B, 2b, 64,64),    x: (B, 2b, 32,32)
-        d3, x = self.down3(x)   # d3: (B, 4b, 32,32),    x: (B, 4b, 16,16)
-        d4, x = self.down4(x)   # d4: (B, 8b, 16,16),    x: (B, 8b,  8, 8)
+        self._init()
 
-        x = self.center(x)
-        x = self.up4(x, d4)
-        x = self.up3(x, d3)
-        x = self.up2(x, d2)
-        x = self.up1(x, d1)
+    def forward(self, x_in):
+        s = self.stem(x_in)     # 128
+        e1 = self.d1(s)         # 64
+        e2 = self.d2(e1)        # 32
+        e3 = self.d3(e2)        # 16
+        e4 = self.d4(e3)        # 8
 
-        x = self.out_conv(x)
-        x = torch.tanh(x)  # keep output in [-1,1] to match your pipeline
-        return x
+        z = self.mid(e4)
 
-    def _init_weights(self):
+        z = self.u4(z, e4)
+        z = self.u3(z, e3)
+        z = self.u2(z, e2)
+        z = self.u1(z, s)
+
+        delta = self.head(z)
+        y = x_in + self.res_scale * delta
+        return torch.tanh(y)
+
+    def _init(self):
         for m in self.modules():
-            if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
-                nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
-                if getattr(m, "bias", None) is not None:
-                    nn.init.zeros_(m.bias)
-            elif isinstance(m, nn.BatchNorm2d):
-                nn.init.ones_(m.weight)
-                nn.init.zeros_(m.bias)
-
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, nonlinearity="leaky_relu")
+                if m.bias is not None: nn.init.zeros_(m.bias)
 
 # ------------------------------------------------------------
 #              Discriminator: PatchGAN for 128×128
