@@ -147,37 +147,60 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    titles = ["Cover", "Container", "Clean Secret Target", "Rnet Partial", "GAN Output", "GAN-Partial Δ"]
-    stacks = [cover, cont, secret_clean, rev_partial, gan_out, gan_out - rev_partial]
-    r = len(stacks)
-    n = min(n, cover.size(0))
+    titles = ["Cover", "Container", "Clean Secret Target", "Rnet Partial", "GAN Output"]
+    stacks = [cover, cont, secret_clean, rev_partial, gan_out]
 
-    # ---- compute metrics between secret_clean and gan_out (first n) ----
-    sec_n   = secret_clean[:n]
-    gan_n   = gan_out[:n]
-    mets    = compute_metrics(sec_n, gan_n, crop_border=crop_border, force_range=force_range)
-    psnrs   = np.array([m["PSNR"] for m in mets], dtype=float)
-    ssims   = np.array([m["SSIM"] for m in mets], dtype=float)
-    rmses   = np.array([m["RMSE"] for m in mets], dtype=float)
+    n = min(n, cover.size(0))
+    # ---- metrics for Secret vs GAN (first n) ----
+    sec_n = secret_clean[:n]
+    gan_n = gan_out[:n]
+    mets  = compute_metrics(sec_n, gan_n, crop_border=crop_border, force_range=force_range)
+    psnrs = np.array([m["PSNR"] for m in mets], dtype=float)
+    ssims = np.array([m["SSIM"] for m in mets], dtype=float)
+    rmses = np.array([m["RMSE"] for m in mets], dtype=float)
     psnr_m, ssim_m, rmse_m = psnrs.mean(), ssims.mean(), rmses.mean()
 
+    # ---- figure with an extra metrics row ----
+    r = len(stacks) + 1                 # +1 for "Metrics" row
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
-    for i in range(r):
+
+    # ensure axes is 2D
+    if r == 1:
+        axes = np.array([axes])
+    if n == 1:
+        axes = axes.reshape(r, 1)
+
+    # image rows
+    for i in range(len(stacks)):
+        row_title = titles[i]
+        stack = stacks[i]
         for j in range(n):
             ax = axes[i, j]
             ax.axis("off")
-            ax.imshow(_to_grid_img(stacks[i][j]))
+            ax.imshow(_to_grid_img(stack[j]))
             if i == 0:
                 ax.set_title(f"#{j + 1}", fontsize=11)
-            # annotate per-sample metrics on the GAN row
-            if titles[i] == "GAN Output":
-                ax.set_title(f"PSNR {psnrs[j]:.2f} dB • SSIM {ssims[j]:.3f} • RMSE {rmses[j]:.2f}",
-                             fontsize=9)
-
         # row label
-        axes[i, 0].annotate(titles[i], xy=(0, 0.5), xytext=(-35, 0), xycoords='axes fraction',
+        axes[i, 0].annotate(row_title, xy=(0, 0.5), xytext=(-40, 0), xycoords='axes fraction',
                             textcoords='offset points', ha='right', va='center',
                             fontsize=10, fontweight='bold')
+
+    # metrics row (last row)
+    i = r - 1
+    for j in range(n):
+        ax = axes[i, j]
+        ax.axis("off")
+        ax.set_facecolor("#f7f7f7")
+        ax.text(0.02, 0.70, f"PSNR : {psnrs[j]:.2f} dB", fontsize=10, family="monospace", transform=ax.transAxes)
+        ax.text(0.02, 0.45, f"SSIM : {ssims[j]:.3f}",   fontsize=10, family="monospace", transform=ax.transAxes)
+        ax.text(0.02, 0.20, f"RMSE : {rmses[j]:.2f}",   fontsize=10, family="monospace", transform=ax.transAxes)
+        # optional small border
+        for spine in ax.spines.values():
+            spine.set_visible(True); spine.set_linewidth(0.5)
+
+    axes[i, 0].annotate("Metrics\n(Secret vs GAN)", xy=(0, 0.5), xytext=(-40, 0), xycoords='axes fraction',
+                        textcoords='offset points', ha='right', va='center',
+                        fontsize=10, fontweight='bold')
 
     fig.suptitle(f"GAN Grid — Avg PSNR {psnr_m:.2f} dB • SSIM {ssim_m:.3f} • RMSE {rmse_m:.2f}",
                  fontsize=14, y=0.995)
