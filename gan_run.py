@@ -402,7 +402,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         if do_D:
             optD.zero_grad(set_to_none=True)
             with torch.no_grad():
-                fake = G(rev_partial.detach())
+                fake = G(rev_partial)
             real_in = add_instance_noise(secret_target, sigma=sigma_epoch)
             fake_in = add_instance_noise(fake, sigma=sigma_epoch)
 
