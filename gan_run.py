@@ -578,7 +578,7 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(base=64, res_scale=0.48).to(device)
+    G = UNetRefinerTwo(base=64, res_scale=0.48).to(device)
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 64, 64, device=device), torch.zeros(1, 3, 64, 64, device=device))
     D = PatchDiscriminator64(in_ch=3, base=64).to(device)          # 64x64 in
