@@ -1,12 +1,14 @@
 # gan_run.py
 # Post-phase refiner GAN: utilities, train loop, and qualitative eval.
 
-import os, math
+import math
+import os
+
+import matplotlib
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -18,9 +20,9 @@ from matplotlib.ticker import MaxNLocator
 
 from torchvision.models import vgg16, VGG16_Weights
 
-from stego_run import forward_h_r, print_log, make_dirs  # reuse core forward & logging
+from stego_run import forward_h_r, print_log  # reuse core forward & logging
 from stego.Stego_Utlis import compute_metrics
-from stego.SimpleGAN import UNetRefiner, PatchDiscriminator64, UNetRefinerTwo
+from stego.SimpleGAN import UNetRefiner, PatchDiscriminator64
 
 
 # -------------------------- helpers --------------------------
@@ -271,39 +273,51 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=
     psnr_m, ssim_m, rmse_m = psnrs.mean(), ssims.mean(), rmses.mean()
 
     r = len(stacks) + 1
-    fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
+    fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=110)
+    fig.patch.set_facecolor("#f8f9fa")
     if r == 1: axes = np.array([axes])
     if n == 1: axes = axes.reshape(r, 1)
 
+    # image rows
     for i in range(len(stacks)):
         row_title, stack = titles[i], stacks[i]
         for j in range(n):
-            ax = axes[i, j];
+            ax = axes[i, j]
             ax.axis("off")
-            ax.imshow(_to_grid_img(stack[j]))
-            if i == 0: ax.set_title(f"#{j + 1}", fontsize=11)
-        axes[i, 0].annotate(row_title, xy=(0, 0.5), xytext=(-40, 0), xycoords='axes fraction',
-                            textcoords='offset points', ha='right', va='center',
-                            fontsize=10, fontweight='bold')
+            ax.set_facecolor("#ffffff")
+            ax.imshow(_to_grid_img(stack[j]), interpolation="nearest")
+            if i == 0:
+                ax.set_title(f"#{j + 1}", fontsize=11)
+        axes[i, 0].annotate(row_title, xy=(0, 0.5), xytext=(-42, 0),
+                            xycoords='axes fraction', textcoords='offset points',
+                            ha='right', va='center', fontsize=10, fontweight='bold')
+
+    # metrics row
     i = r - 1
     for j in range(n):
-        ax = axes[i, j];
+        ax = axes[i, j]
+        ax.clear();
         ax.axis("off");
-        ax.set_facecolor("#f7f7f7")
-        ax.text(0.02, 0.70, f"PSNR : {psnrs[j]:.2f} dB", fontsize=10, family="monospace", transform=ax.transAxes)
-        ax.text(0.02, 0.45, f"SSIM : {ssims[j]:.3f}", fontsize=10, family="monospace", transform=ax.transAxes)
-        ax.text(0.02, 0.20, f"RMSE : {rmses[j]:.2f}", fontsize=10, family="monospace", transform=ax.transAxes)
-        for spine in ax.spines.values():
-            spine.set_visible(True);
-            spine.set_linewidth(0.5)
-    axes[i, 0].annotate("Metrics\n(Secret vs GAN)", xy=(0, 0.5), xytext=(-40, 0),
+        ax.set_facecolor("#f8f9fa")
+        txt = (
+            f"PSNR : {psnrs[j]:.2f} dB\n"
+            f"SSIM : {ssims[j]:.3f}\n"
+            f"RMSE : {rmses[j]:.2f}"
+        )
+        ax.text(0.03, 0.95, txt, transform=ax.transAxes,
+                va="top", ha="left", family="monospace", fontsize=10, linespacing=1.15,
+                bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#d9d9d9"))
+    axes[i, 0].annotate("Metrics\n(Secret vs GAN)", xy=(0, 0.5), xytext=(-42, 0),
                         xycoords='axes fraction', textcoords='offset points',
                         ha='right', va='center', fontsize=10, fontweight='bold')
 
     fig.suptitle(f"GAN Grid — Avg PSNR {psnr_m:.2f} dB • SSIM {ssim_m:.3f} • RMSE {rmse_m:.2f}",
-                 fontsize=14, y=0.995)
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.savefig(save_path, bbox_inches='tight');
+                 fontsize=14, y=0.995, fontweight="bold")
+    plt.tight_layout(pad=1.6, h_pad=1.2)
+
+    outdir = os.path.dirname(save_path)
+    if outdir: os.makedirs(outdir, exist_ok=True)
+    plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
 
 
@@ -416,11 +430,16 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         cur_l1, alpha_mse = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
     if d_stride is None or sigma_epoch is None:
         d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
-
-    # per-epoch weights (adv tied to perc via compute_w_perc)
     w_perc_epoch, w_adv_epoch = compute_w_perc(epoch, total=opt.gan_niter)
-
-    Hnet.eval(); Rnet.eval(); G.train(); D.train()
+    ADV_CAP = 0.02
+    WARM_E = max(2, int(0.1 * opt.gan_niter))
+    if epoch < WARM_E:
+        w_adv_epoch = 0.0
+    w_adv_epoch = float(min(ADV_CAP, max(0.0, w_adv_epoch)))
+    Hnet.eval();
+    Rnet.eval();
+    G.train();
+    D.train()
     l1 = nn.L1Loss()
     Gm, Dm = Avg(), Avg()
 
@@ -459,7 +478,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
             secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:],
                                           mode="bicubic", align_corners=False)
-        rev_partial   = to_m11(rev_partial.clamp(0, 1))
+        rev_partial = to_m11(rev_partial.clamp(0, 1))
         secret_target = to_m11(secret_target.clamp(0, 1))
 
         # ---------------- D step (cyclic frequency + instance noise) ----------------
@@ -469,7 +488,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             with torch.no_grad():
                 fake = G(rev_partial)
             real_in = add_instance_noise(secret_target, sigma=sigma_epoch)
-            fake_in = add_instance_noise(fake,          sigma=sigma_epoch)
+            fake_in = add_instance_noise(fake, sigma=sigma_epoch)
 
             pred_real = D(real_in)
             pred_fake = D(fake_in)
@@ -480,8 +499,10 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             optD.step()
 
             Dm.update(loss_D.item(), covers.size(0))
-            dreal_sum += float(d_real.item()); n_dreal += 1
-            dfake_sum += float(d_fake.item()); n_dfake += 1
+            dreal_sum += float(d_real.item());
+            n_dreal += 1
+            dfake_sum += float(d_fake.item());
+            n_dfake += 1
             writer.add_scalar('gan/d_real', d_real.item(), epoch * 1000 + batch_i)
             writer.add_scalar('gan/d_fake', d_fake.item(), epoch * 1000 + batch_i)
 
@@ -489,44 +510,45 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         optG.zero_grad(set_to_none=True)
 
         fake = G(rev_partial)
-        fake01 = to_01(fake)               # [0,1]
-        tgt01  = to_01(secret_target)      # [0,1]
+        fake01 = to_01(fake)  # [0,1]
+        tgt01 = to_01(secret_target)  # [0,1]
 
         # reconstruction (L1/MSE blend for PSNR)
-        mse  = F.mse_loss(fake01, tgt01)
-        l1u  = (fake01 - tgt01).abs().mean()
-        rec  = (1.0 - alpha_mse) * l1u + alpha_mse * mse
-
+        mse = F.mse_loss(fake01, tgt01)
+        l1u = (fake01 - tgt01).abs().mean()
+        rec = (1.0 - alpha_mse) * l1u + alpha_mse * mse
         # perceptual (Y-channel → VGG)
         p_loss = perceptual_loss(gan_train_epoch._vgg, fake01.clamp(0, 1), tgt01.clamp(0, 1))
-
-        # adversarial (hinge)
-        pred_fake = D(fake)                # logits
-        adv       = g_hinge_loss(pred_fake)
+        # adversarial (hinge) — compute only if nonzero weight
+        adv = torch.tensor(0.0, device=device)
+        if w_adv_epoch > 0.0:
+            pred_fake = D(fake)  # logits in [-, +]
+            adv = g_hinge_loss(pred_fake)  # = -E[D(fake)]
 
         # (optional) damp adv/perc if reconstruction has plateaued recently
-        w_adv_now  = w_adv_epoch
+        w_adv_now = w_adv_epoch
         w_perc_now = w_perc_epoch
         if gan_train_epoch._plat.update(float(rec.item())):
-            w_adv_now  *= 0.3
+            w_adv_now *= 0.3
             w_perc_now *= 0.6
-
-        λ_tv   = 1e-5
-        w_adv_now = 0
-        loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + λ_tv * tv_loss(fake)
+        λ_tv = 1e-5
+        loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0 if epoch < 8 else 5.0)
         optG.step()
 
         # ---- logging (batch-level) ----
-        writer.add_scalar('gan/adv_term',  _scalar(adv),    epoch * 1000 + batch_i)
-        writer.add_scalar('gan/rec_term',  _scalar(rec),    epoch * 1000 + batch_i)
+        writer.add_scalar('gan/adv_term', _scalar(adv), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/rec_term', _scalar(rec), epoch * 1000 + batch_i)
         writer.add_scalar('gan/perc_term', _scalar(p_loss), epoch * 1000 + batch_i)
 
         Gm.update(loss_G.item(), covers.size(0))
-        adv_sum  += float(adv.item());    n_adv  += 1
-        rec_sum  += float(rec.item());    n_rec  += 1
-        perc_sum += float(p_loss.item()); n_perc += 1
+        adv_sum += float(adv.item());
+        n_adv += 1
+        rec_sum += float(rec.item());
+        n_rec += 1
+        perc_sum += float(p_loss.item());
+        n_perc += 1
 
     # ---------------- epoch summary ----------------
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
@@ -545,6 +567,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         "w_adv": w_adv_epoch,
         "w_perc": w_perc_epoch,
     }
+
 
 def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, device, outdir, logPath):
     Hnet.eval();
@@ -583,7 +606,7 @@ def build_gan(device, opt):
     G = UNetRefiner(base=64, res_scale=0.48).to(device)
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 64, 64, device=device))
-    D = PatchDiscriminator64(in_ch=3, base=64).to(device)          # 64x64 in
+    D = PatchDiscriminator64(in_ch=3, base=64).to(device)  # 64x64 in
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
     optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
     return G, D, optG, optD

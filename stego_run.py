@@ -2,16 +2,11 @@
 # Stego (H/R) data pipeline, plotting, forward, and train/eval loops.
 
 import os
-import math
+import matplotlib
 import numpy as np
 import torch
 import torch.nn.functional as F
-import torch.nn as nn
-from torch.utils.data import DataLoader, Sampler, Subset
-from torchvision import datasets
-from torchvision import transforms as tvT
-from torchvision.transforms import InterpolationMode
-import matplotlib
+from torch.utils.data import Sampler, Subset
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -140,7 +135,7 @@ def to_grid_img(t):
 
 
 def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
-    titles = ["Cover", "Int_Container", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
+    titles = ["Cover", "LSB Based Container", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
               "Diff(Cont-Cov)"]
     stacks = [cover, int_cont, cont, secret_lensless, rec_secret, partial_rec, cont - cover]
     r = len(stacks)
