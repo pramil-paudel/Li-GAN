@@ -231,8 +231,7 @@ class UNetRefiner(nn.Module):
         z = self.u1(z, s)
         delta = self.head(z)
         y = x_in + self.res_scale * delta
-        # Train: raw y (no tanh).  Eval: clamp to [-1,1] via tanh for display/metrics.
-        return y if self.training else torch.tanh(y)
+        return y
 
     def _init(self):
         for m in self.modules():
