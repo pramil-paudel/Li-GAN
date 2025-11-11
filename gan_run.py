@@ -467,7 +467,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         if do_D:
             optD.zero_grad(set_to_none=True)
             with torch.no_grad():
-                fake = G(rev_partial, secret_target)
+                fake = G(rev_partial, rev_secret)
             real_in = add_instance_noise(secret_target, sigma=sigma_epoch)
             fake_in = add_instance_noise(fake,          sigma=sigma_epoch)
 
@@ -488,7 +488,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # ---------------- G step ----------------
         optG.zero_grad(set_to_none=True)
 
-        fake = G(rev_partial, secret_target)
+        fake = G(rev_partial, rev_secret)
         fake01 = to_01(fake)               # [0,1]
         tgt01  = to_01(secret_target)      # [0,1]
 
@@ -564,9 +564,9 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
             secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic",
                                           align_corners=False)
         rev_partial = rev_partial.clamp(0, 1)
-        secret_target = secret_target.clamp(0, 1)
+        rev_secret = rev_secret.clamp(0, 1)
 
-        gan_out = G(to_m11(rev_partial), to_m11(secret_target))
+        gan_out = G(to_m11(rev_partial), to_m11(rev_secret))
         gan_out = to_01(gan_out).clamp(0, 1)
 
         os.makedirs(outdir, exist_ok=True)
@@ -585,4 +585,3 @@ def build_gan(device, opt):
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
     optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
     return G, D, optG, optD
-
