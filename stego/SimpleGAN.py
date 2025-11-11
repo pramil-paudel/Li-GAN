@@ -107,12 +107,20 @@ class Up(nn.Module):
         return self.rb(x)
 
 
-# ------------- Generator: Residual Refiner (partial + secret -> refined secret) -------------
+# ------------- Generator: Residual Refiner (two inputs) -------------
 class UNetRefinerTwo(nn.Module):
+    """
+    Two inputs (both 3×64×64 in [-1,1]):
+      - x_partial : Rnet partial
+      - x_secret  : current secret estimate (base to refine)
+    Internally concatenates to 6ch, predicts Δ (3ch), and outputs:
+      y = x_secret + res_scale * Δ
+    Returns raw y (no tanh); clamp outside for metrics/visuals.
+    """
     def __init__(self, base=48, res_scale=0.25):
         super().__init__()
         self.res_scale = res_scale
-        in_ch, out_ch = 6, 3
+        in_ch, out_ch = 6, 3  # two 3ch inputs -> 6ch stem
 
         # --- encoder ---
         self.stem = nn.Sequential(
@@ -141,24 +149,19 @@ class UNetRefinerTwo(nn.Module):
         self._init()
 
     def forward(self, x_partial: torch.Tensor, x_secret: torch.Tensor):
-        # both (B,3,64,64), in [-1,1]
-        assert x_partial.shape == x_secret.shape and x_partial.size(1) == 3
-        x = torch.cat([x_partial, x_secret], dim=1)  # -> (B,6,H,W)
+        # Expect (B,3,64,64) each; same shape & dtype
+        assert x_partial.shape == x_secret.shape and x_partial.size(1) == 3, \
+            f"need two tensors Bx3x64x64; got {tuple(x_partial.shape)} & {tuple(x_secret.shape)}"
+        x = torch.cat([x_partial, x_secret], dim=1)  # -> (B,6,64,64)
 
         s  = self.stem(x)
-        e1 = self.d1(s)
-        e2 = self.d2(e1)
-        e3 = self.d3(e2)
-        e4 = self.d4(e3)
+        e1 = self.d1(s); e2 = self.d2(e1); e3 = self.d3(e2); e4 = self.d4(e3)
         z  = self.mid(e4)
-        z  = self.u4(z, e4)
-        z  = self.u3(z, e3)
-        z  = self.u2(z, e2)
-        z  = self.u1(z, s)
+        z  = self.u4(z, e4); z = self.u3(z, e3); z = self.u2(z, e2); z = self.u1(z, s)
 
-        delta = self.head(z)                         # (B,3,H,W)
-        y = x_secret + self.res_scale * delta        # residual on secret branch
-        return y                                     # raw; clamp/tanh outside if needed
+        delta = self.head(z)                  # (B,3,64,64)
+        y = x_secret + self.res_scale * delta
+        return y  # raw; do tanh/clamp outside if desired
 
     def _init(self):
         for m in self.modules():
