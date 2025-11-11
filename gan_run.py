@@ -20,7 +20,7 @@ from torchvision.models import vgg16, VGG16_Weights
 
 from stego_run import forward_h_r, print_log, make_dirs  # reuse core forward & logging
 from stego.Stego_Utlis import compute_metrics
-from stego.SimpleGAN import UNetRefiner, PatchDiscriminator64
+from stego.SimpleGAN import UNetRefiner, PatchDiscriminator64, UNetRefinerTwo
 
 
 # -------------------------- helpers --------------------------
@@ -488,7 +488,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # ---------------- G step ----------------
         optG.zero_grad(set_to_none=True)
 
-        fake   = G(rev_partial)            # [-1,1]
+        fake = G(rev_partial, secret_target)
         fake01 = to_01(fake)               # [0,1]
         tgt01  = to_01(secret_target)      # [0,1]
 
@@ -566,7 +566,7 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
         rev_partial = rev_partial.clamp(0, 1)
         secret_target = secret_target.clamp(0, 1)
 
-        gan_out = G(to_m11(rev_partial))
+        gan_out = G(to_m11(rev_partial), to_m11(secret_target))
         gan_out = to_01(gan_out).clamp(0, 1)
 
         os.makedirs(outdir, exist_ok=True)
@@ -578,7 +578,7 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(in_ch=3, base=64, res_scale=0.48).to(device)   # 64x64 out
+    G = UNetRefiner(base=64, res_scale=0.48).to(device)
     D = PatchDiscriminator64(in_ch=3, base=64).to(device)          # 64x64 in
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 64, 64, device=device))

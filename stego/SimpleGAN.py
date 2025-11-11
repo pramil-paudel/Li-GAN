@@ -107,6 +107,83 @@ class Up(nn.Module):
         return self.rb(x)
 
 
+# ------------- Generator: Residual Refiner (partial + secret -> refined secret) -------------
+class UNetRefinerTwo(nn.Module):
+    """
+    Inputs:
+      - x_partial : (B,3,64,64)   # e.g., partial from Rnet
+      - x_secret  : (B,3,64,64)   # current recovered secret (base to refine)
+
+    Both expected in [-1, 1]. The network concatenates them (6ch),
+    predicts Δ, and outputs y = x_secret + res_scale * Δ (3ch).
+
+    Train: returns unclamped y (better gradients).
+    Eval : returns tanh(y) in [-1, 1] for display/metrics.
+    """
+
+    def __init__(self, base=48, res_scale=0.25):
+        super().__init__()
+        self.res_scale = res_scale
+        in_ch, out_ch = 6, 3
+
+        # --- encoder ---
+        self.stem = nn.Sequential(
+            ConvGNAct(in_ch, base, 3, 1, 1),
+            ConvGNAct(base, base, 3, 1, 1),
+        )
+        self.d1 = Down(base, base * 2)      # 64 -> 32
+        self.d2 = Down(base * 2, base * 4)  # 32 -> 16
+        self.d3 = Down(base * 4, base * 8)  # 16 -> 8
+        self.d4 = Down(base * 8, base * 8)  # 8  -> 4
+
+        # --- bottleneck ---
+        self.mid = nn.Sequential(
+            ResBlock(base * 8, dil=1),
+            ResBlock(base * 8, dil=2),
+            ResBlock(base * 8, dil=4),
+        )
+
+        # --- decoder ---
+        self.u4 = Up(in_ch=base * 8, out_ch=base * 4)
+        self.u3 = Up(in_ch=base * 4, out_ch=base * 2)
+        self.u2 = Up(in_ch=base * 2, out_ch=base)
+        self.u1 = Up(in_ch=base, out_ch=base)
+
+        self.head = nn.Conv2d(base, out_ch, 1)
+        self._init()
+
+    def forward(self, x_partial: torch.Tensor, x_secret: torch.Tensor):
+        # Safety checks (one-time asserts are fine to remove later)
+        assert x_partial.shape == x_secret.shape, "partial and secret must be same shape"
+        assert x_partial.size(1) == 3, "expect 3-channel inputs"
+
+        x = torch.cat([x_partial, x_secret], dim=1)  # -> (B,6,H,W)
+        s  = self.stem(x)
+        e1 = self.d1(s)
+        e2 = self.d2(e1)
+        e3 = self.d3(e2)
+        e4 = self.d4(e3)
+        z  = self.mid(e4)
+        z  = self.u4(z, e4)
+        z  = self.u3(z, e3)
+        z  = self.u2(z, e2)
+        z  = self.u1(z, s)
+
+        delta = self.head(z)                      # (B,3,H,W)
+        y = x_secret + self.res_scale * delta     # residual on the secret branch
+
+        return y if self.training else torch.tanh(y)
+
+    def _init(self):
+        for m in self.modules():
+            if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
+                if hasattr(m, "weight") and m.weight is not None:
+                    nn.init.kaiming_normal_(m.weight, nonlinearity="leaky_relu")
+                if getattr(m, "bias", None) is not None:
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, (nn.GroupNorm, nn.BatchNorm2d)):
+                nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
+
 # ------------- Generator: Residual Refiner -------------
 class UNetRefiner(nn.Module):
     """
