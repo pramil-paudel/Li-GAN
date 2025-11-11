@@ -109,18 +109,6 @@ class Up(nn.Module):
 
 # ------------- Generator: Residual Refiner (partial + secret -> refined secret) -------------
 class UNetRefinerTwo(nn.Module):
-    """
-    Inputs:
-      - x_partial : (B,3,64,64)   # e.g., partial from Rnet
-      - x_secret  : (B,3,64,64)   # current recovered secret (base to refine)
-
-    Both expected in [-1, 1]. The network concatenates them (6ch),
-    predicts Δ, and outputs y = x_secret + res_scale * Δ (3ch).
-
-    Train: returns unclamped y (better gradients).
-    Eval : returns tanh(y) in [-1, 1] for display/metrics.
-    """
-
     def __init__(self, base=48, res_scale=0.25):
         super().__init__()
         self.res_scale = res_scale
@@ -153,11 +141,10 @@ class UNetRefinerTwo(nn.Module):
         self._init()
 
     def forward(self, x_partial: torch.Tensor, x_secret: torch.Tensor):
-        # Safety checks (one-time asserts are fine to remove later)
-        assert x_partial.shape == x_secret.shape, "partial and secret must be same shape"
-        assert x_partial.size(1) == 3, "expect 3-channel inputs"
-
+        # both (B,3,64,64), in [-1,1]
+        assert x_partial.shape == x_secret.shape and x_partial.size(1) == 3
         x = torch.cat([x_partial, x_secret], dim=1)  # -> (B,6,H,W)
+
         s  = self.stem(x)
         e1 = self.d1(s)
         e2 = self.d2(e1)
@@ -169,20 +156,20 @@ class UNetRefinerTwo(nn.Module):
         z  = self.u2(z, e2)
         z  = self.u1(z, s)
 
-        delta = self.head(z)                      # (B,3,H,W)
-        y = x_secret + self.res_scale * delta     # residual on the secret branch
-
-        return y if self.training else torch.tanh(y)
+        delta = self.head(z)                         # (B,3,H,W)
+        y = x_secret + self.res_scale * delta        # residual on secret branch
+        return y                                     # raw; clamp/tanh outside if needed
 
     def _init(self):
         for m in self.modules():
             if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
-                if hasattr(m, "weight") and m.weight is not None:
+                if getattr(m, "weight", None) is not None:
                     nn.init.kaiming_normal_(m.weight, nonlinearity="leaky_relu")
                 if getattr(m, "bias", None) is not None:
                     nn.init.zeros_(m.bias)
             elif isinstance(m, (nn.GroupNorm, nn.BatchNorm2d)):
                 nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
+
 
 # ------------- Generator: Residual Refiner -------------
 class UNetRefiner(nn.Module):
