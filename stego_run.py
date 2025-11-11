@@ -12,25 +12,34 @@ from torchvision import datasets
 from torchvision import transforms as tvT
 from torchvision.transforms import InterpolationMode
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
 from image_combiner import embed_lsb_2bits_batch
 from stego.Stego_Utlis import compute_metrics
 from stego.custom_loss import CombinedLossNew, loss_R_simple_two
 import lensless.lenslessConverter as lenslessConverter
+from torchvision import datasets
+from torchvision import transforms as tvT
+from torchvision.transforms import InterpolationMode
+from torch.utils.data import DataLoader
 
 
 # -------------------------- small utils --------------------------
 class Avg:
     def __init__(self): self.reset()
+
     def reset(self): self.sum = 0.0; self.cnt = 0
+
     @property
     def avg(self): return self.sum / max(self.cnt, 1)
+
     def update(self, v, n=1): self.sum += float(v) * n; self.cnt += n
+
 
 def make_dirs(*paths):
     for p in paths: os.makedirs(p, exist_ok=True)
+
 
 def print_log(msg, path=None, console=True, debug=False):
     if console: print(msg)
@@ -46,53 +55,70 @@ class SharedIndexSampler(Sampler):
         self.length = length
         self.shuffle = shuffle
         self.generator = torch.Generator()
+
     def set_epoch(self, epoch): self.generator.manual_seed(epoch)
+
     def __iter__(self):
         if self.shuffle:
             return iter(torch.randperm(self.length, generator=self.generator).tolist())
         return iter(range(self.length))
+
     def __len__(self): return self.length
 
-def tfms(train=True, img_size=128):
+
+def _paired_subsets(ds1, ds2):
+    n = min(len(ds1), len(ds2))
+    idx = list(range(n))
+    return Subset(ds1, idx), Subset(ds2, idx), n
+
+
+def tfms_cover(train=True, img_size=128):
     return tvT.Compose([
         tvT.Resize((img_size, img_size), interpolation=InterpolationMode.BICUBIC),
         tvT.ToTensor(),
     ])
 
-def _paired_subsets(cov_ds, sec_ds):
-    """Truncate both datasets to same smallest length to keep pairs aligned."""
-    min_len = min(len(cov_ds), len(sec_ds))
-    if len(cov_ds) != len(sec_ds):
-        print(f"[load_folders] Warning: cover/secret counts differ "
-              f"({len(cov_ds)} vs {len(sec_ds)}). Truncating to {min_len}.")
-    idx = list(range(min_len))
-    return Subset(cov_ds, idx), Subset(sec_ds, idx), min_len
 
-def load_folders(root, bs, workers):
-    def folder(p, train): return datasets.ImageFolder(p, tfms(train=train))
+def tfms_secret(train=True, img_size=64):
+    return tvT.Compose([
+        tvT.Resize((img_size, img_size), interpolation=InterpolationMode.BICUBIC),
+        tvT.ToTensor(),
+    ])
+
+
+def load_folders(root, bs, workers, cover_size=128, secret_size=64):
+    # separate per-stream transforms
+    def folder_cov(p, train):
+        return datasets.ImageFolder(p, transform=tfms_cover(train=train, img_size=cover_size))
+
+    def folder_sec(p, train):
+        return datasets.ImageFolder(p, transform=tfms_secret(train=train, img_size=secret_size))
+
     def mkdl(ds, sampler, drop_last):
         return DataLoader(
             ds, batch_size=bs, num_workers=workers, pin_memory=True,
             shuffle=False, sampler=sampler, drop_last=drop_last,
             persistent_workers=(workers > 0)
         )
-    # train
-    train_cov_ds = folder(os.path.join(root, 'train_cover'), train=True)
-    train_sec_ds = folder(os.path.join(root, 'train_secret'), train=True)
+    # --- train ---
+    train_cov_ds = folder_cov(os.path.join(root, 'train_cover'), train=True)
+    train_sec_ds = folder_sec(os.path.join(root, 'train_secret'), train=True)
     train_cov_ds, train_sec_ds, train_len = _paired_subsets(train_cov_ds, train_sec_ds)
     train_sampler = SharedIndexSampler(train_len, shuffle=True)
     train_cover_loader = mkdl(train_cov_ds, train_sampler, drop_last=True)
     train_secret_loader = mkdl(train_sec_ds, train_sampler, drop_last=True)
-    # val
-    val_cov_ds = folder(os.path.join(root, 'validation_cover'), train=False)
-    val_sec_ds = folder(os.path.join(root, 'validation_secret'), train=False)
+
+    # --- val ---
+    val_cov_ds = folder_cov(os.path.join(root, 'validation_cover'), train=False)
+    val_sec_ds = folder_sec(os.path.join(root, 'validation_secret'), train=False)
     val_cov_ds, val_sec_ds, val_len = _paired_subsets(val_cov_ds, val_sec_ds)
     val_sampler = SharedIndexSampler(val_len, shuffle=False)
     val_cover_loader = mkdl(val_cov_ds, val_sampler, drop_last=False)
     val_secret_loader = mkdl(val_sec_ds, val_sampler, drop_last=False)
-    # test
-    test_cov_ds = folder(os.path.join(root, 'test_cover'), train=False)
-    test_sec_ds = folder(os.path.join(root, 'test_secret'), train=False)
+
+    # --- test ---
+    test_cov_ds = folder_cov(os.path.join(root, 'test_cover'), train=False)
+    test_sec_ds = folder_sec(os.path.join(root, 'test_secret'), train=False)
     test_cov_ds, test_sec_ds, test_len = _paired_subsets(test_cov_ds, test_sec_ds)
     test_sampler = SharedIndexSampler(test_len, shuffle=False)
     test_cover_loader = mkdl(test_cov_ds, test_sampler, drop_last=False)
@@ -111,6 +137,7 @@ def to_grid_img(t):
     a = t.numpy()
     a = (a - a.min()) / (a.max() - a.min() + 1e-8)
     return np.clip(a, 0, 1)
+
 
 def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
     titles = ["Cover", "Int_Container", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
@@ -140,11 +167,13 @@ def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partia
 # -------------------------- forward & loops --------------------------
 secret_scene_processing_size = (64, 64)
 
+
 def _resize_antialiased(x, size=(64, 64)):
     try:
         return F.interpolate(x, size=size, mode="bicubic", align_corners=False, antialias=True)
     except TypeError:
         return F.interpolate(x, size=size, mode="bicubic", align_corners=False)
+
 
 def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # 1) Resize secret to 64×64
@@ -188,9 +217,11 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
         train_secret.sampler.set_epoch(epoch)
 
     if epoch < cut_off_epoch:
-        Hnet.train(); Rnet.train()
+        Hnet.train();
+        Rnet.train()
     else:
-        Hnet.eval();  Rnet.eval()
+        Hnet.eval();
+        Rnet.eval()
 
     if hasattr(Rnet, 'use_center_weight'):
         Rnet.use_center_weight = (epoch < cut_off_epoch)
@@ -198,7 +229,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     Hm, Rm, Sm = Avg(), Avg(), Avg()
 
     for cb, sb in zip(train_cover, train_secret):
-        covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
+        covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         if epoch < cut_off_epoch:
@@ -218,7 +249,8 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             # torch.nn.utils.clip_grad_norm_(Hnet.parameters(), 1.0)
             # torch.nn.utils.clip_grad_norm_(Rnet.parameters(), 1.0)
 
-            optimizerH.step(); optimizerR.step()
+            optimizerH.step();
+            optimizerR.step()
             Sm.update(loss_H.item() + loss_R.item(), covers.size(0))
 
     msg = f"[Epoch {epoch}] H: {Hm.avg:.4f} | R: {Rm.avg:.4f} | Sum: {Sm.avg:.4f}"
@@ -230,13 +262,14 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
 
 def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, epoch):
     cover_loader, secret_loader = loaders
-    Hnet.eval(); Rnet.eval()
+    Hnet.eval();
+    Rnet.eval()
     if hasattr(Rnet, 'use_center_weight'): Rnet.use_center_weight = True
 
     Hm, Rm = Avg(), Avg()
     with torch.no_grad():
         for i, (cb, sb) in enumerate(zip(cover_loader, secret_loader)):
-            covers  = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
+            covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
             secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
 
             container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
