@@ -581,7 +581,7 @@ def build_gan(device, opt):
     # G = UNetRefinerTwo(base=64, res_scale=0.48).to(device)
     G = UNetRefiner(base=64, res_scale=0.48).to(device)
     with torch.no_grad():
-        _ = G(torch.zeros(1, 3, 64, 64, device=device), torch.zeros(1, 3, 64, 64, device=device))
+        _ = G(torch.zeros(1, 3, 64, 64, device=device))
     D = PatchDiscriminator64(in_ch=3, base=64).to(device)          # 64x64 in
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
     optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
