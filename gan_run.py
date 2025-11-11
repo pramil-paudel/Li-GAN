@@ -467,7 +467,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         if do_D:
             optD.zero_grad(set_to_none=True)
             with torch.no_grad():
-                fake = G(rev_secret)
+                fake = G(rev_partial)
             real_in = add_instance_noise(secret_target, sigma=sigma_epoch)
             fake_in = add_instance_noise(fake,          sigma=sigma_epoch)
 
@@ -488,7 +488,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # ---------------- G step ----------------
         optG.zero_grad(set_to_none=True)
 
-        fake = G(rev_secret)
+        fake = G(rev_partial)
         fake01 = to_01(fake)               # [0,1]
         tgt01  = to_01(secret_target)      # [0,1]
 
@@ -566,7 +566,7 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
         rev_partial = rev_partial.clamp(0, 1)
         rev_secret = rev_secret.clamp(0, 1)
 
-        gan_out = G(to_m11(rev_secret))
+        gan_out = G(to_m11(rev_partial))
         gan_out = to_01(gan_out).clamp(0, 1)
 
         os.makedirs(outdir, exist_ok=True)
