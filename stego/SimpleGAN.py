@@ -4,24 +4,34 @@
 # - Generator input:  (B,3,128,128)  e.g., rev_partial upscaled or your recovered secret @ 128
 # - Generator output: (B,3,128,128)  in [-1,1] (tanh)
 # - Discriminator input: (B,3,128,128); output: (B,1,~7,~7) patch logits
-import torch, torch.nn as nn, torch.nn.functional as F
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.parameter import UninitializedParameter
+
+
 # ------------- small helpers -------------
 def gn(ch, num_groups=32):
     return nn.GroupNorm(num_groups=min(num_groups, ch), num_channels=ch)
+
 
 class ConvGNAct(nn.Module):
     def __init__(self, in_ch, out_ch, k=3, s=1, p=1):
         super().__init__()
         self.conv = nn.Conv2d(in_ch, out_ch, k, s, p, bias=False)
         self.norm = gn(out_ch)
-        self.act  = nn.LeakyReLU(0.1, inplace=True)
+        self.act = nn.LeakyReLU(0.1, inplace=True)
+
     def forward(self, x): return self.act(self.norm(self.conv(x)))
+
 
 class SE(nn.Module):
     def __init__(self, r=8):
         super().__init__()
-        self.r=r; self.fc1=None; self.fc2=None
+        self.r = r;
+        self.fc1 = None;
+        self.fc2 = None
+
     def forward(self, x):
         ch = x.size(1)
         if self.fc1 is None:
@@ -32,6 +42,7 @@ class SE(nn.Module):
         s = F.relu(self.fc1(s), inplace=True)
         s = torch.sigmoid(self.fc2(s))
         return x * s
+
 
 class ResBlock(nn.Module):
     def __init__(self, ch, dil=1):
@@ -44,19 +55,23 @@ class ResBlock(nn.Module):
             gn(ch)
         )
         self.act = nn.LeakyReLU(0.1, inplace=True)
+
     def forward(self, x):
         y = self.c2(self.c1(x))
         return self.act(x + y)
 
+
 class Down(nn.Module):
     def __init__(self, in_ch, out_ch):
         super().__init__()
-        self.ds = ConvGNAct(in_ch, out_ch, k=3, s=2, p=1)   # learnable downsample
+        self.ds = ConvGNAct(in_ch, out_ch, k=3, s=2, p=1)  # learnable downsample
         self.rb = ResBlock(out_ch)
+
     def forward(self, x):
         y = self.ds(x)
         y = self.rb(y)
         return y
+
 
 class Up(nn.Module):
     def __init__(self, in_ch, out_ch):
@@ -66,10 +81,10 @@ class Up(nn.Module):
             ConvGNAct(in_ch, out_ch, 3, 1, 1)
         )
         # defer creating the 1×1 skip projection until we know skip channels
-        self.skip_proj = None      # will become nn.Conv2d(skip_ch, out_ch, 1, bias=False)
+        self.skip_proj = None  # will become nn.Conv2d(skip_ch, out_ch, 1, bias=False)
         self.skip_norm = gn(out_ch)
         self.fuse = ConvGNAct(out_ch * 2, out_ch, 3, 1, 1)
-        self.rb   = ResBlock(out_ch)
+        self.rb = ResBlock(out_ch)
 
     def _ensure_skip_proj(self, skip):
         if self.skip_proj is None:
@@ -91,76 +106,71 @@ class Up(nn.Module):
         x = self.fuse(x)
         return self.rb(x)
 
+
 # ------------- Generator: Residual Refiner -------------
 class UNetRefiner(nn.Module):
     """
     Refiner for 128×128 images.
-    Predicts a residual Δ and returns tanh(x_in + res_scale * Δ) in [-1,1].
+    Predicts a residual Δ; train on raw y, clamp only at eval.
     """
+
     def __init__(self, in_ch=3, base=48, res_scale=0.25):
         super().__init__()
         self.res_scale = res_scale
-
-        # encoder
+        # --- encoder ---
         self.stem = nn.Sequential(
             ConvGNAct(in_ch, base, 3, 1, 1),
-            ConvGNAct(base,   base, 3, 1, 1),
+            ConvGNAct(base, base, 3, 1, 1),
         )
-        self.d1 = Down(base,      base*2)   # 128 -> 64
-        self.d2 = Down(base*2,    base*4)   # 64  -> 32
-        self.d3 = Down(base*4,    base*8)   # 32  -> 16
-        self.d4 = Down(base*8,    base*8)   # 16  -> 8
-
-        # bottleneck (with dilations for larger RF)
+        self.d1 = Down(base, base * 2)
+        self.d2 = Down(base * 2, base * 4)
+        self.d3 = Down(base * 4, base * 8)
+        self.d4 = Down(base * 8, base * 8)
+        # --- bottleneck ---
         self.mid = nn.Sequential(
-            ResBlock(base*8, dil=1),
-            ResBlock(base*8, dil=2),
-            ResBlock(base*8, dil=4),
+            ResBlock(base * 8, dil=1),
+            ResBlock(base * 8, dil=2),
+            ResBlock(base * 8, dil=4),
         )
-
-        # decoder
+        # --- decoder ---
         self.u4 = Up(in_ch=base * 8, out_ch=base * 4)
         self.u3 = Up(in_ch=base * 4, out_ch=base * 2)
         self.u2 = Up(in_ch=base * 2, out_ch=base)
         self.u1 = Up(in_ch=base, out_ch=base)
 
         self.head = nn.Conv2d(base, in_ch, 1)
-
         self._init()
 
     def forward(self, x_in):
-        s = self.stem(x_in)     # 128
-        e1 = self.d1(s)         # 64
-        e2 = self.d2(e1)        # 32
-        e3 = self.d3(e2)        # 16
-        e4 = self.d4(e3)        # 8
-
+        s = self.stem(x_in)
+        e1 = self.d1(s);
+        e2 = self.d2(e1);
+        e3 = self.d3(e2);
+        e4 = self.d4(e3)
         z = self.mid(e4)
-
-        z = self.u4(z, e4)
-        z = self.u3(z, e3)
-        z = self.u2(z, e2)
+        z = self.u4(z, e4);
+        z = self.u3(z, e3);
+        z = self.u2(z, e2);
         z = self.u1(z, s)
-
         delta = self.head(z)
         y = x_in + self.res_scale * delta
-        return torch.tanh(y)
+        # Train: raw y (no tanh).  Eval: clamp to [-1,1] via tanh for display/metrics.
+        return y if self.training else torch.tanh(y)
+
     def _init(self):
         for m in self.modules():
-            # initialize Conv / ConvTranspose only if weight is materialized
             if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
                 w = getattr(m, "weight", None)
                 if isinstance(w, UninitializedParameter):
-                    continue  # LazyConv2d not yet built; skip
+                    continue  # skip lazy until warmed
                 nn.init.kaiming_normal_(w, nonlinearity="leaky_relu")
                 b = getattr(m, "bias", None)
                 if b is not None and not isinstance(b, UninitializedParameter):
                     nn.init.zeros_(b)
-
             elif isinstance(m, (nn.GroupNorm, nn.BatchNorm2d)):
-                # normal layers are safe to init directly
-                nn.init.ones_(m.weight)
+                nn.init.ones_(m.weight);
                 nn.init.zeros_(m.bias)
+
 
 # ------------------------------------------------------------
 #              Discriminator: PatchGAN for 128×128
@@ -170,6 +180,7 @@ class PatchDiscriminator128(nn.Module):
     PatchGAN discriminator for 128×128 RGB.
     Outputs a (B,1,H',W') logits map (~7×7 by default).
     """
+
     def __init__(self, in_ch=3, base=64):
         super().__init__()
         # No BN on first layer (common PatchGAN recipe)
@@ -200,6 +211,7 @@ class PatchDiscriminator128(nn.Module):
             elif isinstance(m, nn.BatchNorm2d):
                 nn.init.normal_(m.weight, 1.0, 0.02)
                 nn.init.zeros_(m.bias)
+
 
 # ------------------------------------------------------------
 #                    Utility: TV Loss (optional)
