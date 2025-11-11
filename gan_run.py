@@ -20,7 +20,7 @@ from torchvision.models import vgg16, VGG16_Weights
 
 from stego_run import forward_h_r, print_log, make_dirs  # reuse core forward & logging
 from stego.Stego_Utlis import compute_metrics
-from stego.SimpleGAN import UNetRefiner, PatchDiscriminator128
+from stego.SimpleGAN import UNetRefiner, PatchDiscriminator64
 
 
 # -------------------------- helpers --------------------------
@@ -411,32 +411,41 @@ class GanHistory:
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
                     device, opt, logPath, writer,
                     cur_l1=None, w_adv=None, d_stride=None, sigma_epoch=None):
+    # --- schedules & controls ---
     if cur_l1 is None:
         cur_l1, alpha_mse = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
     if d_stride is None or sigma_epoch is None:
         d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
 
-    Hnet.eval();
-    Rnet.eval();
-    G.train();
-    D.train()
+    # per-epoch weights (adv tied to perc via compute_w_perc)
+    w_perc_epoch, w_adv_epoch = compute_w_perc(epoch, total=opt.gan_niter)
+
+    Hnet.eval(); Rnet.eval(); G.train(); D.train()
     l1 = nn.L1Loss()
     Gm, Dm = Avg(), Avg()
 
-    # log the schedules that are actually used
+    # log the schedules actually used this epoch
     writer.add_scalar('gan/l1_lambda', cur_l1, epoch)
     writer.add_scalar('gan/d_stride', d_stride, epoch)
     writer.add_scalar('gan/sigma_epoch', sigma_epoch, epoch)
+    writer.add_scalar('gan/w_adv', w_adv_epoch, epoch)
+    writer.add_scalar('gan/w_perc', w_perc_epoch, epoch)
 
     adv_sum = rec_sum = perc_sum = 0.0
     dreal_sum = dfake_sum = 0.0
     n_adv = n_rec = n_perc = 0
     n_dreal = n_dfake = 0
 
-    # plateau guard on L1
-    if not hasattr(gan_train_epoch, "_plat"): gan_train_epoch._plat = PlateauGuard(patience=8, eps=2e-4)
+    # plateau guard (on reconstruction term)
+    if not hasattr(gan_train_epoch, "_plat"):
+        gan_train_epoch._plat = PlateauGuard(patience=8, eps=2e-4)
 
-    for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader, seed=opt.gan_perm_seed + epoch)):
+    # cache VGG once (224 for stable ImageNet features)
+    if not hasattr(gan_train_epoch, "_vgg"):
+        gan_train_epoch._vgg = VGGPerceptual(resize_to_224=True).to(device).eval()
+
+    for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader,
+                                                       seed=opt.gan_perm_seed + epoch)):
         covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
@@ -445,96 +454,84 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                 Hnet, Rnet, covers, secrets, device, stage_train=False
             )
 
-        # align sizes/scales
+        # --- align sizes / scales (stay at 64x64 for losses) ---
         secret_target = secrets
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
-            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic",
-                                          align_corners=False)
-        rev_partial = to_m11(rev_partial.clamp(0, 1))
+            secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:],
+                                          mode="bicubic", align_corners=False)
+        rev_partial   = to_m11(rev_partial.clamp(0, 1))
         secret_target = to_m11(secret_target.clamp(0, 1))
 
-        # ---- D step (cyclic stride + instance noise) ----
+        # ---------------- D step (cyclic frequency + instance noise) ----------------
         do_D = (batch_i % d_stride == 0)
         if do_D:
             optD.zero_grad(set_to_none=True)
             with torch.no_grad():
                 fake = G(rev_partial)
             real_in = add_instance_noise(secret_target, sigma=sigma_epoch)
-            fake_in = add_instance_noise(fake, sigma=sigma_epoch)
+            fake_in = add_instance_noise(fake,          sigma=sigma_epoch)
 
             pred_real = D(real_in)
             pred_fake = D(fake_in)
 
             d_real, d_fake, loss_D = d_hinge_losses(pred_real, pred_fake)
             loss_D.backward()
-            if loss_D.item() > 0.15:
-                torch.nn.utils.clip_grad_norm_(D.parameters(), 0.5)
-                optD.step()
-            else:
-                optD.zero_grad(set_to_none=True)
+            torch.nn.utils.clip_grad_norm_(D.parameters(), 0.5)
+            optD.step()
 
             Dm.update(loss_D.item(), covers.size(0))
-            dreal_sum += float(d_real.item());
-            n_dreal += 1
-            dfake_sum += float(d_fake.item());
-            n_dfake += 1
+            dreal_sum += float(d_real.item()); n_dreal += 1
+            dfake_sum += float(d_fake.item()); n_dfake += 1
             writer.add_scalar('gan/d_real', d_real.item(), epoch * 1000 + batch_i)
             writer.add_scalar('gan/d_fake', d_fake.item(), epoch * 1000 + batch_i)
 
-        # ---- G step ----
+        # ---------------- G step ----------------
         optG.zero_grad(set_to_none=True)
 
-        fake = G(rev_partial)
-        fake01 = to_01(fake)
-        tgt01 = to_01(secret_target)
+        fake   = G(rev_partial)            # [-1,1]
+        fake01 = to_01(fake)               # [0,1]
+        tgt01  = to_01(secret_target)      # [0,1]
 
-        mse = F.mse_loss(fake01, tgt01)
-        l1u = (fake01 - tgt01).abs().mean()
-        rec = (1.0 - alpha_mse) * l1u + alpha_mse * mse
+        # reconstruction (L1/MSE blend for PSNR)
+        mse  = F.mse_loss(fake01, tgt01)
+        l1u  = (fake01 - tgt01).abs().mean()
+        rec  = (1.0 - alpha_mse) * l1u + alpha_mse * mse
 
-        # cache VGG once
-        if not hasattr(gan_train_epoch, "_vgg"):
-            gan_train_epoch._vgg = VGGPerceptual(resize_to_224=False).to(device).eval()
+        # perceptual (Y-channel → VGG)
         p_loss = perceptual_loss(gan_train_epoch._vgg, fake01.clamp(0, 1), tgt01.clamp(0, 1))
 
-        # keep GAN off early
-        w_adv_now = 0.0
-        w_perc = 0.0 if epoch < int(0.2 * opt.gan_niter) else 0.03
+        # adversarial (hinge)
+        pred_fake = D(fake)                # logits
+        adv       = g_hinge_loss(pred_fake)
 
-        # define adv safely; only compute if enabled
-        adv = torch.tensor(0.0, device=device)
-        if w_adv_now > 0.0:
-            pred_fake = D(fake)
-            adv = g_hinge_loss(pred_fake)
+        # (optional) damp adv/perc if reconstruction has plateaued recently
+        w_adv_now  = w_adv_epoch
+        w_perc_now = w_perc_epoch
+        if gan_train_epoch._plat.update(float(rec.item())):
+            w_adv_now  *= 0.3
+            w_perc_now *= 0.6
 
-        λ_tv = 1e-5
-        loss_G = cur_l1 * rec + w_perc * p_loss + w_adv_now * adv + λ_tv * tv_loss(fake)
+        λ_tv   = 1e-5
+        loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + λ_tv * tv_loss(fake)
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0 if epoch < 8 else 5.0)
         optG.step()
 
-        # ---- logging (robust casting) ----
-        writer.add_scalar('gan/adv_term', _scalar(adv), epoch * 1000 + batch_i)
-        writer.add_scalar('gan/rec_term', _scalar(rec), epoch * 1000 + batch_i)
+        # ---- logging (batch-level) ----
+        writer.add_scalar('gan/adv_term',  _scalar(adv),    epoch * 1000 + batch_i)
+        writer.add_scalar('gan/rec_term',  _scalar(rec),    epoch * 1000 + batch_i)
         writer.add_scalar('gan/perc_term', _scalar(p_loss), epoch * 1000 + batch_i)
 
         Gm.update(loss_G.item(), covers.size(0))
-        adv_sum += float(adv.item());
-        n_adv += 1
-        rec_sum += float(rec.item());
-        n_rec += 1
-        perc_sum += float(p_loss.item());
-        n_perc += 1
+        adv_sum  += float(adv.item());    n_adv  += 1
+        rec_sum  += float(rec.item());    n_rec  += 1
+        perc_sum += float(p_loss.item()); n_perc += 1
 
+    # ---------------- epoch summary ----------------
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
     writer.add_scalar('gan/G_loss_avg', Gm.avg, epoch)
     writer.add_scalar('gan/D_loss_avg', Dm.avg, epoch)
-
-    # also log the epoch-level weights used
-    writer.add_scalar('gan/w_adv', w_adv_now, epoch)
-    writer.add_scalar('gan/w_perc', w_perc, epoch)
-    writer.add_scalar('gan/l1_lambda', cur_l1, epoch)
 
     return {
         "g_loss": Gm.avg, "d_loss": Dm.avg,
@@ -543,9 +540,10 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         "perc": perc_sum / max(1, n_perc),
         "d_real": dreal_sum / max(1, n_dreal),
         "d_fake": dfake_sum / max(1, n_dfake),
-        "l1_lambda": cur_l1, "w_adv": w_adv_now, "w_perc": w_perc,
+        "l1_lambda": cur_l1,
+        "w_adv": w_adv_epoch,
+        "w_perc": w_perc_epoch,
     }
-
 
 def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, device, outdir, logPath):
     Hnet.eval();
@@ -580,14 +578,12 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(in_ch=3, base=64, res_scale=0.48).to(device)
-    D = PatchDiscriminator128(in_ch=3, base=64).to(device)
-
-    # 🔧 Materialize any Lazy / deferred modules (e.g., skip_proj) BEFORE building optimizers
+    G = UNetRefiner(in_ch=3, base=64, res_scale=0.48).to(device)   # 64x64 out
+    D = PatchDiscriminator64(in_ch=3, base=64).to(device)          # 64x64 in
     with torch.no_grad():
-        _ = G(torch.zeros(1, 3, 128, 128, device=device))
-
-    # TTUR: slower D
-    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 2.6, betas=(0.5, 0.99))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.08, betas=(0.5, 0.999))
+        _ = G(torch.zeros(1, 3, 64, 64, device=device))
+        _ = D(torch.zeros(1, 3, 64, 64, device=device))  # also materialize D
+    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
     return G, D, optG, optD
+

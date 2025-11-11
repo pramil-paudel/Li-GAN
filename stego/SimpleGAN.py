@@ -175,44 +175,37 @@ class UNetRefiner(nn.Module):
 # ------------------------------------------------------------
 #              Discriminator: PatchGAN for 128×128
 # ------------------------------------------------------------
-class PatchDiscriminator128(nn.Module):
-    """
-    PatchGAN discriminator for 128×128 RGB.
-    Outputs a (B,1,H',W') logits map (~7×7 by default).
-    """
-
-    def __init__(self, in_ch=3, base=64):
+class PatchDiscriminator64(nn.Module):
+    def __init__(self, in_ch=3, base=64, leaky=0.2):
         super().__init__()
-        # No BN on first layer (common PatchGAN recipe)
-        import torch.nn.utils as utils
+        def C(in_c, out_c, k=4, s=2, p=1, norm=True):
+            layers = [nn.Conv2d(in_c, out_c, k, s, p, bias=not norm)]
+            if norm:
+                layers += [nn.InstanceNorm2d(out_c, affine=True)]
+            layers += [nn.LeakyReLU(leaky, inplace=True)]
+            return nn.Sequential(*layers)
 
-        layers = [
-            utils.spectral_norm(nn.Conv2d(in_ch, base, 4, 2, 1)), nn.LeakyReLU(0.2, inplace=True),
-            utils.spectral_norm(nn.Conv2d(base, base * 2, 4, 2, 1)), nn.BatchNorm2d(base * 2),
-            nn.LeakyReLU(0.2, inplace=True),
-            utils.spectral_norm(nn.Conv2d(base * 2, base * 4, 4, 2, 1)), nn.BatchNorm2d(base * 4),
-            nn.LeakyReLU(0.2, inplace=True),
-            utils.spectral_norm(nn.Conv2d(base * 4, base * 8, 4, 2, 1)), nn.BatchNorm2d(base * 8),
-            nn.LeakyReLU(0.2, inplace=True),
-            utils.spectral_norm(nn.Conv2d(base * 8, 1, 4, 1, 1))
-        ]
-        self.model = nn.Sequential(*layers)
-        self._init_weights()
+        # 64x64 -> 32x32
+        self.c1 = C(in_ch, base, norm=False)
+        # 32x32 -> 16x16
+        self.c2 = C(base, base*2)
+        # 16x16 -> 8x8
+        self.c3 = C(base*2, base*4)
+        # keep 8x8 receptive growth (no downsample)
+        self.c4 = nn.Sequential(
+            nn.Conv2d(base*4, base*8, kernel_size=4, stride=1, padding=1, bias=False),
+            nn.InstanceNorm2d(base*8, affine=True),
+            nn.LeakyReLU(leaky, inplace=True)
+        )
+        # 8x8 -> 7x7 logits (patch map)
+        self.out = nn.Conv2d(base*8, 1, kernel_size=4, stride=1, padding=1)
 
     def forward(self, x):
-        return self.model(x)
-
-    def _init_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.normal_(m.weight, 0.0, 0.02)
-                if getattr(m, "bias", None) is not None:
-                    nn.init.zeros_(m.bias)
-            elif isinstance(m, nn.BatchNorm2d):
-                nn.init.normal_(m.weight, 1.0, 0.02)
-                nn.init.zeros_(m.bias)
-
-
+        x = self.c1(x)
+        x = self.c2(x)
+        x = self.c3(x)
+        x = self.c4(x)
+        return self.out(x)
 # ------------------------------------------------------------
 #                    Utility: TV Loss (optional)
 # ------------------------------------------------------------
