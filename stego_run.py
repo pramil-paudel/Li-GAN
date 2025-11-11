@@ -197,13 +197,15 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     if isinstance(rev_secret, tuple):
         rev_secret = rev_secret[0]
 
-    # 7) Partial reconstruction (for viz)
+    # 7) Partial reconstruction received image from the network
     rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7(rev_secret).to(device)
+    # 8) Reconstruction to create ground truth of the lensless image
+    rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7(lensless).to(device)
 
     # 8) Secret fidelity
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
 
-    return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless
+    return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
 
 
 def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,

@@ -450,12 +450,12 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device, non_blocking=True)
 
         with torch.no_grad():
-            container, _, _, rev_secret, rev_partial, _, _ = forward_h_r(
+            container, _, _, rev_secret, rev_partial, _, rec_lensless = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, stage_train=False
             )
 
         # --- align sizes / scales (stay at 64x64 for losses) ---
-        secret_target = secrets
+        secret_target = rec_lensless
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
             secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:],
                                           mode="bicubic", align_corners=False)
@@ -512,6 +512,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             w_perc_now *= 0.6
 
         λ_tv   = 1e-5
+        w_adv_now = 0
         loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + λ_tv * tv_loss(fake)
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0 if epoch < 8 else 5.0)
@@ -555,23 +556,23 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
         covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
         secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
 
-        container, _, _, rev_secret, rev_partial, _, _ = forward_h_r(
+        container, _, _, rev_secret, rev_partial, _, rec_lensless = forward_h_r(
             Hnet, Rnet, covers, secrets, device, stage_train=False
         )
 
-        secret_target = secrets
+        secret_target = rec_lensless
         if secret_target.shape[-2:] != rev_partial.shape[-2:]:
             secret_target = F.interpolate(secret_target, size=rev_partial.shape[-2:], mode="bicubic",
                                           align_corners=False)
         rev_partial = rev_partial.clamp(0, 1)
-        rev_secret = rev_secret.clamp(0, 1)
+        # rev_secret = rev_secret.clamp(0, 1)
 
         gan_out = G(to_m11(rev_partial))
         gan_out = to_01(gan_out).clamp(0, 1)
 
         os.makedirs(outdir, exist_ok=True)
         save_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_b0.png")
-        plot_grid_gan(covers, container.detach(), secret_target, rev_partial, gan_out, save_path,
+        plot_grid_gan(covers, container, secret_target, rev_partial, gan_out, save_path,
                       n=min(5, covers.size(0)))
         print_log(f"[GAN {kind}] wrote {save_path}", logPath, debug=False)
 
