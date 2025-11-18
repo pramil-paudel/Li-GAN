@@ -66,7 +66,7 @@ def l1_lambda_schedule(epoch: int, total: int, high: float, low: float = 3.0) ->
 
 
 def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
-                      pivot=0.4, mse_start=0.55, mse_max_share=0.7):
+                      pivot=0.4, mse_start=0.45, mse_max_share=0.8):
     """
     Structural control:
     - L1 decays early for stability and structure.
@@ -524,16 +524,18 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         if w_adv_epoch > 0.0:
             pred_fake = D(fake)  # logits in [-, +]
             adv = g_hinge_loss(pred_fake)  # = -E[D(fake)]
-
         # (optional) damp adv/perc if reconstruction has plateaued recently
         w_adv_now = w_adv_epoch
-        w_perc_now = w_perc_epoch
+        # give perceptual a bit more bite, but still small vs rec
+        w_perc_now = 1.5 * w_perc_epoch  # effectively up to ~0.18 if max_w=0.12
+
         if gan_train_epoch._plat.update(float(rec.item())):
-            w_adv_now *= 0.3
-            w_perc_now *= 0.6
-        λ_tv = 1e-5
-        w_adv_now = 0
-        loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv
+            # if rec is not improving, back off GAN pressure a bit
+            w_adv_now *= 0.4
+            w_perc_now *= 0.7
+        λ_tv = 0.0
+        tv = λ_tv * tv_loss(fake01) if λ_tv > 0 else 0.0
+        loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + tv
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0 if epoch < 8 else 5.0)
         optG.step()

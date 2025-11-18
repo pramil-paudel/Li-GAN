@@ -30,7 +30,7 @@ def build_args():
     parser.add_argument('--batchSize', type=int, default=4)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--ngpu', type=int, default=1)
-    parser.add_argument('--outPics', default='./training/output/int_output/')
+    parser.add_argument('--outPics', default='./training')
     parser.add_argument('--outckpts', default='./training/')
     parser.add_argument('--outlogs', default='./training/')
     parser.add_argument('--remark', default='test')
@@ -42,7 +42,7 @@ def build_args():
     parser.add_argument('--gan_lr', type=float, default=1e-4)
     parser.add_argument('--gan_lambda_l1', type=float, default=50.0, help='L1 weight for G')
     parser.add_argument('--gan_perm_seed', type=int, default=123, help='seed for swapped pairing')
-    parser.add_argument('--gan_outdir', default='./training/output/final_output', help='where GAN grids are saved')
+    # parser.add_argument('--gan_outdir', default='./training/output/final_output', help='where GAN grids are saved')
     return parser.parse_args()
 
 
@@ -75,10 +75,14 @@ if __name__ == '__main__':
     safe = lambda s: re.sub(r'[<>:\"/\\|?*, ]', '_', s)
     exp = f"{safe(opt.hostname)}_{safe(cur_time)}_{safe(opt.remark)}"
 
-    out_ckpt = os.path.join(opt.outckpts, exp, "checkPoints")
-    out_logs = os.path.join(opt.outlogs, exp, "trainingLogs")
-    out_pics = os.path.join(opt.outPics, exp, "output")
-    make_dirs(out_ckpt, out_logs, out_pics)
+    exp_root = os.path.join(opt.outPics, exp)
+    out_ckpt = os.path.join(exp_root, "checkPoints")
+    out_logs = os.path.join(exp_root, "trainingLogs")
+    out_output = os.path.join(exp_root, "output", "int_output")
+    opt.gan_outdir = os.path.join(exp_root, "output", "gan_output")
+    os.makedirs(opt.gan_outdir, exist_ok=True)
+
+    make_dirs(out_ckpt, out_logs, out_output)
     logPath = os.path.join(out_logs, f'{opt.dataset}_{opt.batchSize}_log.txt')
     writer = SummaryWriter(log_dir=os.path.join("runs", exp))
 
