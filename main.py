@@ -26,7 +26,7 @@ def build_args():
     parser.add_argument('--gan_niter', type=int, default=100, help='GAN phase epochs (0 = skip)')
     # ------------------ Rest of the other Parameters -------
     parser.add_argument('--dataset', default="test")
-    parser.add_argument('--workers', type=int, default=0)
+    parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--batchSize', type=int, default=4)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--ngpu', type=int, default=1)
