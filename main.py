@@ -68,7 +68,7 @@ if __name__ == '__main__':
     opt.batchSize = default_bs
 
     # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_03_2025_03-27-52_AM_test/"
-    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_09_2025_01-25-56_PM_test/"
+    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Nov_17_2025_10-33-38_PM_test/"
 
     # exp naming & paths
     cur_time = time.strftime('%b_%d_%Y_%I-%M-%S_%p', time.localtime())

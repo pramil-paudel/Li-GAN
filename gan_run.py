@@ -430,17 +430,40 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         cur_l1, alpha_mse = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
     if d_stride is None or sigma_epoch is None:
         d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
-    w_perc_epoch, w_adv_epoch = compute_w_perc(epoch, total=opt.gan_niter)
-    ADV_CAP = 0.02
-    WARM_E = max(2, int(0.1 * opt.gan_niter))
-    if epoch < WARM_E:
+    # --- schedules & controls ---
+    if cur_l1 is None:
+        cur_l1, alpha_mse = compute_l1_lambda(
+            epoch, total=opt.gan_niter,
+            high=opt.gan_lambda_l1, low=10.0
+        )
+
+    if d_stride is None or sigma_epoch is None:
+        d_stride, sigma_epoch = compute_d_controls(
+            epoch, cycle_len=getattr(opt, "gan_d_cycle", 20)
+        )
+
+    # simple, explicit adv / perc schedule
+    t = epoch / max(1, opt.gan_niter - 1)   # 0 → 1
+    ADV_CAP = 0.006                         # much smaller
+    if t < 0.30:            # 0–30%: no GAN, just rec+perc
         w_adv_epoch = 0.0
-    w_adv_epoch = float(min(ADV_CAP, max(0.0, w_adv_epoch)))
-    Hnet.eval();
-    Rnet.eval();
-    G.train();
-    D.train()
-    l1 = nn.L1Loss()
+    elif t < 0.55:          # 30–55%: small constant GAN pressure
+        w_adv_epoch = ADV_CAP
+    elif t < 0.70:          # 55–70%: fade out
+        u = (t - 0.55) / 0.15
+        w_adv_epoch = ADV_CAP * (1.0 - u)
+    else:                   # 70–100%: *no* GAN, only PSNR recovery
+        w_adv_epoch = 0.0
+
+    # perceptual: always smaller than L1 and gone at the very end
+    if t < 0.20:
+        w_perc_epoch = 0.01
+    elif t < 0.70:
+        w_perc_epoch = 0.02      # moderate mid-phase
+    else:
+        w_perc_epoch = 0.0       # final PSNR squeeze
+
+    Hnet.eval(); Rnet.eval(); G.train(); D.train()
     Gm, Dm = Avg(), Avg()
 
     # log the schedules actually used this epoch
@@ -526,11 +549,9 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             adv = g_hinge_loss(pred_fake)  # = -E[D(fake)]
         # (optional) damp adv/perc if reconstruction has plateaued recently
         w_adv_now = w_adv_epoch
-        # give perceptual a bit more bite, but still small vs rec
-        w_perc_now = 1.5 * w_perc_epoch  # effectively up to ~0.18 if max_w=0.12
+        w_perc_now = w_perc_epoch
 
         if gan_train_epoch._plat.update(float(rec.item())):
-            # if rec is not improving, back off GAN pressure a bit
             w_adv_now *= 0.4
             w_perc_now *= 0.7
         λ_tv = 0.0
@@ -605,11 +626,11 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- factory --------------------------
 def build_gan(device, opt):
-    # G = UNetRefinerTwo(base=64, res_scale=0.48).to(device)
     G = UNetRefiner(base=64, res_scale=0.48).to(device)
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 64, 64, device=device))
-    D = PatchDiscriminator64(in_ch=3, base=64).to(device)  # 64x64 in
+    D = PatchDiscriminator64(in_ch=3, base=48).to(device)  # was 64
+
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.2, betas=(0.5, 0.999))
     return G, D, optG, optD
