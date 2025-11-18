@@ -532,6 +532,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             w_adv_now *= 0.3
             w_perc_now *= 0.6
         λ_tv = 1e-5
+        w_adv_now = 0
         loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv
         loss_G.backward()
         torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0 if epoch < 8 else 5.0)
