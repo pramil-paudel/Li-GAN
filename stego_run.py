@@ -136,7 +136,7 @@ def to_grid_img(t):
 
 
 def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
-    titles = ["Cover", "LSB Based Container", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
+    titles = ["Cover", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
               "Diff(Cont-Cov)"]
     stacks = [cover, cont, secret_lensless, rec_secret, partial_rec, cont - cover]
     r = len(stacks)
@@ -183,7 +183,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     int_cont = embed_lsb_2bits_batch(covers, secrets_64)
 
     # 4) Generate container
-    container = Hnet(covers, lensless)
+    container = Hnet(covers, secrets_64)
 
     # 5) Cover fidelity
     loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
