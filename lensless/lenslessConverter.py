@@ -1,14 +1,13 @@
-from scipy.signal import max_len_seq
-from typing import Optional
 import numpy as np
 import torch
 from PIL import Image
+from scipy.signal import max_len_seq
 
 numScenePix = 64
 numMaskPix = 63
 unitMask = 2
 numSensorPix = 128
-unitSensor = 15
+unitSensor = 50
 d = 40000  # sensor to mask distance
 midScenePix = int(np.floor(numScenePix / 2))
 midSensorPix = int(np.floor(numSensorPix / 2)) - 1
@@ -355,174 +354,6 @@ def _joint_bilateral_hwc01(src_hwc01: np.ndarray,
     out /= np.maximum(norm, 1e-8)
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
-
-def partial_reconstruct_tensor_rev_V5(rev_partial_batch: torch.Tensor,
-                                      container_batch: Optional[torch.Tensor] = None,
-                                      use_guided: bool = True,
-                                      sigma_space: float = 0.8,
-                                      sigma_color: float = 0.06):
-    """
-    V5: V4 + tiny guided bilateral pre-filter on 64×64 input (rev_partial).
-    - rev_partial_batch: (B,3,64,64) in [-1,1] from Rnet
-    - container_batch: (B,3,*,*) container; if provided, downscales to 64×64 as guidance
-    - Returns: (B,3,128,128) float in [0,1]
-    """
-    outs = []
-    eps = 1e-8
-    with torch.no_grad():
-        B = rev_partial_batch.size(0)
-        for b in range(B):
-            rev_chw = rev_partial_batch[b]  # 3×64×64 (in [-1,1])
-            # [-1,1] → [0,1]
-            rev01_chw = _to01_from_m11(rev_chw)
-            rev01_hwc = rev01_chw.detach().cpu().float().numpy().transpose(1, 2, 0)  # 64×64×3
-
-            # Guidance (downscale container to 64×64 if provided)
-            if use_guided and (container_batch is not None):
-                cont_chw = container_batch[b]
-                cont01_chw = _to01_from_m11(cont_chw)  # robust if container is also in [-1,1]
-                guide_hwc = _down_to_64_hwc01(cont01_chw)  # 64×64×3
-                # Joint bilateral pre-filter on rev
-                filt_hwc = _joint_bilateral_hwc01(rev01_hwc, guide_hwc,
-                                                  sigma_space=sigma_space,
-                                                  sigma_color=sigma_color,
-                                                  radius=1)
-            else:
-                # ultra-light Gaussian fallback
-                filt_hwc = _gaussian_prefilter_hwc01(rev01_hwc, sigma_space=0.8)
-
-            # ---- Pad 64 -> 128 (centered), keep float32 ----
-            padded = np.zeros((128, 128, 3), dtype=np.float32)
-            h_offset = w_offset = 32
-            padded[h_offset:h_offset + 64, w_offset:w_offset + 64, :] = filt_hwc
-
-            # ---- Reconstruction math (same as V4) ----
-            img_f = padded.transpose(2, 0, 1).astype(np.float32)  # C,H,W
-
-            crop_img, crop_sensor, psf = create_mask_for_lensless()
-            fullLength = numSensorPix + numScenePix - 1
-
-            psf_fft = np.fft.fft2(psf.astype(np.float32), s=[fullLength, fullLength])
-
-            lambda_snr = float(np.sqrt(std))
-            denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
-
-            xhat_fft = (np.conjugate(psf_fft) *
-                        np.fft.fft2(img_f, s=[fullLength, fullLength], axes=[1, 2])) / denom
-            xhat = np.fft.ifft2(xhat_fft, axes=[1, 2]).real
-            xhat = np.fft.fftshift(xhat, axes=[1, 2])  # preserve your original shift
-            xhat = crop_img(xhat)
-
-            # Per-channel normalize to [0,1] (same as before)
-            if np.any(xhat):
-                ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
-                ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
-                span = np.maximum(ch_max - ch_min, eps)
-                xhat = (xhat - ch_min) / span
-
-            xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
-
-            # to torch CHW in [0,1]
-            rec_chw01 = torch.from_numpy(xhat.transpose(1, 2, 0)).permute(2, 0, 1).contiguous().float()
-            rec_chw01 = rec_chw01.clamp(0.0, 1.0)
-            outs.append(rec_chw01)
-
-    return torch.stack(outs)
-
-
-def partial_reconstruct_tensor_rev_V6(
-        rev_partial_batch: torch.Tensor,
-        *,
-        checker_suppress: float = 0.7,  # 0..1, how much of the π,π component to remove
-        taper_strength: float = 0.10,  # 0..1, 0=no taper, 0.1 is very light
-        eps: float = 1e-8
-):
-    """
-    V6 (simple & robust):
-      - Assumes rev_partial_batch in [-1,1], shape (B,3,64,64)
-      - Converts to [0,1], pads to 128×128 (centered)
-      - Applies a light cosine taper before FFT to reduce boundary-induced ripples
-      - Same deconvolution math as before (uses globals: create_mask_for_lensless, numSensorPix, numScenePix, std)
-      - Removes checkerboard (π,π) bias component explicitly
-      - Returns (B,3,128,128) in [0,1] (torch.float32)
-
-    Notes:
-      * No guided/bilateral filters; just two spectral hygiene steps that directly target the artifacts.
-      * 'checker_suppress' can be lowered (e.g., 0.4) if colours get too flat; raise (0.8) if checker persists.
-      * 'taper_strength' ~0.05–0.15 is a good sweet spot.
-    """
-    assert rev_partial_batch.dim() == 4 and rev_partial_batch.size(1) == 3, "Expect (B,3,64,64)"
-    B, _, h, w = rev_partial_batch.shape
-    assert (h, w) == (64, 64), "Expect 64×64 inputs from Rnet"
-
-    outs = []
-    with torch.no_grad():
-        # Precompute a 128×128 cosine taper (Hann-ish, separable) once
-        H = W = 128
-        yy = np.hanning(H)
-        xx = np.hanning(W)
-        taper2d = np.outer(yy, xx).astype(np.float32)  # 0..1, max at center
-        # Mix with identity via taper_strength
-        taper2d = (1.0 - taper_strength) + taper_strength * taper2d  # ~0.9..1.0 when strength=0.1
-
-        # Precompute π,π alternating matrix for checkerboard projection (on cropped output size)
-        # We'll build it *after* crop since final size is determined by the masks.
-        # Create PSF FFT once (depends only on PSF/masks globals)
-        crop_img, crop_sensor, psf = create_mask_for_lensless()
-        fullLength = numSensorPix + numScenePix - 1
-        psf_fft = np.fft.fft2(psf.astype(np.float32), s=[fullLength, fullLength])
-        lambda_snr = float(np.sqrt(std))
-
-        for b in range(B):
-            # ---- 1) Range fix [-1,1] -> [0,1] ----
-            x = rev_partial_batch[b].clamp(-1.0, 1.0).mul(0.5).add(0.5)  # (3,64,64) in [0,1]
-
-            # ---- 2) Pad 64 -> 128 centered (float32) ----
-            padded = np.zeros((3, 128, 128), dtype=np.float32)
-            padded[:, 32:96, 32:96] = x.cpu().float().numpy()
-
-            # ---- 3) Light cosine taper to reduce boundary ringing ----
-            padded *= taper2d[None, :, :]  # broadcast over channels
-
-            # ---- 4) Deconvolution (same structure as your V4) ----
-            denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
-            X = np.fft.fft2(padded, s=[fullLength, fullLength], axes=[1, 2]).astype(np.complex64)
-            Hconj = np.conjugate(psf_fft)
-            Y = (Hconj * X) / denom
-            y = np.fft.ifft2(Y, axes=[1, 2]).real.astype(np.float32)
-            y = np.fft.fftshift(y, axes=[1, 2])
-            y = crop_img(y)  # -> (3, Hc, Wc), typically (3,128,128)
-
-            # ---- 5) Per-channel normalize to [0,1] (same spirit as before) ----
-            if np.any(y):
-                ch_min = np.amin(y, axis=(1, 2), keepdims=True)
-                ch_max = np.amax(y, axis=(1, 2), keepdims=True)
-                span = np.maximum(ch_max - ch_min, eps)
-                y = (y - ch_min) / span
-            y = np.nan_to_num(y, nan=0.0, posinf=1.0, neginf=0.0)
-
-            # ---- 6) Remove explicit checkerboard (π,π) component ----
-            C, Hc, Wc = y.shape
-            # alternating ±1 grid: (-1)^(i+j)
-            ii = np.arange(Hc, dtype=np.int32)[:, None]
-            jj = np.arange(Wc, dtype=np.int32)[None, :]
-            alt = ((ii + jj) & 1).astype(np.float32)
-            alt = 2.0 * alt - 1.0  # in {-1, +1}
-
-            # Project each channel onto 'alt' and subtract a fraction
-            # y_c' = y_c - k * mean( (y_c - mean(y_c)) * alt ) * alt
-            for c in range(C):
-                yc = y[c]
-                mu = float(yc.mean())
-                beta = float(((yc - mu) * alt).mean())
-                y[c] = np.clip(yc - checker_suppress * beta * alt, 0.0, 1.0)
-
-            # ---- 7) Back to torch ----
-            rec = torch.from_numpy(y).contiguous()  # (3,Hc,Wc) in [0,1], float32
-            outs.append(rec)
-
-    return torch.stack(outs)
-
 def partial_reconstruct_tensor_rev_V7(
     lensless_center_batch: torch.Tensor,   # (B,3,64,64) lensless center patches in [-1,1] or [0,1]
 ) -> torch.Tensor:
@@ -570,3 +401,17 @@ def partial_reconstruct_tensor_rev_V7(
             outs.append(rec_chw)
 
     return torch.stack(outs)
+
+if __name__ == "__main__":
+    # test
+    input_path = "../img.png"
+    output_path = "input_lensless.png"
+    # 1) Read image
+    img = Image.open(input_path).convert("RGB")
+    # 2) Resize to 64×64
+    img = img.resize((64, 64), Image.BICUBIC)
+    # 3) Convert to lensless
+    lensless_img = convert_image_to_lensless(img)
+    # 4) Save output
+    Image.fromarray(lensless_img).save(output_path)
+    print(f"Saved lensless image to: {output_path}")

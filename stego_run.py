@@ -180,7 +180,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
         lensless = lenslessConverter.convert_into_lensless(secrets_64).to(covers.device)
 
     # 3) Diagnostic LSB embedding (not used directly in forward pass)
-    int_cont = embed_lsb_2bits_batch(covers, secrets_64)
+    int_cont = embed_lsb_2bits_batch(covers, lensless)
 
     # 4) Generate container
     container = Hnet(covers, secrets_64)
