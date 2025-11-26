@@ -95,6 +95,7 @@ def load_folders(root, bs, workers, cover_size=128, secret_size=64):
             shuffle=False, sampler=sampler, drop_last=drop_last,
             persistent_workers=(workers > 0)
         )
+
     # --- train ---
     train_cov_ds = folder_cov(os.path.join(root, 'train_cover'), train=True)
     train_sec_ds = folder_sec(os.path.join(root, 'train_secret'), train=True)
@@ -134,10 +135,10 @@ def to_grid_img(t):
     return np.clip(a, 0, 1)
 
 
-def plot_grid_triplet(cover, int_cont, cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
+def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
     titles = ["Cover", "LSB Based Container", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
               "Diff(Cont-Cov)"]
-    stacks = [cover, int_cont, cont, secret_lensless, rec_secret, partial_rec, cont - cover]
+    stacks = [cover, cont, secret_lensless, rec_secret, partial_rec, cont - cover]
     r = len(stacks)
     n = min(n, cover.size(0))
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
@@ -182,7 +183,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     int_cont = embed_lsb_2bits_batch(covers, secrets_64)
 
     # 4) Generate container
-    container = Hnet(covers, secrets_64)
+    container = Hnet(covers, lensless)
 
     # 5) Cover fidelity
     loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
@@ -269,7 +270,7 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
             covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
             secrets = (sb[0] if isinstance(sb, (list, tuple)) else sb).to(device)
 
-            container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
+            container, _, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, False
             )
 
@@ -283,7 +284,7 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
                     met = None
                 save_path = f"{opt.outPics}/{kind}_epoch_{epoch}_b0.png"
                 plot_grid_triplet(
-                    cover=covers, int_cont=int_cont, cont=container.detach(),
+                    cover=covers, cont=container.detach(),
                     secret_lensless=lensless, rec_secret=rev_secret, partial_rec=rev_partial,
                     save_path=save_path, metrics=met, n=min(5, covers.size(0))
                 )

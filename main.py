@@ -80,11 +80,11 @@ if __name__ == '__main__':
     exp_root = os.path.join(opt.outPics, exp)
     out_ckpt = os.path.join(exp_root, "checkPoints")
     out_logs = os.path.join(exp_root, "trainingLogs")
-    out_output = os.path.join(exp_root, "output", "int_output")
+    opt.outPics = os.path.join(exp_root, "output", "int_output")
     opt.gan_outdir = os.path.join(exp_root, "output", "gan_output")
     os.makedirs(opt.gan_outdir, exist_ok=True)
 
-    make_dirs(out_ckpt, out_logs, out_output)
+    make_dirs(out_ckpt, out_logs, opt.outPics)
     logPath = os.path.join(out_logs, f'{opt.dataset}_{opt.batchSize}_log.txt')
     writer = SummaryWriter(log_dir=os.path.join("runs", exp))
 
