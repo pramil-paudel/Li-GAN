@@ -442,31 +442,26 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             epoch, cycle_len=getattr(opt, "gan_d_cycle", 20)
         )
 
-    # simple, explicit adv / perc schedule
-    t = epoch / max(1, opt.gan_niter - 1)   # 0 → 1
-    ADV_CAP = 0.006                         # much smaller
-    if t < 0.30:            # 0–30%: no GAN, just rec+perc
+    # ---------------- PSNR-first adv / perc schedule ----------------
+    t = epoch / max(1, opt.gan_niter - 1)
+    ADV_MAX = 0.005
+    PERC_MAX = 0.02
+    if t < 0.70:
         w_adv_epoch = 0.0
-    elif t < 0.55:          # 30–55%: small constant GAN pressure
-        w_adv_epoch = ADV_CAP
-    elif t < 0.70:          # 55–70%: fade out
-        u = (t - 0.55) / 0.15
-        w_adv_epoch = ADV_CAP * (1.0 - u)
-    else:                   # 70–100%: *no* GAN, only PSNR recovery
-        w_adv_epoch = 0.0
+        w_perc_epoch = PERC_MAX
 
-    # perceptual: always smaller than L1 and gone at the very end
-    if t < 0.20:
-        w_perc_epoch = 0.01
-    elif t < 0.70:
-        w_perc_epoch = 0.02      # moderate mid-phase
+    elif t < 0.90:
+        u = (t - 0.70) / 0.20
+        w_adv_epoch = ADV_MAX * u
+        w_perc_epoch = PERC_MAX * (1.0 - 0.3 * u)
+
     else:
-        w_perc_epoch = 0.0       # final PSNR squeeze
+        u = (t - 0.90) / 0.10  # 0 → 1
+        w_adv_epoch = ADV_MAX
+        w_perc_epoch = PERC_MAX * max(0.0, 1.0 - u)  # PERC_MAX → 0
 
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
     Gm, Dm = Avg(), Avg()
-
-    # log the schedules actually used this epoch
     writer.add_scalar('gan/l1_lambda', cur_l1, epoch)
     writer.add_scalar('gan/d_stride', d_stride, epoch)
     writer.add_scalar('gan/sigma_epoch', sigma_epoch, epoch)
@@ -624,12 +619,12 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
         print_log(f"[GAN {kind}] wrote {save_path}", logPath, debug=False)
 
 
-# -------------------------- factory --------------------------
+# -------------------------- Main function --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(base=64, res_scale=0.48).to(device)
+    G = UNetRefiner(base=64, res_scale=0.30).to(device)
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 64, 64, device=device))
-    D = PatchDiscriminator64(in_ch=3, base=48).to(device)  # was 64
+    D = PatchDiscriminator64(in_ch=3, base=48).to(device)
 
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
     optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.2, betas=(0.5, 0.999))
