@@ -290,8 +290,8 @@ class SwinHidingNet6Ch(nn.Module):
         mid_channels=96,
         out_channels=3,
         patch_size=4,
-        num_groups=5,          # outer depth (RSTB groups)
-        inner_layers=2,        # Swin blocks per group
+        num_groups=5,
+        inner_layers=2,
         win=8,
         num_heads=6,
         mlp_ratio=4.0,
@@ -300,7 +300,7 @@ class SwinHidingNet6Ch(nn.Module):
         drop_path=0.05,
         use_film=True,
         pad=0,
-        res_scale=0.25,        # start 0.25–0.35; schedule toward 0.18–0.22
+        res_scale=0.25,
     ):
         super().__init__()
         self.pad = pad
