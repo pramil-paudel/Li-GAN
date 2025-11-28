@@ -104,12 +104,12 @@ if __name__ == '__main__':
         win=4,
         num_heads=8,
         mlp_ratio=4.5,
-        drop=0.018,
-        attn_drop=0.035,
+        drop=0.009,
+        attn_drop=0.015,
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.20
+        res_scale=0.18
     ).to(device)
     Rnet = RevealNet(
         embed_dim=112, depth=6, num_heads=8, window_size=8,
