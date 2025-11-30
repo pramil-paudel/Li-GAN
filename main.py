@@ -117,7 +117,7 @@ if __name__ == '__main__':
         num_heads=8,
         window_size=8,
         scale_unshuffle=2.0,
-        scale_hpf=2.2
+        scale_hpf=1.2
     ).to(device)
 
     # (optional) load pretrained
