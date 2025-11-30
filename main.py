@@ -112,7 +112,7 @@ if __name__ == '__main__':
         res_scale=0.22
     ).to(device)
     Rnet = RevealNet(
-        embed_dim=118,
+        embed_dim=128,
         depth=8,
         num_heads=8,
         window_size=8,
