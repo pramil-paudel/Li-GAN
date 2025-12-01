@@ -168,14 +168,16 @@ def g_hinge_loss(pred_fake):
 
 # --------------------------- Feature Extractor -------------------
 class VGGPerceptual(torch.nn.Module):
-       def __init__(self, resize_to_224=False, use_layers=(0, 1)):
+
+    def __init__(self, resize_to_224=False, use_layers=(0, 1)):
         super().__init__()
         weights = VGG16_Weights.IMAGENET1K_V1 if VGG16_Weights is not None else None
         vgg = vgg16(weights=weights).features.eval()
 
         for p in vgg.parameters():
             p.requires_grad_(False)
-        cut_idx = [4, 9]   # stop early
+
+        cut_idx = [4, 9]
 
         self.blocks = torch.nn.ModuleList([
             torch.nn.Sequential(*[vgg[i] for i in range(0, cut_idx[0] + 1)]),
@@ -186,22 +188,20 @@ class VGGPerceptual(torch.nn.Module):
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
-        @torch.no_grad()
-        def _prep(self, x):
-            if self.resize_to_224:
-                x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
-            return (x - self.mean) / self.std
+    @torch.no_grad()
+    def _prep(self, x):
+        if self.resize_to_224:
+            x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
+        return (x - self.mean) / self.std
 
-        def forward(self, x):
-            x = self._prep(x)
-            feats, cur = [], x
-            for blk in self.blocks:
-                cur = blk(cur)
-                feats.append(cur)
-            return feats
+    def forward(self, x):
+        x = self._prep(x)
+        feats, cur = [], x
+        for blk in self.blocks:
+            cur = blk(cur)
+            feats.append(cur)
+        return feats
 
-
-# --- Y-only perceptual to avoid colour tug-of-war ---
 def rgb_to_y(x01):
     r, g, b = x01[:, 0:1], x01[:, 1:2], x01[:, 2:3]
     return 0.299 * r + 0.587 * g + 0.114 * b
