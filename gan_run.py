@@ -619,13 +619,12 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- Main function --------------------------
 def build_gan(device, opt):
-    def build_gan(device, opt):
-        G = UNetRefiner(base=96, res_scale=0.50).to(device)
-        with torch.no_grad():
-            _ = G(torch.zeros(1, 3, 64, 64, device=device))
+    G = UNetRefiner(base=96, res_scale=0.50).to(device)
+    with torch.no_grad():
+        _ = G(torch.zeros(1, 3, 64, 64, device=device))
 
-        D = PatchDiscriminator64(in_ch=3, base=64).to(device)
+    D = PatchDiscriminator64(in_ch=3, base=64).to(device)
 
-        optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
-        optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
-        return G, D, optG, optD
+    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
+    return G, D, optG, optD
