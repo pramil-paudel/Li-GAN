@@ -109,7 +109,7 @@ if __name__ == '__main__':
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.18
+        res_scale=0.25
     ).to(device)
     Rnet = RevealNet(
         embed_dim=128,
