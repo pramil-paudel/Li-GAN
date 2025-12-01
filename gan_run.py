@@ -441,24 +441,26 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         )
     # ---------------- PSNR-safe ADV / PERC schedule ----------------
     t = epoch / max(1, opt.gan_niter - 1)
+    ADV_MAX = 0.004
+    PERC_MAX = 0.025
 
-    ADV_MAX = 0.004  # <<< CRITICAL reduction (5× smaller)
-    PERC_MAX = 0.05
-
+    # Phase 1: Pure PSNR warmup (NO adv, soft perc ramp)
     if t < 0.20:
         w_adv_epoch = 0.0
         w_perc_epoch = PERC_MAX * (t / 0.20)
 
+    # Phase 2: Controlled refinement (safe zone)
     elif t < 0.55:
         w_adv_epoch = ADV_MAX
         w_perc_epoch = PERC_MAX
 
+    # Phase 3: Forced decay (prevents late hallucination)
     elif t < 0.80:
         u = (t - 0.55) / 0.25
         decay = max(0.0, 1.0 - u)
         w_adv_epoch = ADV_MAX * decay
         w_perc_epoch = PERC_MAX * decay
-
+    # Phase 4: Pure reconstruction lock-in
     else:
         w_adv_epoch = 0.0
         w_perc_epoch = 0.0
