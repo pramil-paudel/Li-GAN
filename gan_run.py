@@ -439,31 +439,27 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         d_stride, sigma_epoch = compute_d_controls(
             epoch, cycle_len=getattr(opt, "gan_d_cycle", 20)
         )
+    # ---------------- PSNR-safe ADV / PERC schedule ----------------
+    t = epoch / max(1, opt.gan_niter - 1)
 
-    # ---------------- Refiner-focused adv / perc schedule ----------------
-    t = epoch / max(1, opt.gan_niter - 1)  # t in [0,1]
-    ADV_MAX = 0.02
-    PERC_MAX = 0.06
+    ADV_MAX = 0.004  # <<< CRITICAL reduction (5× smaller)
+    PERC_MAX = 0.05
 
     if t < 0.20:
-        # warm-up: no adv, gradually introduce perceptual
         w_adv_epoch = 0.0
         w_perc_epoch = PERC_MAX * (t / 0.20)
 
-    elif t < 0.60:
-        # main phase: full adv + full perceptual
+    elif t < 0.55:
         w_adv_epoch = ADV_MAX
         w_perc_epoch = PERC_MAX
 
-    elif t < 0.85:
-        # shutdown phase: linearly decay both adv and perceptual
-        u = (t - 0.60) / 0.25  # u: 0 → 1 as t: 0.60 → 0.85
-        decay = max(0.0, 1.0 - u)  # 1 → 0
+    elif t < 0.80:
+        u = (t - 0.55) / 0.25
+        decay = max(0.0, 1.0 - u)
         w_adv_epoch = ADV_MAX * decay
         w_perc_epoch = PERC_MAX * decay
 
     else:
-        # final phase: pure L1/MSE refinement, no creative terms
         w_adv_epoch = 0.0
         w_perc_epoch = 0.0
 
