@@ -65,7 +65,7 @@ def l1_lambda_schedule(epoch: int, total: int, high: float, low: float = 3.0) ->
     return low + 0.5 * (high - low) * (1.0 + math.cos(math.pi * t))
 
 
-def compute_l1_lambda(epoch, total, high=12.0, low=1.0,
+def compute_l1_lambda(epoch, total, high=10.0, low=4.0,
                       pivot=0.4, mse_start=0.45, mse_max_share=0.8):
     """
     Structural control:
@@ -443,22 +443,20 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         )
 
     # ---------------- PSNR-first adv / perc schedule ----------------
+    # ---------------- Refiner-focused adv / perc schedule ----------------
     t = epoch / max(1, opt.gan_niter - 1)
-    ADV_MAX = 0.005
-    PERC_MAX = 0.02
-    if t < 0.70:
+    ADV_MAX = 0.02
+    PERC_MAX = 0.06
+    if t < 0.20:
         w_adv_epoch = 0.0
-        w_perc_epoch = PERC_MAX
-
-    elif t < 0.90:
-        u = (t - 0.70) / 0.20
-        w_adv_epoch = ADV_MAX * u
-        w_perc_epoch = PERC_MAX * (1.0 - 0.3 * u)
-
-    else:
-        u = (t - 0.90) / 0.10  # 0 → 1
+        w_perc_epoch = PERC_MAX * (t / 0.20)
+    elif t < 0.80:
         w_adv_epoch = ADV_MAX
-        w_perc_epoch = PERC_MAX * max(0.0, 1.0 - u)  # PERC_MAX → 0
+        w_perc_epoch = PERC_MAX
+    else:
+        u = (t - 0.80) / 0.20
+        w_adv_epoch = ADV_MAX
+        w_perc_epoch = PERC_MAX * max(0.0, 1.0 - 0.7 * u)
 
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
     Gm, Dm = Avg(), Avg()
@@ -549,7 +547,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         if gan_train_epoch._plat.update(float(rec.item())):
             w_adv_now *= 0.4
             w_perc_now *= 0.7
-        λ_tv = 0.0
+        λ_tv = 1e-4
         tv = λ_tv * tv_loss(fake01) if λ_tv > 0 else 0.0
         loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + tv
         loss_G.backward()
@@ -621,11 +619,13 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, devic
 
 # -------------------------- Main function --------------------------
 def build_gan(device, opt):
-    G = UNetRefiner(base=64, res_scale=0.30).to(device)
-    with torch.no_grad():
-        _ = G(torch.zeros(1, 3, 64, 64, device=device))
-    D = PatchDiscriminator64(in_ch=3, base=48).to(device)
+    def build_gan(device, opt):
+        G = UNetRefiner(base=96, res_scale=0.50).to(device)
+        with torch.no_grad():
+            _ = G(torch.zeros(1, 3, 64, 64, device=device))
 
-    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.2, betas=(0.5, 0.999))
-    return G, D, optG, optD
+        D = PatchDiscriminator64(in_ch=3, base=64).to(device)
+
+        optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
+        optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
+        return G, D, optG, optD

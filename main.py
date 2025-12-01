@@ -63,14 +63,14 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = False
+    train_gan_only = True
     opt = build_args()
 
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
     opt.batchSize = default_bs
     # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_03_2025_03-27-52_AM_test/"
     # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Nov_17_2025_10-33-38_PM_test/"
-    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Nov_26_2025_03-09-42_PM_test/"
+    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Nov_30_2025_10-54-04_PM_test/"
 
     # exp naming & paths
     cur_time = time.strftime('%b_%d_%Y_%I-%M-%S_%p', time.localtime())
