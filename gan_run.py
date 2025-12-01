@@ -126,11 +126,12 @@ def add_instance_noise(x: torch.Tensor, sigma: float) -> torch.Tensor:
 
 
 def compute_d_controls(epoch, cycle_len=20):
-    phase = (epoch % cycle_len) / max(1, cycle_len)
-    d_strength = 0.5 * (1.0 - math.cos(2 * math.pi * phase))  # 0..1
-    stride_min, stride_max = 3, 9
-    d_stride = int(round(stride_max - d_strength * (stride_max - stride_min)))
-    sigma = 0.00 + d_strength * (0.06 - 0.00)
+    if epoch < 5:
+        d_stride = 3
+        sigma = 0.02
+    else:
+        d_stride = 8
+        sigma = 0.02
     return d_stride, sigma
 
 
@@ -587,8 +588,8 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
 
 
 def gan_eval_once(kind, epoch, cover_loader, secret_loader, Hnet, Rnet, G, device, outdir, logPath):
-    Hnet.eval();
-    Rnet.eval();
+    Hnet.eval()
+    Rnet.eval()
     G.eval()
     with torch.no_grad():
         cb = next(iter(cover_loader))
@@ -626,5 +627,5 @@ def build_gan(device, opt):
     D = PatchDiscriminator64(in_ch=3, base=64).to(device)
 
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr * 1.0, betas=(0.5, 0.99))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.25, betas=(0.5, 0.999))
     return G, D, optG, optD
