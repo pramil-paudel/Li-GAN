@@ -168,40 +168,37 @@ def g_hinge_loss(pred_fake):
 
 # --------------------------- Feature Extractor -------------------
 class VGGPerceptual(torch.nn.Module):
-    """
-    Lightweight VGG16 feature extractor for perceptual loss (frozen).
-    """
-
-    def __init__(self, resize_to_224=False):
+       def __init__(self, resize_to_224=False, use_layers=(0, 1)):
         super().__init__()
         weights = VGG16_Weights.IMAGENET1K_V1 if VGG16_Weights is not None else None
         vgg = vgg16(weights=weights).features.eval()
-        for p in vgg.parameters(): p.requires_grad_(False)
-        # slices: relu1_2, relu2_2, relu3_3, relu4_3
-        cut_idx = [4, 9, 16, 23]
+
+        for p in vgg.parameters():
+            p.requires_grad_(False)
+        cut_idx = [4, 9]   # stop early
+
         self.blocks = torch.nn.ModuleList([
             torch.nn.Sequential(*[vgg[i] for i in range(0, cut_idx[0] + 1)]),
             torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[0] + 1, cut_idx[1] + 1)]),
-            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[1] + 1, cut_idx[2] + 1)]),
-            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[2] + 1, cut_idx[3] + 1)]),
         ])
+
         self.resize_to_224 = resize_to_224
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
-    @torch.no_grad()
-    def _prep(self, x):  # x in [0,1]
-        if self.resize_to_224:
-            x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
-        return (x - self.mean) / self.std
+        @torch.no_grad()
+        def _prep(self, x):
+            if self.resize_to_224:
+                x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
+            return (x - self.mean) / self.std
 
-    def forward(self, x):  # x in [0,1], 3ch
-        x = self._prep(x)
-        feats, cur = [], x
-        for blk in self.blocks:
-            cur = blk(cur)
-            feats.append(cur)
-        return feats
+        def forward(self, x):
+            x = self._prep(x)
+            feats, cur = [], x
+            for blk in self.blocks:
+                cur = blk(cur)
+                feats.append(cur)
+            return feats
 
 
 # --- Y-only perceptual to avoid colour tug-of-war ---
@@ -443,21 +440,32 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             epoch, cycle_len=getattr(opt, "gan_d_cycle", 20)
         )
 
-    # ---------------- PSNR-first adv / perc schedule ----------------
     # ---------------- Refiner-focused adv / perc schedule ----------------
-    t = epoch / max(1, opt.gan_niter - 1)
+    t = epoch / max(1, opt.gan_niter - 1)  # t in [0,1]
     ADV_MAX = 0.02
     PERC_MAX = 0.06
+
     if t < 0.20:
+        # warm-up: no adv, gradually introduce perceptual
         w_adv_epoch = 0.0
         w_perc_epoch = PERC_MAX * (t / 0.20)
-    elif t < 0.80:
+
+    elif t < 0.60:
+        # main phase: full adv + full perceptual
         w_adv_epoch = ADV_MAX
         w_perc_epoch = PERC_MAX
+
+    elif t < 0.85:
+        # shutdown phase: linearly decay both adv and perceptual
+        u = (t - 0.60) / 0.25  # u: 0 → 1 as t: 0.60 → 0.85
+        decay = max(0.0, 1.0 - u)  # 1 → 0
+        w_adv_epoch = ADV_MAX * decay
+        w_perc_epoch = PERC_MAX * decay
+
     else:
-        u = (t - 0.80) / 0.20
-        w_adv_epoch = ADV_MAX
-        w_perc_epoch = PERC_MAX * max(0.0, 1.0 - 0.7 * u)
+        # final phase: pure L1/MSE refinement, no creative terms
+        w_adv_epoch = 0.0
+        w_perc_epoch = 0.0
 
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
     Gm, Dm = Avg(), Avg()
