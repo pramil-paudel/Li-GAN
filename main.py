@@ -9,8 +9,10 @@ import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from stego.HidingNetworkUpdated import SwinHidingNet6Ch
+from stego.HidingNetwork64 import SwinHidingNet6Ch
+from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
 from stego.SwinReveal import RevealNet as RevealNet
+from stego.SwinReveal128 import RevealNet128
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop
 )
@@ -63,7 +65,7 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = True
+    train_gan_only = False
     opt = build_args()
 
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
@@ -95,9 +97,35 @@ if __name__ == '__main__':
      test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
 
     # Hiding and Revealing Network for the stego purpose
-    Hnet = SwinHidingNet6Ch(
+    #Setting One
+    # Hnet = SwinHidingNet6Ch(
+    #     mid_channels=104,
+    #     out_channels=3,
+    #     patch_size=4,
+    #     num_groups=2,
+    #     inner_layers=3,
+    #     win=4,
+    #     num_heads=8,
+    #     mlp_ratio=4.5,
+    #     drop=0.018,
+    #     attn_drop=0.035,
+    #     drop_path=0.055,
+    #     use_film=False,
+    #     pad=0,
+    #     res_scale=0.25
+    # ).to(device)
+    # Rnet = RevealNet(
+    #     embed_dim=128,
+    #     depth=8,
+    #     num_heads=8,
+    #     window_size=8,
+    #     scale_unshuffle=2.0,
+    #     scale_hpf=1.2
+    # ).to(device)
+
+    # Setting Two
+    Hnet = SwinHidingNet6Ch_Secret128(
         mid_channels=104,
-        out_channels=3,
         patch_size=4,
         num_groups=2,
         inner_layers=3,
@@ -111,12 +139,14 @@ if __name__ == '__main__':
         pad=0,
         res_scale=0.25
     ).to(device)
-    Rnet = RevealNet(
+
+    # Rnet: output is 128x128 now
+    Rnet = RevealNet128(
         embed_dim=128,
         depth=8,
         num_heads=8,
         window_size=8,
-        scale_unshuffle=2.0,
+        mlp_ratio=4.0,
         scale_hpf=1.2
     ).to(device)
 
