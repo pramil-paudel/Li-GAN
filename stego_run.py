@@ -22,6 +22,8 @@ from torch.utils.data import DataLoader
 
 
 # -------------------------- small utils --------------------------
+secret_scene_processing_size = (128, 128)
+
 class Avg:
     def __init__(self): self.reset()
 
@@ -162,8 +164,6 @@ def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec, sav
 
 
 # -------------------------- forward & loops --------------------------
-secret_scene_processing_size = (64, 64)
-
 
 def _resize_antialiased(x, size=(64, 64)):
     try:
