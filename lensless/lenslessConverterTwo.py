@@ -180,6 +180,7 @@ def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) ->
     returns     : (B,3,128,128) lensless center crop in [0,1]
     """
     image_array = []
+    eps = 1e-8
 
     with torch.no_grad():
         for img in input_tensor.detach().cpu():
@@ -193,16 +194,21 @@ def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) ->
             img_np = (img01.numpy().transpose(1, 2, 0) * 255.0).round().astype(np.uint8)
             pil_img = Image.fromarray(img_np, "RGB")
 
-            # ---- full lensless (256×256) ----
-            lensless_full = convert_image_to_lensless_full(pil_img)  # (256,256,3) uint8
-            lensless_full = lensless_full.astype(np.float32) / 255.0  # [0,1]
+            # ---- full lensless (256×256) uint8 ----
+            lensless_full_u8 = convert_image_to_lensless_full(pil_img)  # (256,256,3) uint8
 
-            # ---- center crop 128×128 ----
-            H, W, _ = lensless_full.shape
+            # ---- center crop FIRST ----
+            H, W, _ = lensless_full_u8.shape
             ch, cw = center_size
             sh = (H - ch) // 2
             sw = (W - cw) // 2
-            center = lensless_full[sh:sh + ch, sw:sw + cw, :]  # (128,128,3)
+            center_u8 = lensless_full_u8[sh:sh + ch, sw:sw + cw, :]  # (128,128,3)
+
+            # ---- then normalise the crop (per-channel) like your old pipeline ----
+            center = center_u8.astype(np.float32) / 255.0
+            cmin = center.min(axis=(0, 1), keepdims=True)
+            cmax = center.max(axis=(0, 1), keepdims=True)
+            center = (center - cmin) / np.maximum(cmax - cmin, eps)   # still [0,1]
 
             image_array.append(center.transpose(2, 0, 1))  # CHW
 
