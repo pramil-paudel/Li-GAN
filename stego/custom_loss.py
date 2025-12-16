@@ -1,8 +1,6 @@
 from math import exp
-
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 def gaussian_window(window_size, sigma):
@@ -50,6 +48,7 @@ class CombinedLoss(nn.Module):
                       self.factors[2] * ssim_loss)
         return total_loss
 
+
 class CombinedLossNew(nn.Module):
     def __init__(self, factors=(0.9, 0.05, 0.05)):
         """
@@ -58,13 +57,13 @@ class CombinedLossNew(nn.Module):
         """
         super().__init__()
         self.mse = nn.MSELoss()
-        self.l1  = nn.L1Loss()
+        self.l1 = nn.L1Loss()
         self.factors = factors
 
     def forward(self, input_img, target_img):
         # --- pixel losses on the raw tensors (no clamp) ---
-        mse  = self.mse(input_img, target_img)
-        l1   = self.l1(input_img, target_img)
+        mse = self.mse(input_img, target_img)
+        l1 = self.l1(input_img, target_img)
 
         # --- SSIM on a clamped copy with correct data_range ---
         # assume tensors are in [-1,1] -> data_range = 2.0
@@ -84,12 +83,14 @@ class CombinedLossNew(nn.Module):
         total = w_mse * mse + w_l1 * l1 + w_ssim * ssim_loss
         return total
 
+
 class RevealLoss(nn.Module):
     """
     Lensless-friendly loss
     factors = (L1, spectrum, gradient)
     Example: factors=(0.7, 0.2, 0.1)
     """
+
     def __init__(self, factors=(0.7, 0.2, 0.1)):
         super().__init__()
         self.factors = factors
@@ -159,34 +160,38 @@ class RevealLoss(nn.Module):
         pred = torch.nan_to_num(pred, nan=0.0, posinf=1e4, neginf=-1e4)
         target = torch.nan_to_num(target, nan=0.0, posinf=1e4, neginf=-1e4)
 
-        L1   = self.l1_loss(pred, target)
+        L1 = self.l1_loss(pred, target)
         Spec = self._spectrum_radial_l1(pred, target)
         Grad = self._grad_l1(pred, target)
 
         a, b, c = self.factors
         loss = a * L1 + b * Spec + c * Grad
         return torch.nan_to_num(loss, 0.0)
+
+
 import torch
 import torch.nn.functional as F
-import math
 
 EPS = 1e-8
 
+
 def _normalize_per_sample(x):
     # zero-mean, unit-std per image (channel-wise)
-    mean = x.mean(dim=(2,3), keepdim=True)
-    std  = x.std(dim=(2,3), keepdim=True) + EPS
+    mean = x.mean(dim=(2, 3), keepdim=True)
+    std = x.std(dim=(2, 3), keepdim=True) + EPS
     return (x - mean) / std
+
 
 def _sobel_grad(x):
     # x: [B,C,H,W] in [0,1]
-    kx = torch.tensor([[[[-1,0,1],[-2,0,2],[-1,0,1]]]], dtype=x.dtype, device=x.device)
-    ky = torch.tensor([[[[-1,-2,-1],[0,0,0],[1,2,1]]]], dtype=x.dtype, device=x.device)
+    kx = torch.tensor([[[[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]]]], dtype=x.dtype, device=x.device)
+    ky = torch.tensor([[[[-1, -2, -1], [0, 0, 0], [1, 2, 1]]]], dtype=x.dtype, device=x.device)
     kx = kx.repeat(x.size(1), 1, 1, 1)  # depthwise
     ky = ky.repeat(x.size(1), 1, 1, 1)
     gx = F.conv2d(x, kx, padding=1, groups=x.size(1))
     gy = F.conv2d(x, ky, padding=1, groups=x.size(1))
-    return torch.sqrt(gx*gx + gy*gy + EPS)
+    return torch.sqrt(gx * gx + gy * gy + EPS)
+
 
 def _fft_mag(x):
     # x: [B,C,H,W] -> magnitude spectrum (log)
@@ -194,17 +199,19 @@ def _fft_mag(x):
     mag = torch.abs(X) + EPS
     return torch.log(mag)
 
+
 def _radial_weights(h, w, device):
-    yy, xx = torch.meshgrid(torch.arange(h, device=device), torch.arange(w//2+1, device=device), indexing='ij')
-    rr = torch.sqrt((yy - h/2)**2 + (xx - w/4-0.5)**2)  # crude radius on rfft grid
+    yy, xx = torch.meshgrid(torch.arange(h, device=device), torch.arange(w // 2 + 1, device=device), indexing='ij')
+    rr = torch.sqrt((yy - h / 2) ** 2 + (xx - w / 4 - 0.5) ** 2)  # crude radius on rfft grid
     rr = rr / rr.max()
     # emphasize mid–high freq; keep low-freq lightweight but nonzero
     return 0.2 + 0.8 * rr
 
+
 def loss_R_collapse_resistant(pred, target):
     # 0) clamp (safety)
-    pred   = pred.clamp(0,1)
-    target = target.clamp(0,1)
+    pred = pred.clamp(0, 1)
+    target = target.clamp(0, 1)
 
     # 1) plain pixel loss to keep alignment
     l_pix = F.l1_loss(pred, target)
@@ -229,10 +236,12 @@ def loss_R_collapse_resistant(pred, target):
     l_var = F.relu(tau - std_pred).mean()
 
     # weights (start conservative; you can tune later)
-    return 0.40*l_pix + 0.20*l_nmse + 0.30*l_grad + 0.08*l_freq + 0.02*l_var
+    return 0.40 * l_pix + 0.20 * l_nmse + 0.30 * l_grad + 0.08 * l_freq + 0.02 * l_var
+
 
 def _to_m11(x01):  # [0,1] -> [-1,1]
     return x01.mul(2).sub(1)
+
 
 def working_loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
     """
@@ -241,7 +250,7 @@ def working_loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margi
     covers01       : (B,3,128,128) in [0,1]
     """
     lensless_m11 = lensless01.mul(2).sub(1)
-    cover64_m11  = F.interpolate(covers01, (64,64), mode='area').mul(2).sub(1)
+    cover64_m11 = F.interpolate(covers01, (64, 64), mode='area').mul(2).sub(1)
 
     # match lensless
     l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
@@ -251,9 +260,10 @@ def working_loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margi
     l_sep = F.relu(margin - mse_to_cover)
     return l_pos + w_neg * l_sep
 
+
 def loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
     lensless_m11 = lensless01.mul(2).sub(1)
-    cover64_m11  = F.interpolate(covers01, (64,64), mode='area').mul(2).sub(1)
+    cover64_m11 = F.interpolate(covers01, (64, 64), mode='area').mul(2).sub(1)
 
     # Attraction to lensless (main objective)
     l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
@@ -268,10 +278,11 @@ def loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
 
     return l_pos + w_neg * l_sep
 
-def loss_R_simple_two(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
+
+def loss_R_simple_three(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
     # convert to same range
     lensless_m11 = lensless01.mul(2).sub(1)
-    cover64_m11  = F.interpolate(covers01, (64, 64), mode='bicubic', align_corners=False).mul(2).sub(1)
+    cover64_m11 = F.interpolate(covers01, (64, 64), mode='bicubic', align_corners=False).mul(2).sub(1)
 
     # main loss: pull rev_secret toward lensless
     l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
@@ -281,4 +292,31 @@ def loss_R_simple_two(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.
     l_sep = F.relu((l_pos - mse_to_cover) + margin)  # simpler, smoother hinge
 
     # combine
+    return l_pos + w_neg * l_sep
+
+
+def loss_R_simple_two(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
+    """
+    rev_secret_m11: (B,3,128,128) in [-1,1]
+    lensless01    : (B,3,128,128) in [0,1]
+    covers01      : (B,3,128,128) in [0,1]   (container/cover reference)
+    """
+    # Convert to [-1,1]
+    lensless_m11 = lensless01.mul(2).sub(1)
+    cover_m11 = covers01.mul(2).sub(1)
+
+    # Safety: if anything arrives mismatched, align to rev_secret size
+    H, W = rev_secret_m11.shape[-2:]
+    if lensless_m11.shape[-2:] != (H, W):
+        lensless_m11 = F.interpolate(lensless_m11, size=(H, W), mode="bicubic", align_corners=False)
+    if cover_m11.shape[-2:] != (H, W):
+        cover_m11 = F.interpolate(cover_m11, size=(H, W), mode="bicubic", align_corners=False)
+
+    # main loss: pull rev_secret toward lensless
+    l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
+
+    # separation: only when prediction drifts too close to cover
+    mse_to_cover = F.mse_loss(rev_secret_m11, cover_m11)
+    l_sep = F.relu((l_pos - mse_to_cover) + margin)
+
     return l_pos + w_neg * l_sep
