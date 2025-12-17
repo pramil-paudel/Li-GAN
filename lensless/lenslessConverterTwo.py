@@ -26,7 +26,7 @@ numScenePix = 128
 numSensorPix = 256
 numMaskPix = 127
 unitMask = 2
-unitSensor = 25
+unitSensor = 40
 d = 40000
 std = 0.02
 z2a = lambda z: (1 - d / z)
@@ -280,26 +280,33 @@ def reconstruct_an_image_fullsensor(lensless_hwc: np.ndarray, apply_soft_lowpass
 # =========================
 #   V7 POSTPROCESS (CENTER 128 CONSUMER)
 # =========================
+import numpy as np
+import torch
+from PIL import Image
+
 def partial_reconstruct_tensor_rev_V7_128(
-        lensless_center_batch: torch.Tensor,  # (B,3,128,128) lensless center patches in [-1,1] or [0,1]
+    lensless_center_batch: torch.Tensor,   # (B,3,128,128) in [-1,1] or [0,1]
+    renorm_after_paste: bool = True,
+    apply_soft_lowpass: bool = True,
 ) -> torch.Tensor:
     """
-    V7-style postprocess for CENTER=128 when FULL SENSOR=256:
+    Returns: (B,3,128,128) float in [0,1] on SAME device as input.
 
-    For each sample:
-      1) Take original 128×128 lensless patch (your network output).
-      2) Pretend it's a scene -> generate a full 256×256 lensless estimate.
-      3) Paste the original 128×128 patch into the center of that estimate.
-      4) Reconstruct using full-sensor model (256 -> 128 scene).
-      5) Return CHW float in [0,1].
+    Note:
+      - convert_image_to_lensless_full(...) and reconstruct_an_image_fullsensor(...)
+        are NumPy FFT pipelines -> they run on CPU internally.
+      - We only move per-sample tensors to CPU right before PIL/NumPy,
+        then bring the final reconstructed tensor back to the original device.
     """
     assert lensless_center_batch.dim() == 4 and lensless_center_batch.size(1) == 3
+    device = lensless_center_batch.device
     B = lensless_center_batch.size(0)
     outs = []
+    eps = 1e-8
 
     with torch.no_grad():
         for b in range(B):
-            patch = lensless_center_batch[b]
+            patch = lensless_center_batch[b]  # (3,128,128) on GPU
 
             # support [-1,1] or [0,1]
             if patch.min().item() < -0.05 or patch.max().item() > 1.05:
@@ -307,23 +314,33 @@ def partial_reconstruct_tensor_rev_V7_128(
             else:
                 patch01 = patch.clamp(0, 1)
 
-            patch_u8 = (patch01.cpu().numpy() * 255.0).round().astype(np.uint8)  # (3,128,128)
-            patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))  # (128,128,3)
+            # --- move ONLY this sample to CPU for PIL/NumPy ---
+            patch_u8 = (patch01.detach().cpu().numpy() * 255.0).round().astype(np.uint8)  # (3,128,128)
+            patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))                               # (128,128,3)
 
-            # full 256 lensless estimate (treat patch as "scene")
-            y_est_full_u8 = convert_image_to_lensless_full(Image.fromarray(patch_hwc_u8, "RGB"))  # (256,256,3)
+            # full 256 lensless estimate
+            y_est_full_u8 = convert_image_to_lensless_full(Image.fromarray(patch_hwc_u8, "RGB"))  # (256,256,3) uint8
 
             # paste original patch into center
-            y_fused_u8 = paste_center_hwc(y_est_full_u8, patch_hwc_u8)
+            y_fused_u8 = paste_center_hwc(y_est_full_u8.copy(), patch_hwc_u8)  # (256,256,3) uint8
+
+            # --- IMPORTANT: optional renorm AFTER paste (often fixes the “cloudy veil”) ---
+            if renorm_after_paste:
+                y01 = y_fused_u8.astype(np.float32) / 255.0
+                cmin = y01.min(axis=(0, 1), keepdims=True)
+                cmax = y01.max(axis=(0, 1), keepdims=True)
+                y01 = (y01 - cmin) / np.maximum(cmax - cmin, eps)
+                y_fused_u8 = (y01 * 255.0).round().clip(0, 255).astype(np.uint8)
 
             # reconstruct scene (128)
-            rec_u8 = reconstruct_an_image_fullsensor(y_fused_u8, apply_soft_lowpass=True)  # (128,128,3)
+            rec_u8 = reconstruct_an_image_fullsensor(y_fused_u8, apply_soft_lowpass=apply_soft_lowpass)  # (128,128,3)
 
-            rec = rec_u8.astype(np.float32) / 255.0
-            rec_chw = torch.from_numpy(np.transpose(rec, (2, 0, 1))).contiguous()
+            rec01 = rec_u8.astype(np.float32) / 255.0
+            rec_chw = torch.from_numpy(np.transpose(rec01, (2, 0, 1))).contiguous()  # CPU tensor
             outs.append(rec_chw)
 
-    return torch.stack(outs, dim=0).to(lensless_center_batch.device)
+    # stack on CPU then send back to GPU (same device as input)
+    return torch.stack(outs, dim=0).to(device)
 
 
 # =========================
