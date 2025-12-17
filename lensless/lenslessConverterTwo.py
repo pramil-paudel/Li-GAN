@@ -71,6 +71,41 @@ def center_crop_hwc(img_hwc: np.ndarray, crop_hw: int) -> np.ndarray:
     return img_hwc[ys:ys + crop_hw, xs:xs + crop_hw, :]
 
 
+import numpy as np
+
+def paste_center_hwc_feather(dst_u8: np.ndarray,
+                             patch_u8: np.ndarray,
+                             feather: int = 16) -> np.ndarray:
+    """
+    dst_u8:   (256,256,3) uint8
+    patch_u8: (128,128,3) uint8
+    feather:  pixels of smooth transition at patch border (try 8, 16, 24)
+    """
+    H, W, _ = dst_u8.shape
+    h, w, _ = patch_u8.shape
+    ys = (H - h) // 2
+    xs = (W - w) // 2
+
+    out = dst_u8.astype(np.float32).copy()
+    patch = patch_u8.astype(np.float32)
+
+    # Build 2D smooth mask in [0,1], 1 in patch centre, ramps down near edges
+    yy = np.linspace(0, 1, h, dtype=np.float32)
+    xx = np.linspace(0, 1, w, dtype=np.float32)
+    Y, X = np.meshgrid(yy, xx, indexing="ij")
+
+    # distance to nearest edge in pixels
+    d = np.minimum.reduce([Y, 1 - Y, X, 1 - X]) * min(h, w)
+    m = np.clip(d / max(feather, 1), 0.0, 1.0)  # 0 at border, 1 inside
+    m = (m * m * (3 - 2 * m))  # smoothstep
+    m = m[..., None]  # (h,w,1)
+
+    region = out[ys:ys+h, xs:xs+w, :]
+    out[ys:ys+h, xs:xs+w, :] = m * patch + (1 - m) * region
+
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def paste_center_hwc(dst_hwc: np.ndarray, patch_hwc: np.ndarray) -> np.ndarray:
     """Paste patch into the center of dst (both HWC)."""
     H, W = dst_hwc.shape[:2]
@@ -306,7 +341,7 @@ def partial_reconstruct_tensor_rev_V7_128(
             y_est_full_u8 = convert_image_to_lensless_full(Image.fromarray(patch_hwc_u8, "RGB"))  # (256,256,3) uint8
 
             # paste original patch into center
-            y_fused_u8 = paste_center_hwc(y_est_full_u8.copy(), patch_hwc_u8)  # (256,256,3) uint8
+            y_fused_u8 = paste_center_hwc_feather(y_est_full_u8.copy(), patch_hwc_u8)  # (256,256,3) uint8
 
             if renorm_after_paste:
                 y01 = y_fused_u8.astype(np.float32) / 255.0
