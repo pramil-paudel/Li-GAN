@@ -237,47 +237,56 @@ def convert_into_lensless_center(input_tensor: torch.Tensor, center_hw: int = 12
 # =========================
 #   RECON (full lensless sensor -> scene)
 # =========================
-def reconstruct_an_image_fullsensor(lensless_hwc: np.ndarray, apply_soft_lowpass: bool = True) -> np.ndarray:
+def reconstruct_an_image(image):
     """
-    Input : full lensless HWC (256,256,3), uint8 or float
-    Output: reconstructed scene HWC (128,128,3), uint8
+    Reconstruct scene from lensless measurement using a Wiener-style inverse in Fourier domain.
+    Input:
+        image: HWC uint8 or float (0..255 or 0..1)
+    Output:
+        xhat: HWC uint8 (0..255)
     """
-    y = lensless_hwc.astype(np.float32) if lensless_hwc.dtype not in (np.float32, np.float64) else lensless_hwc.copy()
+    image = np.asarray(image)
 
-    if y.max() > 1.5:
-        y = y / 255.0
-    y = np.clip(y, 0.0, 1.0)
-    y = y.transpose(2, 0, 1).astype(np.float32)  # CHW
+    # Accept uint8 [0..255] OR float [0..1]/[0..255]
+    if image.dtype != np.float32 and image.dtype != np.float64:
+        image = image.astype(np.float32)
 
-    psf = create_mask_for_lensless()
+    # If looks like [0..255], keep as-is; if [0..1], scale up (optional, but keeps consistent energy)
+    if image.max() <= 1.5:
+        image = image * 255.0
 
-    full_len = numSensorPix + numScenePix - 1  # 383
-    crop_scene = make_center_cropper(numScenePix, full_len)
+    # HWC -> CHW float32 for FFT math
+    image = image.transpose(2, 0, 1).astype(np.float32)
 
-    H = np.fft.fft2(psf, s=(full_len, full_len))
-    Y = np.fft.fft2(y, s=(full_len, full_len), axes=(1, 2))
+    crop_img, crop_sensor, psf = create_mask_for_lensless()
+    fullLength = numSensorPix + numScenePix - 1
 
-    lam = float(np.sqrt(std))
+    psf_fft = np.fft.fft2(psf, s=(fullLength, fullLength))
+
+    lambda_snr = float(np.sqrt(std))
     eps = 1e-8
-    denom = (np.abs(H) ** 2) + max(lam, eps)
+    denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
 
-    Xhat = (np.conjugate(H) * Y) / denom
+    Y = np.fft.fft2(image, s=(fullLength, fullLength), axes=(1, 2))
+    xhat_fft = (np.conjugate(psf_fft) * Y) / denom
 
-    if apply_soft_lowpass:
-        fy = np.fft.fftfreq(full_len)[:, None]
-        fx = np.fft.fftfreq(full_len)[None, :]
-        freq_mag = np.sqrt(fx * fx + fy * fy)
-        Xhat *= np.exp(- (freq_mag / 0.35) ** 4)
+    xhat = np.fft.ifft2(xhat_fft, axes=(1, 2)).real
+    xhat = np.fft.fftshift(xhat, axes=(1, 2))
+    xhat = crop_img(xhat)  # (C, numScenePix, numScenePix)
 
-    x_full = np.fft.ifft2(Xhat, axes=(1, 2)).real
-    x_full = np.fft.fftshift(x_full, axes=(1, 2))
-    x = crop_scene(x_full)  # (C,128,128)
+    # Safe per-channel normalize to [0,1]
+    if np.any(xhat):
+        ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
+        ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
+        span = np.maximum(ch_max - ch_min, eps)
+        xhat = (xhat - ch_min) / span
 
-    ch_min = np.amin(x, axis=(1, 2), keepdims=True)
-    ch_max = np.amax(x, axis=(1, 2), keepdims=True)
-    x = (x - ch_min) / np.maximum(ch_max - ch_min, eps)
+    # Scrub NaN/Inf
+    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
 
-    return (x * 255.0).clip(0, 255).astype(np.uint8).transpose(1, 2, 0)
+    # Back to HWC uint8
+    xhat = (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
+    return xhat
 
 
 # =========================
@@ -285,7 +294,7 @@ def reconstruct_an_image_fullsensor(lensless_hwc: np.ndarray, apply_soft_lowpass
 # =========================
 def partial_reconstruct_tensor_rev_V7_128(
         lensless_center_batch: torch.Tensor,  # (B,3,128,128) in [-1,1] or [0,1]
-        renorm_after_paste: bool = False,
+        renorm_after_paste: bool = True,
         apply_soft_lowpass: bool = False,
 ) -> torch.Tensor:
     """
@@ -314,7 +323,7 @@ def partial_reconstruct_tensor_rev_V7_128(
                 patch01 = patch.clamp(0, 1)
 
             # --- move ONLY this sample to CPU for PIL/NumPy ---
-            patch_u8 = (patch01.detach().cpu().numpy() * 255.0).round().astype(np.uint8)  # (3,128,128)
+            patch_u8 = (patch01.detach().cpu().numpy() * 255.0).astype(np.uint8)  # (3,128,128)
             patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))  # (128,128,3)
 
             # full 256 lensless estimate
@@ -332,7 +341,7 @@ def partial_reconstruct_tensor_rev_V7_128(
                 y_fused_u8 = (y01 * 255.0).round().clip(0, 255).astype(np.uint8)
 
             # reconstruct scene (128)
-            rec_u8 = reconstruct_an_image_fullsensor(y_fused_u8, apply_soft_lowpass=apply_soft_lowpass)  # (128,128,3)
+            rec_u8 = reconstruct_an_image(y_fused_u8, apply_soft_lowpass=apply_soft_lowpass)  # (128,128,3)
             rec01 = rec_u8.astype(np.float32) / 255.0
             rec_chw = torch.from_numpy(np.transpose(rec01, (2, 0, 1))).contiguous()  # CPU tensor
             outs.append(rec_chw)
