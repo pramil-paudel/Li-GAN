@@ -268,9 +268,8 @@ def reconstruct_an_image(image):
 #   V7 POSTPROCESS (CENTER 128 CONSUMER)
 # =========================
 def partial_reconstruct_tensor_rev_V7_128(
-        lensless_center_batch: torch.Tensor,  # (B,3,128,128) in [-1,1] or [0,1]
-        renorm_after_paste: bool = True,
-        apply_soft_lowpass: bool = False,
+        lensless_center_batch: torch.Tensor,
+        renorm_after_paste: bool = False,
 ) -> torch.Tensor:
     """
     Returns: (B,3,128,128) float in [0,1] on SAME device as input.
@@ -306,7 +305,6 @@ def partial_reconstruct_tensor_rev_V7_128(
             # paste original patch into center
             y_fused_u8 = paste_center_hwc(y_est_full_u8.copy(), patch_hwc_u8)  # (256,256,3) uint8
 
-            # --- IMPORTANT: optional renorm AFTER paste (often fixes the “cloudy veil”) ---
             if renorm_after_paste:
                 y01 = y_fused_u8.astype(np.float32) / 255.0
                 cmin = y01.min(axis=(0, 1), keepdims=True)
