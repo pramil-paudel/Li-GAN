@@ -301,7 +301,6 @@ def partial_reconstruct_tensor_rev_V7_128(
     Returns: (B,3,128,128) float in [0,1] on SAME device as input.
 
     Note:
-      - convert_image_to_lensless_full(...) and reconstruct_an_image_fullsensor(...)
         are NumPy FFT pipelines -> they run on CPU internally.
       - We only move per-sample tensors to CPU right before PIL/NumPy,
         then bring the final reconstructed tensor back to the original device.
@@ -341,7 +340,7 @@ def partial_reconstruct_tensor_rev_V7_128(
                 y_fused_u8 = (y01 * 255.0).round().clip(0, 255).astype(np.uint8)
 
             # reconstruct scene (128)
-            rec_u8 = reconstruct_an_image(y_fused_u8, apply_soft_lowpass=apply_soft_lowpass)  # (128,128,3)
+            rec_u8 = reconstruct_an_image(y_fused_u8)  # (128,128,3)
             rec01 = rec_u8.astype(np.float32) / 255.0
             rec_chw = torch.from_numpy(np.transpose(rec01, (2, 0, 1))).contiguous()  # CPU tensor
             outs.append(rec_chw)
