@@ -18,6 +18,9 @@ import numpy as np
 import torch
 from PIL import Image
 from scipy.signal import max_len_seq
+import numpy as np
+import torch
+from PIL import Image
 
 # =========================
 #   GLOBAL CAMERA PARAMS
@@ -280,14 +283,10 @@ def reconstruct_an_image_fullsensor(lensless_hwc: np.ndarray, apply_soft_lowpass
 # =========================
 #   V7 POSTPROCESS (CENTER 128 CONSUMER)
 # =========================
-import numpy as np
-import torch
-from PIL import Image
-
 def partial_reconstruct_tensor_rev_V7_128(
-    lensless_center_batch: torch.Tensor,   # (B,3,128,128) in [-1,1] or [0,1]
-    renorm_after_paste: bool = True,
-    apply_soft_lowpass: bool = True,
+        lensless_center_batch: torch.Tensor,  # (B,3,128,128) in [-1,1] or [0,1]
+        renorm_after_paste: bool = False,
+        apply_soft_lowpass: bool = False,
 ) -> torch.Tensor:
     """
     Returns: (B,3,128,128) float in [0,1] on SAME device as input.
@@ -316,7 +315,7 @@ def partial_reconstruct_tensor_rev_V7_128(
 
             # --- move ONLY this sample to CPU for PIL/NumPy ---
             patch_u8 = (patch01.detach().cpu().numpy() * 255.0).round().astype(np.uint8)  # (3,128,128)
-            patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))                               # (128,128,3)
+            patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))  # (128,128,3)
 
             # full 256 lensless estimate
             y_est_full_u8 = convert_image_to_lensless_full(Image.fromarray(patch_hwc_u8, "RGB"))  # (256,256,3) uint8
@@ -334,7 +333,6 @@ def partial_reconstruct_tensor_rev_V7_128(
 
             # reconstruct scene (128)
             rec_u8 = reconstruct_an_image_fullsensor(y_fused_u8, apply_soft_lowpass=apply_soft_lowpass)  # (128,128,3)
-
             rec01 = rec_u8.astype(np.float32) / 255.0
             rec_chw = torch.from_numpy(np.transpose(rec01, (2, 0, 1))).contiguous()  # CPU tensor
             outs.append(rec_chw)

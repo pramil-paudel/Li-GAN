@@ -392,7 +392,7 @@ def partial_reconstruct_tensor_rev_V7(
             xs = (Ws - 64) // 2
             y_est_u8[ys:ys+64, xs:xs+64, :] = patch_hwc_u8
 
-            # 4) send to your reconstruction (lensless 128×128 -> space domain)
+            # 4) send to reconstruction (lensless 128×128 -> space domain)
             rec_u8 = reconstruct_an_image(y_est_u8)                                # (H,W,3) uint8 (0..255)
 
             # 5) to torch CHW in [0,1]
