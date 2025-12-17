@@ -230,7 +230,6 @@ def reconstruct_an_image(image):
     xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
     xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
 
-    # --- minimal change: safe per-channel normalize ---
     all_zero = not np.any(xhat)
     if not all_zero:
         # per-channel min/max with keepdims

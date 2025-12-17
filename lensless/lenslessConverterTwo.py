@@ -255,10 +255,13 @@ def reconstruct_an_image(image):
     xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
     xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
 
-    ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
-    ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
-    xhat = (xhat - ch_min) / np.maximum(ch_max - ch_min, eps)
-
+    all_zero = not np.any(xhat)
+    if not all_zero:
+        # per-channel min/max with keepdims
+        ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
+        ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
+        span = np.maximum(ch_max - ch_min, eps)
+        xhat = (xhat - ch_min) / span
     xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
     xhat = (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
     return xhat
