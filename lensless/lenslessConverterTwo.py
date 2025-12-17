@@ -238,53 +238,28 @@ def convert_into_lensless_center(input_tensor: torch.Tensor, center_hw: int = 12
 #   RECON (full lensless sensor -> scene)
 # =========================
 def reconstruct_an_image(image):
-    """
-    Reconstruct scene from lensless measurement using a Wiener-style inverse in Fourier domain.
-    Input:
-        image: HWC uint8 or float (0..255 or 0..1)
-    Output:
-        xhat: HWC uint8 (0..255)
-    """
-    image = np.asarray(image)
-
-    # Accept uint8 [0..255] OR float [0..1]/[0..255]
-    if image.dtype != np.float32 and image.dtype != np.float64:
-        image = image.astype(np.float32)
-
-    # If looks like [0..255], keep as-is; if [0..1], scale up (optional, but keeps consistent energy)
-    if image.max() <= 1.5:
-        image = image * 255.0
-
-    # HWC -> CHW float32 for FFT math
+    image = np.array(image)
     image = image.transpose(2, 0, 1).astype(np.float32)
 
-    crop_img, crop_sensor, psf = create_mask_for_lensless()
-    fullLength = numSensorPix + numScenePix - 1
+    psf = create_mask_for_lensless()   # <-- only psf now
 
-    psf_fft = np.fft.fft2(psf, s=(fullLength, fullLength))
+    fullLength = numSensorPix + numScenePix - 1
+    crop_img = make_center_cropper(numScenePix, fullLength)
+
+    psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
 
     lambda_snr = float(np.sqrt(std))
     eps = 1e-8
     denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
 
-    Y = np.fft.fft2(image, s=(fullLength, fullLength), axes=(1, 2))
-    xhat_fft = (np.conjugate(psf_fft) * Y) / denom
+    xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
+    xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
 
-    xhat = np.fft.ifft2(xhat_fft, axes=(1, 2)).real
-    xhat = np.fft.fftshift(xhat, axes=(1, 2))
-    xhat = crop_img(xhat)  # (C, numScenePix, numScenePix)
+    ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
+    ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
+    xhat = (xhat - ch_min) / np.maximum(ch_max - ch_min, eps)
 
-    # Safe per-channel normalize to [0,1]
-    if np.any(xhat):
-        ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
-        ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
-        span = np.maximum(ch_max - ch_min, eps)
-        xhat = (xhat - ch_min) / span
-
-    # Scrub NaN/Inf
     xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
-
-    # Back to HWC uint8
     xhat = (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
     return xhat
 
