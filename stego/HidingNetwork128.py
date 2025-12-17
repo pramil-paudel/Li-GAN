@@ -284,8 +284,6 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
 
     Changes vs your previous:
       - secret is already 128×128 -> NO upsampling
-      - NO avg_pool2d to 64
-      - NO PixelShuffle head
       - residual predicted directly at 128×128
     """
 
@@ -394,7 +392,6 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
         # residual bounded (same idea as your original)
         residual_128 = torch.tanh(self.res_head(fused)) * self.res_scale
 
-        # ✅ SAME LINE / SAME BEHAVIOUR AS YOU WANTED:
         # Keep container in [-1,1] without saturating the cover pathway
         out = (cover_128 + residual_128).clamp(-1.0, 1.0)
 

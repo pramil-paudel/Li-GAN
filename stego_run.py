@@ -174,18 +174,18 @@ def _resize_antialiased(x, size=(64, 64)):
 
 def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # 1) Resize secret to 64×64
-    secrets_64 = _resize_antialiased(secrets, size=secret_scene_processing_size)
+    secrets = _resize_antialiased(secrets, size=secret_scene_processing_size)
 
     # 2) Convert secret into lensless domain (no gradient propagation)
     with torch.no_grad():
-        lensless = lenslessConverter.convert_into_lensless(secrets_64).to(covers.device)
+        lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
 
     # 3) Diagnostic LSB embedding (not used directly in forward pass)
     # int_cont = embed_lsb_2bits_batch(covers, lensless)
     int_cont = covers
 
     # 4) Generate container
-    container = Hnet(covers, secrets_64)
+    container = Hnet(covers, secrets)
 
     # 5) Cover fidelity
     loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)

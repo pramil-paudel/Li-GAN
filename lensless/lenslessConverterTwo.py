@@ -225,11 +225,6 @@ def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) ->
 
     with torch.no_grad():
         for img in input_tensor.detach().cpu():
-            # # Map [-1,1] -> [0,1] if needed (same spirit as before)
-            # if img.min().item() < 0:
-            #     img01 = img.clamp(-1, 1).mul(0.5).add(0.5)
-            # else:
-            #     img01 = img.clamp(0, 1)
             img01 = img
             # tensor -> uint8 HWC
             img_np = (img01.numpy().transpose(1, 2, 0) * 255.0).astype(np.uint8)
