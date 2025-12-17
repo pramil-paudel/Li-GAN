@@ -26,7 +26,7 @@ numScenePix = 128
 numSensorPix = 256
 numMaskPix = 127
 unitMask = 2
-unitSensor = 40
+unitSensor = 25
 d = 40000
 std = 0.02
 z2a = lambda z: (1 - d / z)
@@ -178,37 +178,35 @@ def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) ->
     """
     input_tensor: (B,3,128,128) in [0,1] or [-1,1]
     returns     : (B,3,128,128) lensless center crop in [0,1]
+
+    Matches the 64×64 version behaviour:
+      - relies on convert_image_to_lensless_full() to do normalisation
+      - NO extra min/max normalisation here
     """
     image_array = []
-    eps = 1e-8
 
     with torch.no_grad():
         for img in input_tensor.detach().cpu():
-            # ---- map to [0,1] if needed ----
-            if img.min() < 0:
+            # Map [-1,1] -> [0,1] if needed (same spirit as before)
+            if img.min().item() < 0:
                 img01 = img.clamp(-1, 1).mul(0.5).add(0.5)
             else:
                 img01 = img.clamp(0, 1)
 
-            # ---- tensor -> uint8 HWC ----
-            img_np = (img01.numpy().transpose(1, 2, 0) * 255.0).round().astype(np.uint8)
+            # tensor -> uint8 HWC
+            img_np = (img01.numpy().transpose(1, 2, 0) * 255.0).astype(np.uint8)
             pil_img = Image.fromarray(img_np, "RGB")
 
-            # ---- full lensless (256×256) uint8 ----
-            lensless_full_u8 = convert_image_to_lensless_full(pil_img)  # (256,256,3) uint8
+            # full lensless 256×256 (already normalised inside)
+            lensless_u8 = convert_image_to_lensless_full(pil_img)  # (256,256,3) uint8
+            lensless01 = lensless_u8.astype(np.float32) / 255.0  # [0,1]
 
-            # ---- center crop FIRST ----
-            H, W, _ = lensless_full_u8.shape
+            # center crop to 128×128
+            H, W, _ = lensless01.shape
             ch, cw = center_size
             sh = (H - ch) // 2
             sw = (W - cw) // 2
-            center_u8 = lensless_full_u8[sh:sh + ch, sw:sw + cw, :]  # (128,128,3)
-
-            # ---- then normalise the crop (per-channel) like your old pipeline ----
-            center = center_u8.astype(np.float32) / 255.0
-            cmin = center.min(axis=(0, 1), keepdims=True)
-            cmax = center.max(axis=(0, 1), keepdims=True)
-            center = (center - cmin) / np.maximum(cmax - cmin, eps)   # still [0,1]
+            center = lensless01[sh:sh + ch, sw:sw + cw, :]  # (128,128,3)
 
             image_array.append(center.transpose(2, 0, 1))  # CHW
 
@@ -338,15 +336,13 @@ if __name__ == "__main__":
     raw.save("scene_128.png")
 
     # full lensless 256
-    lensless_full = convert_image_to_lensless_full(raw)
-    Image.fromarray(lensless_full, "RGB").save("lensless_full_256.png")
+    lensless_128 = convert_into_lensless(raw)
+    Image.fromarray(lensless_128, "RGB").save("lensless_full_128.png")
 
     # center lensless 128 (what your model will use)
-    lensless_center = center_crop_hwc(lensless_full, 128)
-    Image.fromarray(lensless_center, "RGB").save("lensless_center_128.png")
 
     # reconstruct from full sensor (baseline)
-    recon = reconstruct_an_image_fullsensor(lensless_full, apply_soft_lowpass=True)
-    Image.fromarray(recon, "RGB").save("recon_from_full_256.png")
+    recon = partial_reconstruct_tensor_rev_V7_128(lensless_128, apply_soft_lowpass=True)
+    Image.fromarray(recon, "RGB").save("recon_from_128.png")
 
     print("Saved: scene_128.png, lensless_full_256.png, lensless_center_128.png, recon_from_full_256.png")
