@@ -125,21 +125,20 @@ if __name__ == '__main__':
 
     # Setting Two
     Hnet = SwinHidingNet6Ch_Secret128(
-        mid_channels=104,
+        mid_channels=128,
         patch_size=4,
-        num_groups=2,
-        inner_layers=3,
-        win=4,
+        num_groups=5,
+        inner_layers=2,
+        win=8,
         num_heads=8,
-        mlp_ratio=4.5,
-        drop=0.018,
-        attn_drop=0.035,
-        drop_path=0.055,
-        use_film=False,
+        mlp_ratio=4.0,
+        drop=0.0,
+        attn_drop=0.0,
+        drop_path=0.05,
+        use_film=True,  # or keep False if you prefer gate, but FiLM usually helps binding cover↔secret
         pad=0,
-        res_scale=0.25
+        res_scale=0.35
     ).to(device)
-
     # Rnet: output is 128x128 now
     Rnet = RevealNet128(
         embed_dim=128,
