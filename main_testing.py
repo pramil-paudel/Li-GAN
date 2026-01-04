@@ -37,7 +37,7 @@ def build_args():
     parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
     parser.add_argument('--hostname', default=socket.gethostname())
     parser.add_argument('--debug', type=bool, default=False)
-    parser.add_argument('--beta', type=float, default=0.20)
+    parser.add_argument('--beta', type=float, default=0.10)
     # GAN
     parser.add_argument('--gan_lr', type=float, default=1e-4)
     parser.add_argument('--gan_lambda_l1', type=float, default=50.0, help='L1 weight for G')
@@ -110,7 +110,7 @@ if __name__ == '__main__':
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.35
+        res_scale=0.25
     ).to(device)
 
     Rnet = RevealNetTesting(
@@ -119,7 +119,7 @@ if __name__ == '__main__':
         num_heads=8,
         window_size=8,
         scale_unshuffle=2.0,
-        scale_hpf=2.5
+        scale_hpf=1.8
     ).to(device)
     # (GAN) load pretrained
     if train_gan_only:
