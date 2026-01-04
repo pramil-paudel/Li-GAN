@@ -484,7 +484,7 @@ class RevealNet128(nn.Module):
         self.patch_unembed = PatchUnembedFullRes()
 
         # full-res RSTB stack: tokens correspond to 128x128 grid
-        self.rstb = RSTB(dim=embed_dim,
+        self.rstb = RSTB(embed_dim=embed_dim,
                          num_layers=depth,
                          win=window_size,
                          num_heads=num_heads,
