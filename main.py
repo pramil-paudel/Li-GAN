@@ -125,30 +125,28 @@ if __name__ == '__main__':
 
     # Setting Two
     Hnet = SwinHidingNet6Ch_Secret128(
-        mid_channels=128,
+        mid_channels=112,
         patch_size=4,
-        num_groups=5,
+        num_groups=3,
         inner_layers=2,
         win=8,
         num_heads=8,
         mlp_ratio=4.0,
         drop=0.0,
         attn_drop=0.0,
-        drop_path=0.05,
-        use_film=True,  # or keep False if you prefer gate, but FiLM usually helps binding cover↔secret
+        drop_path=0.02,
+        use_film=True,
         pad=0,
-        res_scale=0.35
+        res_scale=0.20
     ).to(device)
-    # Rnet: output is 128x128 now
     Rnet = RevealNet128(
-        embed_dim=128,
-        depth=8,
-        num_heads=8,
+        embed_dim=256,
+        depth=16,
+        num_heads=16,  # 256/16=16 per head
         window_size=8,
         mlp_ratio=4.0,
-        scale_hpf=1.2
+        scale_hpf=0.9
     ).to(device)
-
     # (optional) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
