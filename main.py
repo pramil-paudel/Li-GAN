@@ -137,15 +137,17 @@ if __name__ == '__main__':
         drop_path=0.02,
         use_film=True,
         pad=0,
-        res_scale=0.20
+        res_scale=0.45,
+        secret_inject_gain=0.6,
+        no_clamp_train=True
     ).to(device)
     Rnet = RevealNet128(
-        embed_dim=256,
-        depth=16,
-        num_heads=16,  # 256/16=16 per head
+        embed_dim=128,
+        depth=8,
+        num_heads=8,
         window_size=8,
         mlp_ratio=4.0,
-        scale_hpf=0.9
+        scale_hpf=2.8
     ).to(device)
     # (optional) load pretrained
     if train_gan_only:

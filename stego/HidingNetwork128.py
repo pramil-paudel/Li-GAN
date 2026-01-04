@@ -272,59 +272,63 @@ class FiLM(nn.Module):
         beta = self.to_beta(cond)
         return x * (1 + gamma) + beta
 
-
 class SwinHidingNet6Ch_Secret128(nn.Module):
     """
     Inputs:
-      cover  : [B, 3, 128, 128]  (EXPECTED RANGE: [-1,1])
-      secret : [B, 3, 128, 128]  (EXPECTED RANGE: [-1,1] or [0,1] is okay, but keep consistent)
+      cover_128  : (B,3,128,128) in [-1,1]
+      secret_128 : (B,3,128,128) in [-1,1]
 
     Output:
-      container : [B, 3, 128, 128] in [-1,1]
+      container_128 : (B,3,128,128) in [-1,1]
 
-    Changes vs your previous:
-      - secret is already 128×128 -> NO upsampling
-      - residual predicted directly at 128×128
+    Embedding:
+      secret_128 -> PixelUnshuffle(2) => secret_u (B,12,64,64)
+      write residual_u (B,12,64,64) then PixelShuffle(2) => residual_128
     """
-
     def __init__(
-            self,
-            mid_channels=96,
-            patch_size=4,
-            num_groups=5,
-            inner_layers=2,
-            win=8,
-            num_heads=6,
-            mlp_ratio=4.0,
-            drop=0.0,
-            attn_drop=0.0,
-            drop_path=0.05,
-            use_film=True,
-            pad=0,
-            res_scale=0.25,
+        self,
+        mid_channels=96,
+        patch_size=4,
+        num_groups=5,
+        inner_layers=2,
+        win=8,
+        num_heads=6,
+        mlp_ratio=4.0,
+        drop=0.0,
+        attn_drop=0.0,
+        drop_path=0.05,
+        use_film=True,
+        pad=0,
+        res_scale=0.25,
+        no_clamp_train=True,
+        secret_inject_gain=0.5,
     ):
         super().__init__()
         self.pad = int(pad)
         self.patch_size = int(patch_size)
         self.use_film = bool(use_film)
         self.res_scale = float(res_scale)
+        self.no_clamp_train = bool(no_clamp_train)
+        self.secret_inject_gain = float(secret_inject_gain)
 
-        # shallow encoders
+        # cover encoder (128)
         self.shallow_cover = nn.Sequential(
             nn.ReflectionPad2d(self.pad) if self.pad > 0 else nn.Identity(),
             nn.Conv2d(3, mid_channels, 3, padding=1),
             nn.GELU()
         )
+
+        # secret encoder for conditioning: expect 12ch (secret_u upsampled to 128)
         self.shallow_secret = nn.Sequential(
             nn.ReflectionPad2d(self.pad) if self.pad > 0 else nn.Identity(),
-            nn.Conv2d(3, mid_channels // 2, 3, padding=1), nn.GELU(),
+            nn.Conv2d(12, mid_channels // 2, 3, padding=1), nn.GELU(),
             nn.Conv2d(mid_channels // 2, mid_channels, 3, padding=1), nn.GELU(),
         )
 
-        self.film = FiLM(mid_channels) if use_film else None
+        self.film = FiLM(mid_channels) if self.use_film else None
         self.gate = nn.Sequential(
             nn.AdaptiveAvgPool2d(1), nn.Conv2d(mid_channels, mid_channels, 1), nn.Sigmoid()
-        ) if not use_film else None
+        ) if not self.use_film else None
 
         # tokenize fused features
         self.patch_embed = PatchEmbedding(mid_channels, mid_channels, patch_size=self.patch_size)
@@ -350,26 +354,36 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
         # fusion (deep + shallow)
         self.fusion = nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1)
 
-        # direct residual head at 128×128
-        self.res_head = nn.Sequential(
+        # ----------------------------
+        # NEW: secret injection at 64×64
+        # ----------------------------
+        self.secret64_to_mid = nn.Conv2d(12, mid_channels, 3, padding=1)
+        self.fuse64 = nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1)
+
+        # write residual on 64×64 lattice as 12 channels
+        self.write64 = nn.Sequential(
             nn.Conv2d(mid_channels, mid_channels, 3, padding=1), nn.GELU(),
-            nn.Conv2d(mid_channels, 3, 3, padding=1)
+            nn.Conv2d(mid_channels, 12, 3, padding=1)
         )
 
+        self.ps = nn.PixelShuffle(2)  # (B,12,64,64)->(B,3,128,128)
+
     def forward(self, cover_128, secret_128):
-        # cover_128:  (B,3,128,128)  expected [-1,1]
-        # secret_128: (B,3,128,128)
+        # payload lattice (lossless reparameterization of secret_128)
+        secret_u = F.pixel_unshuffle(secret_128, 2)  # (B,12,64,64)
+
+        # upsample secret_u to 128 for conditioning with cover features
+        secret_u_128 = F.interpolate(secret_u, size=cover_128.shape[2:], mode="bilinear", align_corners=False)
 
         # shallow features
-        fC = self.shallow_cover(cover_128)
-        fS = self.shallow_secret(secret_128)
+        fC = self.shallow_cover(cover_128)      # (B,mid,128,128)
+        fS = self.shallow_secret(secret_u_128)  # (B,mid,128,128)
 
         # fuse shallow
         if self.use_film:
             fused_shallow = self.film(fC, fS)
         else:
-            g = self.gate(fS)
-            fused_shallow = fC + g * fS
+            fused_shallow = fC + self.gate(fS) * fS
 
         # tokens
         tokens, Ht, Wt = self.patch_embed(fused_shallow)
@@ -379,23 +393,32 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
             tokens, Ht, Wt = grp(tokens, Ht, Wt)
 
         tokens = self.norm(tokens)
-        deep_feat = self.patch_unembed(tokens, Ht, Wt)
+        deep_feat = self.patch_unembed(tokens, Ht, Wt)  # (B,mid,128,128)
 
-        # safety resize
         if deep_feat.shape[2:] != fused_shallow.shape[2:]:
             deep_feat = F.interpolate(deep_feat, size=fused_shallow.shape[2:], mode="bilinear", align_corners=False)
 
         # fuse deep + shallow
-        fused = torch.cat([fused_shallow, deep_feat], dim=1)
-        fused = self.fusion(fused)
+        fused = self.fusion(torch.cat([fused_shallow, deep_feat], dim=1))  # (B,mid,128,128)
 
-        # residual bounded (same idea as your original)
-        residual_128 = torch.tanh(self.res_head(fused)) * self.res_scale
+        # ----------------------------
+        # write on 64×64 lattice
+        # ----------------------------
+        fused_64 = F.avg_pool2d(fused, 2)  # (B,mid,64,64)
 
-        # Keep container in [-1,1] without saturating the cover pathway
-        out = (cover_128 + residual_128).clamp(-1.0, 1.0)
+        # NEW: inject the actual secret_u into the write branch
+        s64 = F.gelu(self.secret64_to_mid(secret_u))  # (B,mid,64,64)
+        fused_64 = self.fuse64(torch.cat([fused_64, self.secret_inject_gain * s64], dim=1))
 
-        # crop away pad (if any)
+        residual_u = torch.tanh(self.write64(fused_64))  # (B,12,64,64)
+        residual_128 = self.ps(residual_u) * self.res_scale  # (B,3,128,128)
+
+        out = cover_128 + residual_128
+
+        # Do NOT clamp during training (clamp only for eval/logging)
+        if (not self.training) or (not self.no_clamp_train):
+            out = out.clamp(-1.0, 1.0)
+
         if self.pad > 0:
             out = out[:, :, self.pad:-self.pad, self.pad:-self.pad]
         return out
