@@ -7,4 +7,4 @@
 #SBATCH --time=48:00:00
 #SBATCH -J IMAGE_STEGANOGRAPHY
 #SBATCH -o slurm-%j.out
-python3 main.py
+python3 main_128.py
