@@ -102,7 +102,7 @@ if __name__ == '__main__':
         patch_size=4,
         num_groups=2,
         inner_layers=3,
-        win=4,
+        win=8,
         num_heads=8,
         mlp_ratio=4.5,
         drop=0.018,

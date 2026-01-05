@@ -98,58 +98,30 @@ if __name__ == '__main__':
 
     # Hiding and Revealing Network for the stego purpose
     #Setting One
-    # Hnet = SwinHidingNet6Ch(
-    #     mid_channels=104,
-    #     out_channels=3,
-    #     patch_size=4,
-    #     num_groups=2,
-    #     inner_layers=3,
-    #     win=4,
-    #     num_heads=8,
-    #     mlp_ratio=4.5,
-    #     drop=0.018,
-    #     attn_drop=0.035,
-    #     drop_path=0.055,
-    #     use_film=False,
-    #     pad=0,
-    #     res_scale=0.25
-    # ).to(device)
-    # Rnet = RevealNet(
-    #     embed_dim=128,
-    #     depth=8,
-    #     num_heads=8,
-    #     window_size=8,
-    #     scale_unshuffle=2.0,
-    #     scale_hpf=1.2
-    # ).to(device)
-
-    # Setting Two
-    Hnet = SwinHidingNet6Ch_Secret128(
-        mid_channels=112,
+    Hnet = SwinHidingNet6Ch(
+        mid_channels=104,
+        out_channels=3,
         patch_size=4,
-        num_groups=3,
-        inner_layers=2,
-        win=8,
+        num_groups=2,
+        inner_layers=3,
+        win=4,
         num_heads=8,
-        mlp_ratio=4.0,
-        drop=0.0,
-        attn_drop=0.0,
-        drop_path=0.02,
-        use_film=True,
+        mlp_ratio=4.5,
+        drop=0.018,
+        attn_drop=0.035,
+        drop_path=0.055,
+        use_film=False,
         pad=0,
-        res_scale=0.45,
-        secret_inject_gain=0.6,
-        no_clamp_train=True
+        res_scale=0.25
     ).to(device)
-    Rnet = RevealNet128(
+    Rnet = RevealNet(
         embed_dim=128,
         depth=8,
         num_heads=8,
         window_size=8,
-        mlp_ratio=4.0,
-        scale_hpf=2.8
+        scale_unshuffle=2.0,
+        scale_hpf=1.2
     ).to(device)
-    # (optional) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
                                         map_location='cpu'))
