@@ -112,8 +112,8 @@ if __name__ == '__main__':
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.30,
-        secret_inject_gain=0.8,
+        res_scale=0.22,
+        secret_inject_gain=0.65,
         no_clamp_train=True,
     ).to(device)
 
