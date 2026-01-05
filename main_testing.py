@@ -5,13 +5,15 @@ import os
 import re
 import socket
 import time
+
 import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import LambdaLR
 from torch.optim.lr_scheduler import ReduceLROnPlateau
+
 from gan_run import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
-from stego.HidingNetwork64 import SwinHidingNet6Ch
+from stego.HidingNetworkTesting import SwinHidingNet_64_64
 from stego.SwinRevealTesting import RevealNetTesting
 from stego_run_64 import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop
@@ -96,13 +98,13 @@ if __name__ == '__main__':
 
     # Hiding and Revealing Network for the stego purpose
     #Setting One
-    Hnet = SwinHidingNet6Ch(
+    Hnet = SwinHidingNet_64_64(
         mid_channels=104,
         out_channels=3,
         patch_size=4,
         num_groups=2,
         inner_layers=3,
-        win=8,
+        win=4,  # recommended for 32x32 token grid
         num_heads=8,
         mlp_ratio=4.5,
         drop=0.018,
@@ -110,16 +112,17 @@ if __name__ == '__main__':
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.25
+        res_scale=0.25,
+        secret_inject_gain=0.6,
+        no_clamp_train=True,
     ).to(device)
-
     Rnet = RevealNetTesting(
         embed_dim=128,
         depth=8,
         num_heads=8,
         window_size=8,
         scale_unshuffle=2.0,
-        scale_hpf=1.8
+        scale_hpf=1.2
     ).to(device)
     # (GAN) load pretrained
     if train_gan_only:
