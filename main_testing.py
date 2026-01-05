@@ -112,18 +112,19 @@ if __name__ == '__main__':
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.25,
-        secret_inject_gain=0.6,
+        res_scale=0.30,
+        secret_inject_gain=0.8,
         no_clamp_train=True,
     ).to(device)
+
     Rnet = RevealNetTesting(
         embed_dim=128,
         depth=8,
         num_heads=8,
         window_size=8,
         scale_unshuffle=2.0,
-        scale_hpf=0.9,
-        color_gain=0.6
+        scale_hpf=1.2,
+        color_gain=0.0,
     ).to(device)
     # (GAN) load pretrained
     if train_gan_only:
