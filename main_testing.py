@@ -104,7 +104,7 @@ if __name__ == '__main__':
         patch_size=4,
         num_groups=2,
         inner_layers=3,
-        win=4,  # recommended for 32x32 token grid
+        win=4,
         num_heads=8,
         mlp_ratio=4.5,
         drop=0.018,
@@ -122,7 +122,8 @@ if __name__ == '__main__':
         num_heads=8,
         window_size=8,
         scale_unshuffle=2.0,
-        scale_hpf=1.2
+        scale_hpf=0.9,
+        color_gain=0.6
     ).to(device)
     # (GAN) load pretrained
     if train_gan_only:
