@@ -170,13 +170,16 @@ def _resize_antialiased(x, size=(64, 64)):
 
 
 def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
+    # Comment out 2, 7 and 8 for normal image testing
+
     # 1) Resize secret to 64×64
     secrets = _resize_antialiased(secrets, size=secret_scene_processing_size)
 
-    # 2) Convert secret into lensless domain (no gradient propagation)
-    with torch.no_grad():
-        lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
+    # # 2) Convert secret into lensless domain (no gradient propagation)
+    # with torch.no_grad():
+    #     lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
 
+    lensless = secrets
     # 3) Diagnostic LSB embedding (not used directly in forward pass)
     # int_cont = embed_lsb_2bits_batch(covers, lensless)
     int_cont = covers
@@ -192,11 +195,13 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     if isinstance(rev_secret, tuple):
         rev_secret = rev_secret[0]
 
-    # 7) Partial reconstruction received image from the network
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
-    # 8) Reconstruction to create ground truth of the lensless image
-    rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
+    # # 7) Partial reconstruction received image from the network
+    # rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
+    # # 8) Reconstruction to create ground truth of the lensless image
+    # rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
 
+    rev_partial = rev_secret
+    rec_lensless = secrets
     # 8) Secret fidelity
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
 
