@@ -5,19 +5,19 @@ import os
 import re
 import socket
 import time
+
 import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
+from torch.optim.lr_scheduler import LambdaLR
 from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+from gan_run import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
 from stego.HidingNetwork64 import SwinHidingNet6Ch
-from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
 from stego.SwinReveal import RevealNet as RevealNet
-from stego.SwinReveal128 import RevealNet128
-from stego_run import (
+from stego_run_64 import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop
 )
-from gan_run import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
-from torch.optim.lr_scheduler import LambdaLR
 
 
 # -------------------------- args --------------------------
