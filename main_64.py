@@ -52,11 +52,11 @@ def build_args():
 def get_device_and_root():
     if torch.cuda.is_available():
         # return torch.device("cuda:0"), "/scratch/p522p287/DATA/coco2017/", 32
-        return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 2
+        return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
         # return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
     # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
-    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 2
+    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
     # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
 
 # cosine cool-down for G; gentle decay for D (TTUR preserved)
