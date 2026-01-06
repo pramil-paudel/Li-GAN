@@ -220,13 +220,15 @@ class RevealNetTesting(nn.Module):
                  num_heads=6,
                  window_size=8,
                  mlp_ratio=4.0,
-                 scale_unshuffle=2.0,
-                 scale_hpf=0.9,          # IMPORTANT: keep this <= ~1.2 for colour
-                 color_gain=0.5):        # contribution of learned colour branch
+                 scale_unshuffle=1.8,
+                 scale_hpf=3.2,
+                 bypass_gain=0.8,          # NEW
+                 pre_tanh_clip=3.0):       # NEW
         super().__init__()
         self.scale_unsh = float(scale_unshuffle)
-        self.scale_hpf  = float(scale_hpf)
-        self.color_gain = float(color_gain)
+        self.scale_hpf = float(scale_hpf)
+        self.bypass_gain = float(bypass_gain)         # NEW
+        self.pre_tanh_clip = float(pre_tanh_clip)     # NEW
 
         self.unshuffle = nn.PixelUnshuffle(2)
 
@@ -240,12 +242,12 @@ class RevealNetTesting(nn.Module):
             ).view(3,1,3,3)
         )
 
-        self.fuse_conv = nn.Conv2d(12 + 3 + 9, 24, 3, padding=1)
+        self.fuse_conv = nn.Conv2d(12+3+9, 24, 3, padding=1)
 
-        self.patch_embed   = PatchEmbed(in_ch=24, embed_dim=embed_dim)
+        self.patch_embed = PatchEmbed(in_ch=24, embed_dim=embed_dim)
         self.patch_unembed = PatchUnembed()
 
-        self.rstb = RSTB(dim=embed_dim, input_resolution=(64, 64), depth=depth,
+        self.rstb = RSTB(dim=embed_dim, input_resolution=(64,64), depth=depth,
                          num_heads=num_heads, window_size=window_size, mlp_ratio=mlp_ratio)
 
         self.head = nn.Sequential(
@@ -254,21 +256,23 @@ class RevealNetTesting(nn.Module):
             nn.Conv2d(embed_dim, out_ch, 3, padding=1)
         )
 
-        # Learned colour branch from RGB64 (NOT identity bypass)
-        self.color_head = nn.Sequential(
-            nn.Conv2d(3, embed_dim // 2, 3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(embed_dim // 2, out_ch, 3, padding=1)
-        )
+        self.bypass = nn.Conv2d(3, out_ch, 1)
 
         self.apply(self._init_weights)
 
-        # keep final heads small to avoid tanh saturation
-        nn.init.normal_(self.head[-1].weight, mean=0.0, std=1e-3)
-        nn.init.zeros_(self.head[-1].bias)
+        # identity bypass init (good)
+        if self.bypass.weight.shape[0] == self.bypass.weight.shape[1] == 3:
+            nn.init.zeros_(self.bypass.weight)
+            for c in range(3):
+                self.bypass.weight.data[c, c, 0, 0] = 1.0
+        else:
+            nn.init.dirac_(self.bypass.weight)
+        nn.init.zeros_(self.bypass.bias)
 
-        nn.init.normal_(self.color_head[-1].weight, mean=0.0, std=1e-3)
-        nn.init.zeros_(self.color_head[-1].bias)
+        # IMPORTANT: tiny init for delta head (NOT zeros)
+        last = self.head[-1]
+        nn.init.normal_(last.weight, mean=0.0, std=1e-3)
+        nn.init.zeros_(last.bias)
 
     @staticmethod
     def _init_weights(m):
@@ -281,8 +285,7 @@ class RevealNetTesting(nn.Module):
             if m.bias is not None:
                 nn.init.zeros_(m.bias)
         elif isinstance(m, nn.LayerNorm):
-            nn.init.ones_(m.weight)
-            nn.init.zeros_(m.bias)
+            nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
 
     def fixed_hpf(self, x):
         k = self.hpf_k.to(dtype=x.dtype, device=x.device)
@@ -294,9 +297,9 @@ class RevealNetTesting(nn.Module):
         B, C, H, W = x.shape
         assert (H, W) == (128, 128) and C == 3, f"Expected (B,3,128,128), got {(C,H,W)}"
 
-        x_unsh  = self.unshuffle(x)    # (B,12,64,64)
-        x_rgb64 = F.avg_pool2d(x, 2)   # (B,3,64,64)
-        x_hpf   = self.fixed_hpf(x)    # (B,9,64,64)
+        x_unsh  = self.unshuffle(x)   # (B,12,64,64)
+        x_rgb64 = F.avg_pool2d(x, 2)  # (B,3,64,64)
+        x_hpf   = self.fixed_hpf(x)   # (B,9,64,64)
 
         feat_in = torch.cat([self.scale_unsh * x_unsh, x_rgb64, self.scale_hpf * x_hpf], dim=1)
         feat_in = self.fuse_conv(feat_in)
@@ -305,10 +308,9 @@ class RevealNetTesting(nn.Module):
         tokens = self.rstb(tokens)
         feat = self.patch_unembed(tokens, hw)
 
-        delta = self.head(feat)                      # detail/structure
-        color = self.color_head(x_rgb64)             # low-freq colour help (learned)
+        delta = self.head(feat)                         # learned secret content
+        baseline = self.bypass_gain * self.bypass(x_rgb64)  # scaled colour carrier
 
-        # prevent tanh crushing colour by huge values
-        out_pre = torch.clamp(delta + self.color_gain * color, -3.0, 3.0)
+        out_pre = torch.clamp(baseline + delta, -self.pre_tanh_clip, self.pre_tanh_clip)
         pred = torch.tanh(out_pre)
         return pred

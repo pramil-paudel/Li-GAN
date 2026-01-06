@@ -119,13 +119,15 @@ if __name__ == '__main__':
 
     Rnet = RevealNetTesting(
         embed_dim=128,
-        depth=10,
+        depth=8,
         num_heads=8,
         window_size=8,
         scale_unshuffle=2.0,
         scale_hpf=0.9,
-        color_gain=0.3,
+        bypass_gain=0.7,
+        pre_tanh_clip=3.0
     ).to(device)
+
     # (GAN) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
