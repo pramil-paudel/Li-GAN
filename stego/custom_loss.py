@@ -278,6 +278,19 @@ def loss_R_simple(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
 
     return l_pos + w_neg * l_sep
 
+def loss_R_better(rev_secret_m11, lensless01, cover01, w_neg=0.05, margin=0.06):
+    lensless_m11 = lensless01.mul(2).sub(1)
+
+    cover64_m11 = F.interpolate(cover01, size=rev_secret_m11.shape[-2:], mode="bicubic", align_corners=False)
+    cover64_m11 = cover64_m11.mul(2).sub(1)
+
+    l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
+
+    mse_to_cover = F.mse_loss(rev_secret_m11, cover64_m11)
+    l_sep = F.relu(margin - mse_to_cover)   # only active if rev_secret too similar to cover
+
+    return l_pos + w_neg * l_sep
+
 
 def loss_R_simple_three(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
     # convert to same range

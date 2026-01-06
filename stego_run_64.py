@@ -12,7 +12,7 @@ from torch.utils.data import Sampler, Subset
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from stego.Stego_Utlis import compute_metrics
-from stego.custom_loss import CombinedLossNew, loss_R_simple_two
+from stego.custom_loss import CombinedLossNew, loss_R_simple_two, loss_R_better
 import lensless.lenslessConverter as lenslessConverter
 from torchvision import datasets
 from torchvision import transforms as tvT
@@ -200,7 +200,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7(lensless).to(device)
 
     # 8) Secret fidelity
-    loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
+    loss_R = loss_R_better(rev_secret, lensless, container, w_neg=0.2)
 
     return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
 
