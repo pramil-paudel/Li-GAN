@@ -5,6 +5,6 @@
 #SBATCH -c 4
 #SBATCH --mem=32G
 #SBATCH --time=48:00:00
-#SBATCH -J IMAGE_STEGANOGRAPHY
+#SBATCH -J LIGANS_64
 #SBATCH -o slurm-%j.out
 python3 main.py
