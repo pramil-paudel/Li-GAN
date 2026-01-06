@@ -9,9 +9,7 @@ import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from stego.HidingNetwork64 import SwinHidingNet6Ch
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
-from stego.SwinReveal import RevealNet as RevealNet
 from stego.SwinReveal128 import RevealNet128
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop

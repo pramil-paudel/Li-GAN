@@ -3,15 +3,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
-
 # =========================
 #    Core Token Helpers
 # =========================
 class PatchEmbedding(nn.Module):
     def __init__(self, in_channels: int, embed_dim: int, patch_size: int = 4):
         super().__init__()
-        self.patch_size = int(patch_size)
-        self.proj = nn.Conv2d(in_channels, embed_dim, kernel_size=self.patch_size, stride=self.patch_size)
+        self.patch_size = patch_size
+        self.proj = nn.Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
 
     def forward(self, x):
         """
@@ -88,7 +87,7 @@ class StochasticDepth(nn.Module):
         self.p = float(p)
 
     def forward(self, x):
-        if (not self.training) or self.p == 0.0:
+        if not self.training or self.p == 0.0:
             return x
         keep = 1.0 - self.p
         shape = (x.shape[0],) + (1,) * (x.ndim - 1)
@@ -107,26 +106,26 @@ class WindowAttention(nn.Module):
         super().__init__()
         assert dim % num_heads == 0, "embed_dim must be divisible by num_heads"
         self.dim = dim
-        self.win = int(win)
-        self.num_heads = int(num_heads)
-        head_dim = dim // self.num_heads
+        self.win = win
+        self.num_heads = num_heads
+        head_dim = dim // num_heads
         self.scale = head_dim ** -0.5
 
         # Relative position bias table
         self.relative_position_bias_table = nn.Parameter(
-            torch.zeros((2 * self.win - 1) * (2 * self.win - 1), self.num_heads)
+            torch.zeros((2 * win - 1) * (2 * win - 1), num_heads)
         )
 
-        # Relative position index
+        # Relative position index for each token inside a window
         coords = torch.stack(torch.meshgrid(
-            torch.arange(self.win), torch.arange(self.win), indexing='ij'
+            torch.arange(win), torch.arange(win), indexing='ij'
         ))  # (2, win, win)
         coords_flat = coords.flatten(1)  # (2, win*win)
         rel = coords_flat[:, :, None] - coords_flat[:, None, :]  # (2, N, N)
         rel = rel.permute(1, 2, 0).contiguous()  # (N, N, 2)
-        rel[:, :, 0] += self.win - 1
-        rel[:, :, 1] += self.win - 1
-        rel[:, :, 0] *= 2 * self.win - 1
+        rel[:, :, 0] += win - 1
+        rel[:, :, 1] += win - 1
+        rel[:, :, 0] *= 2 * win - 1
         relative_position_index = rel.sum(-1)  # (N, N)
         self.register_buffer('relative_position_index', relative_position_index)
 
@@ -143,21 +142,20 @@ class WindowAttention(nn.Module):
         """
         Bn, N, C = x.shape
         qkv = self.qkv(x).reshape(Bn, N, 3, self.num_heads, C // self.num_heads)
-        qkv = qkv.permute(2, 0, 3, 1, 4)
+        qkv = qkv.permute(2, 0, 3, 1, 4)  # (3, Bn, heads, N, dim_h)
         q, k, v = qkv[0], qkv[1], qkv[2]
 
         q = q * self.scale
-        attn = q @ k.transpose(-2, -1)
+        attn = q @ k.transpose(-2, -1)  # (Bn, heads, N, N)
 
         bias = self.relative_position_bias_table[self.relative_position_index.view(-1)]
-        bias = bias.view(N, N, -1).permute(2, 0, 1).unsqueeze(0)
-        attn = attn + bias.to(attn.dtype)
+        bias = bias.view(N, N, -1).permute(2, 0, 1).unsqueeze(0)  # (1, heads, N, N)
+        attn = attn + bias
 
         attn = attn.softmax(dim=-1)
         attn = self.attn_drop(attn)
-
-        out = attn @ v
-        out = out.transpose(1, 2).reshape(Bn, N, C)
+        out = attn @ v  # (Bn, heads, N, dim_h)
+        out = out.transpose(1, 2).reshape(Bn, N, C)  # (Bn, N, C)
         out = self.proj(out)
         out = self.proj_drop(out)
         return out
@@ -167,31 +165,37 @@ class WindowAttention(nn.Module):
 #    Swin Block & RSTB
 # =========================
 class SwinBlock(nn.Module):
-    def __init__(self, dim, win=8, shift=False, num_heads=6,
-                 mlp_ratio=4.0, drop=0.0, attn_drop=0.0, drop_path=0.0):
+    """
+    One Swin block: (prenorm -> W-MSA or SW-MSA) + residual, then (prenorm -> MLP) + residual.
+    """
+    def __init__(self, dim, win=8, shift=False, num_heads=6, mlp_ratio=4.0, drop=0.0, attn_drop=0.0, drop_path=0.0):
         super().__init__()
-        self.win = int(win)
-        self.shift = bool(shift)
-
+        self.dim = dim
+        self.win = win
+        self.shift = shift
         self.norm1 = nn.LayerNorm(dim)
-        self.attn = WindowAttention(dim, win=self.win, num_heads=num_heads, attn_drop=attn_drop, proj_drop=drop)
+        self.attn = WindowAttention(dim, win=win, num_heads=num_heads, attn_drop=attn_drop, proj_drop=drop)
         self.drop_path1 = StochasticDepth(drop_path) if drop_path > 0 else nn.Identity()
-
         self.norm2 = nn.LayerNorm(dim)
         self.mlp = MLP(dim, mlp_ratio=mlp_ratio, drop=drop)
         self.drop_path2 = StochasticDepth(drop_path) if drop_path > 0 else nn.Identity()
 
     def forward(self, x, H, W):
+        """
+        x: (B, N, C) with N=H*W
+        returns same shape
+        """
         B, N, C = x.shape
         assert N == H * W
 
+        # --- attention branch ---
         x_norm = self.norm1(x)
         x_2d = rearrange(x_norm, "b (h w) c -> b h w c", h=H, w=W)
 
         if self.shift:
             x_2d = torch.roll(x_2d, shifts=(-self.win // 2, -self.win // 2), dims=(1, 2))
 
-        x_win = window_partition(x_2d, self.win)
+        x_win = window_partition(x_2d, self.win)  # (B*nw, win, win, C)
         x_win = x_win.view(x_win.size(0), self.win * self.win, C)
 
         attn_out = self.attn(x_win)
@@ -205,22 +209,34 @@ class SwinBlock(nn.Module):
         x_attn = rearrange(x_2d, "b h w c -> b (h w) c")
         x = x + self.drop_path1(x_attn)
 
+        # --- mlp branch ---
         x = x + self.drop_path2(self.mlp(self.norm2(x)))
         return x
 
 
 class RSTB(nn.Module):
     """
-    RSTB used inside HidingNet: signature is embed_dim (NOT dim).
+    Residual Swin Transformer Block group:
+      - Alternates W-MSA and SW-MSA across internal blocks
+      - Ends with a 3x3 conv in image space
     """
-    def __init__(self, embed_dim, num_layers=2, win=8, num_heads=6,
-                 mlp_ratio=4.0, drop=0.0, attn_drop=0.0, drop_path=0.0):
+    def __init__(self, embed_dim, num_layers=2, win=8, num_heads=6, mlp_ratio=4.0, drop=0.0, attn_drop=0.0, drop_path=0.0):
         super().__init__()
-        self.blocks = nn.ModuleList([
-            SwinBlock(embed_dim, win=win, shift=(i % 2 == 1), num_heads=num_heads,
-                      mlp_ratio=mlp_ratio, drop=drop, attn_drop=attn_drop, drop_path=drop_path)
-            for i in range(int(num_layers))
-        ])
+        blocks = []
+        for i in range(num_layers):
+            blocks.append(
+                SwinBlock(
+                    dim=embed_dim,
+                    win=win,
+                    shift=(i % 2 == 1),
+                    num_heads=num_heads,
+                    mlp_ratio=mlp_ratio,
+                    drop=drop,
+                    attn_drop=attn_drop,
+                    drop_path=drop_path
+                )
+            )
+        self.blocks = nn.ModuleList(blocks)
         self.patch_unembed = PatchUnembedding()
         self.conv = nn.Conv2d(embed_dim, embed_dim, 3, padding=1)
 
@@ -229,7 +245,9 @@ class RSTB(nn.Module):
         x = tokens
         for blk in self.blocks:
             x = blk(x, H, W)
-        x_img = self.patch_unembed(x, H, W)
+
+        # Go to image, refine locally, return to tokens
+        x_img = self.patch_unembed(x, H, W)          # (B, C, H, W)
         x_img = self.conv(x_img)
         x = rearrange(x_img, "b c h w -> b (h w) c")
         return x + res, H, W
@@ -243,64 +261,73 @@ class FiLM(nn.Module):
         super().__init__()
         self.to_gamma = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(channels, channels, 1))
         self.to_beta  = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(channels, channels, 1))
-
     def forward(self, x, cond):
         gamma = torch.tanh(self.to_gamma(cond))
         beta  = self.to_beta(cond)
         return x * (1 + gamma) + beta
 
 
-# ============================================================
-#  Hiding Net (128 cover + 64 secret)
-# ============================================================
-class SwinHidingNet_64_64(nn.Module):
+# =========================
+#   SwinHidingNet6Ch (with sub-pixel residual head)
+# =========================
+class SwinHidingNet6Ch(nn.Module):
+    """
+    Inputs:
+      cover  : [B, 3, 128, 128]
+      secret : [B, 3,  64,  64]
+    Output:
+      container : [B, 3, 128, 128]
+    Notes:
+      - Uses real Swin attention (W-MSA/SW-MSA + relative bias)
+      - Tokenization: patch_size=4 => token grid 32x32; win=8 divides token grid cleanly
+      - **Sub-pixel residual head**: information is written on the 64×64 lattice
+        and placed into 128×128 via PixelShuffle(2), aligning with RevealNet's PixelUnshuffle(2).
+    """
     def __init__(
         self,
-        mid_channels=104,
+        mid_channels=96,
         out_channels=3,
         patch_size=4,
-        num_groups=2,
-        inner_layers=3,
-        win=4,                 # IMPORTANT for 32x32 token grid (128/4=32)
-        num_heads=8,
-        mlp_ratio=4.5,
-        drop=0.018,
-        attn_drop=0.035,
-        drop_path=0.055,
-        use_film=False,
+        num_groups=5,
+        inner_layers=2,
+        win=8,
+        num_heads=6,
+        mlp_ratio=4.0,
+        drop=0.0,
+        attn_drop=0.0,
+        drop_path=0.05,
+        use_film=True,
         pad=0,
         res_scale=0.25,
-        secret_inject_gain=0.6,   # helps 64x64 payload
-        no_clamp_train=True,      # clamp only in eval/logging
     ):
         super().__init__()
-        self.pad = int(pad)
-        self.use_film = bool(use_film)
+        self.pad = pad
+        self.patch_size = patch_size
+        self.use_film = use_film
         self.res_scale = float(res_scale)
-        self.secret_inject_gain = float(secret_inject_gain)
-        self.no_clamp_train = bool(no_clamp_train)
 
-        # shallow encoders (128 space)
-        self.shallow_cover = nn.Sequential(
-            nn.ReflectionPad2d(self.pad) if self.pad > 0 else nn.Identity(),
+        # shallow encoders
+        self.shallow_cover  = nn.Sequential(
+            nn.ReflectionPad2d(pad) if pad > 0 else nn.Identity(),
             nn.Conv2d(3, mid_channels, 3, padding=1),
             nn.GELU()
         )
-        self.shallow_secret_128 = nn.Sequential(
-            nn.ReflectionPad2d(self.pad) if self.pad > 0 else nn.Identity(),
+        self.shallow_secret = nn.Sequential(
+            nn.ReflectionPad2d(pad) if pad > 0 else nn.Identity(),
             nn.Conv2d(3, mid_channels // 2, 3, padding=1), nn.GELU(),
             nn.Conv2d(mid_channels // 2, mid_channels, 3, padding=1), nn.GELU(),
         )
 
-        self.film = FiLM(mid_channels) if self.use_film else None
+        self.film = FiLM(mid_channels) if use_film else None
+        # If not using FiLM, keep a simple gate so secret can't be ignored
         self.gate = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(mid_channels, mid_channels, 1),
-            nn.Sigmoid()
-        ) if (not self.use_film) else None
+            nn.AdaptiveAvgPool2d(1), nn.Conv2d(mid_channels, mid_channels, 1), nn.Sigmoid()
+        ) if not use_film else None
 
-        # tokenize at 128 with patch_size=4 => token grid 32x32
+        # tokenize fused features
         self.patch_embed = PatchEmbedding(mid_channels, mid_channels, patch_size=patch_size)
+
+        # RSTB stack
         self.transformer = nn.ModuleList([
             RSTB(
                 embed_dim=mid_channels,
@@ -312,75 +339,72 @@ class SwinHidingNet_64_64(nn.Module):
                 attn_drop=attn_drop,
                 drop_path=drop_path
             )
-            for _ in range(int(num_groups))
+            for _ in range(num_groups)
         ])
+
         self.norm = nn.LayerNorm(mid_channels)
         self.patch_unembed = PatchUnembedding()
 
-        # fuse deep+shallow
+        # fusion (deep + shallow)
         self.fusion = nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1)
 
-        # secret encoder in 64 space (direct payload injection)
-        self.secret64_enc = nn.Sequential(
-            nn.Conv2d(3, mid_channels // 2, 3, padding=1), nn.GELU(),
-            nn.Conv2d(mid_channels // 2, mid_channels, 3, padding=1), nn.GELU(),
-        )
-
-        # write residual on 64×64 lattice then PixelShuffle -> 128×128
+        # --- Sub-pixel residual head (writes on 64×64, then PixelShuffle → 128×128) ---
         self.res_head64 = nn.Sequential(
             nn.Conv2d(mid_channels, mid_channels, 3, padding=1), nn.GELU(),
-            nn.Conv2d(mid_channels, out_channels * 4, 3, padding=1)  # 3*4=12
+            nn.Conv2d(mid_channels, 12, 3, padding=1)  # 3 colors × 4 subpixels
         )
-        self.ps = nn.PixelShuffle(2)
+        self.ps = nn.PixelShuffle(2)  # (B,12,64,64) -> (B,3,128,128)
 
     def forward(self, cover_128, secret_64):
-        """
-        cover_128: (B,3,128,128) in [-1,1]
-        secret_64: (B,3, 64, 64) in [-1,1]
-        """
-        assert cover_128.shape[1:] == (3, 128, 128), f"cover expected (B,3,128,128) got {cover_128.shape}"
-        assert secret_64.shape[1:] == (3, 64, 64), f"secret expected (B,3,64,64) got {secret_64.shape}"
+        # upsample secret to 128 for shallow fusion ONLY (not for writing bandwidth)
+        secret_128 = F.interpolate(secret_64, size=(cover_128.shape[2], cover_128.shape[3]),
+                                   mode='bilinear', align_corners=False)
 
-        # upsample secret for full-res conditioning ONLY
-        secret_128 = F.interpolate(secret_64, size=(128, 128), mode="bilinear", align_corners=False)
+        # shallow features
+        fC = self.shallow_cover(cover_128)     # (B, mid, H+2p, W+2p) if pad>0 else (B, mid, H, W)
+        fS = self.shallow_secret(secret_128)   # same spatial size as fC
 
-        fC = self.shallow_cover(cover_128)
-        fS = self.shallow_secret_128(secret_128)
-
+        # fuse shallow
         if self.use_film:
             fused_shallow = self.film(fC, fS)
         else:
-            fused_shallow = fC + self.gate(fS) * fS
+            g = self.gate(fS)
+            fused_shallow = fC + g * fS
 
-        tokens, Ht, Wt = self.patch_embed(fused_shallow)  # token grid (32,32) if pad=0
+        # tokens
+        tokens, Ht, Wt = self.patch_embed(fused_shallow)  # (B, N, mid)
 
+        # Swin groups
         for grp in self.transformer:
             tokens, Ht, Wt = grp(tokens, Ht, Wt)
 
         tokens = self.norm(tokens)
-        deep_feat = self.patch_unembed(tokens, Ht, Wt)
+        deep_feat = self.patch_unembed(tokens, Ht, Wt)  # (B, mid, H+2p, W+2p)
 
+        # resize safety (should match already)
         if deep_feat.shape[2:] != fused_shallow.shape[2:]:
-            deep_feat = F.interpolate(deep_feat, size=fused_shallow.shape[2:], mode="bilinear", align_corners=False)
+            deep_feat = F.interpolate(deep_feat, size=fused_shallow.shape[2:], mode='bilinear', align_corners=False)
 
-        fused = self.fusion(torch.cat([fused_shallow, deep_feat], dim=1))  # (B,mid,128,128)
+        # fuse deep + shallow
+        fused = torch.cat([fused_shallow, deep_feat], dim=1)  # (B, 2*mid, H, W)
+        fused = self.fusion(fused)                            # (B, mid, H, W)
 
-        # writer lattice @64
-        fused_64 = F.avg_pool2d(fused, 2)  # (B,mid,64,64)
+        # # --- Sub-pixel residual placement ---
+        # fused_64 = F.avg_pool2d(fused, 2)                       # (B, mid, 64, 64)
+        # residual_64x4 = torch.tanh(self.res_head64(fused_64))   # (B, 12, 64, 64)
+        # residual_128 = self.ps(residual_64x4) * self.res_scale  # (B, 3, 128, 128)
 
-        # direct secret injection @64 (helps 64 payload not get "ignored")
-        s64 = self.secret64_enc(secret_64)
-        fused_64 = fused_64 + self.secret_inject_gain * s64
+        # --- Sub-pixel residual placement ---
+        fused_64 = F.avg_pool2d(fused, 2)  # (B, mid, 64, 64)
+        residual_64x4 = self.res_head64(fused_64)  # (B, 12, 64, 64)
+        residual_64x4 = torch.tanh(residual_64x4)  # bound residual only
+        residual_128 = self.ps(residual_64x4) * self.res_scale  # (B, 3, 128, 128)
 
-        residual_64x4 = torch.tanh(self.res_head64(fused_64))       # (B,12,64,64)
-        residual_128 = self.ps(residual_64x4) * self.res_scale      # (B,3,128,128)
+        # Keep container in [-1,1] without saturating the cover pathway
+        out = (cover_128 + residual_128).clamp(-1.0, 1.0)
+        # out = (cover_128 + residual_128).clamp(0.0, 1.0)
 
-        out = cover_128 + residual_128
-
-        # avoid clamp during training for better gradients / less saturation
-        if (not self.training) or (not self.no_clamp_train):
-            out = out.clamp(-1.0, 1.0)
-
+        # crop away pad (if any)
         if self.pad > 0:
             out = out[:, :, self.pad:-self.pad, self.pad:-self.pad]
         return out

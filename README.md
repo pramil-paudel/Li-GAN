@@ -22,7 +22,7 @@ This creates a new class of **PSF-driven stego communication**, providing:
 
 The framework operates in **two main phases**:
 
-### 1️⃣ Stego Phase (Lensless Encoding)
+### 1️⃣ Stego Phase (Lensless Encoding) : 64*64 Secret Image
 - **Inputs:**  
   - Cover image `C` (128×128)  
   - Secret image `S` (64×64)

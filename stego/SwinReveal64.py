@@ -212,7 +212,7 @@ class PatchUnembed(nn.Module):
         return x
 
 # --------------------- RevealNetTesting (colour fix) ---------------------
-class RevealNetTesting(nn.Module):
+class RevealNet64(nn.Module):
     def __init__(self,
                  out_ch=3,
                  embed_dim=96,

@@ -7,4 +7,4 @@
 #SBATCH --time=48:00:00
 #SBATCH -J LIGANS_Testing
 #SBATCH -o slurm-%j.out
-python3 main_testing.py
+python3 main_64.py
