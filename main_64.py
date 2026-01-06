@@ -112,8 +112,8 @@ if __name__ == '__main__':
         drop_path=0.055,
         use_film=False,
         pad=0,
-        res_scale=0.18,
-        secret_inject_gain=0.65,
+        res_scale=0.15,
+        secret_inject_gain=0.55,
         no_clamp_train=True,
     ).to(device)
 
@@ -123,11 +123,10 @@ if __name__ == '__main__':
         num_heads=8,
         window_size=8,
         scale_unshuffle=2.0,
-        scale_hpf=0.9,
-        bypass_gain=0.7,
-        pre_tanh_clip=3.0
+        scale_hpf=0.8,
+        bypass_gain=0.6,
+        pre_tanh_clip=2.5
     ).to(device)
-
     # (GAN) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
