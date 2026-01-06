@@ -200,7 +200,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7(lensless).to(device)
 
     # 8) Secret fidelity
-    loss_R = loss_R_better(rev_secret, lensless, container, w_neg=0.2)
+    loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
 
     return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
 
