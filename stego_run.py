@@ -2,6 +2,7 @@
 # Stego (H/R) data pipeline, plotting, forward, and train/eval loops.
 
 import os
+
 import matplotlib
 import numpy as np
 import torch
@@ -10,17 +11,13 @@ from torch.utils.data import Sampler, Subset
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from image_combiner import embed_lsb_2bits_batch
 from stego.Stego_Utlis import compute_metrics
 from stego.custom_loss import CombinedLossNew, loss_R_simple_two
-# import lensless.lenslessConverter as lenslessConverter
-import lensless.lenslessConverterTwo as lenslessConverter
+import lensless.lenslessConverter as lenslessConverter
 from torchvision import datasets
 from torchvision import transforms as tvT
 from torchvision.transforms import InterpolationMode
 from torch.utils.data import DataLoader
-
-
 # -------------------------- small utils --------------------------
 secret_scene_processing_size = (128, 128)
 
@@ -196,9 +193,9 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
         rev_secret = rev_secret[0]
 
     # 7) Partial reconstruction received image from the network
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
+    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7(rev_secret).to(device)
     # 8) Reconstruction to create ground truth of the lensless image
-    rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
+    rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7(lensless).to(device)
 
     # 8) Secret fidelity
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
