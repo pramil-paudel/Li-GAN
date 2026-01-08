@@ -104,7 +104,7 @@ if __name__ == '__main__':
         patch_size=4,
         num_groups=2,
         inner_layers=3,
-        win=8,
+        win=4,
         num_heads=8,
         mlp_ratio=4.5,
         drop=0.018,
@@ -113,7 +113,7 @@ if __name__ == '__main__':
         use_film=False,
         pad=0,
         res_scale=0.15,
-        secret_inject_gain=0.55,
+        secret_inject_gain=0.45,
         no_clamp_train=True,
     ).to(device)
 
