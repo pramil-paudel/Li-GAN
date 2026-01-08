@@ -631,7 +631,7 @@ def build_gan(device, opt):
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 128, 128, device=device))
 
-    D = PatchDiscriminator64(in_ch=3, base=64).to(device)  # still OK if fully-conv
+    D = PatchDiscriminator64(in_ch=3, base=64).to(device)
     with torch.no_grad():
         _ = D(torch.zeros(1, 3, 128, 128, device=device))
 

@@ -179,7 +179,6 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     with torch.no_grad():
         lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
 
-    lensless = secrets
     # 3) Diagnostic LSB embedding (not used directly in forward pass)
     # int_cont = embed_lsb_2bits_batch(covers, lensless)
     int_cont = covers
