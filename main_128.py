@@ -51,8 +51,8 @@ def build_args():
 # -------------------------- env --------------------------
 def get_device_and_root():
     if torch.cuda.is_available():
-        # return torch.device("cuda:0"), "/scratch/p522p287/DATA/coco2017/", 32
-        return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
+        return torch.device("cuda:0"), "/scratch/p522p287/DATA/coco2017/", 4
+        # return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
         # return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
     # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
     # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
@@ -65,7 +65,7 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = True
+    train_gan_only = False
     opt = build_args()
 
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
