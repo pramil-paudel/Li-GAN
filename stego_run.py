@@ -2,6 +2,7 @@
 # Stego (H/R) data pipeline, plotting, forward, and train/eval loops.
 
 import os
+
 import matplotlib
 import numpy as np
 import torch
@@ -10,17 +11,13 @@ from torch.utils.data import Sampler, Subset
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from image_combiner import embed_lsb_2bits_batch
 from stego.Stego_Utlis import compute_metrics
 from stego.custom_loss import CombinedLossNew, loss_R_simple_two
-# import lensless.lenslessConverter as lenslessConverter
 import lensless.lenslessConverterTwo as lenslessConverter
 from torchvision import datasets
 from torchvision import transforms as tvT
 from torchvision.transforms import InterpolationMode
 from torch.utils.data import DataLoader
-
-
 # -------------------------- small utils --------------------------
 secret_scene_processing_size = (128, 128)
 
@@ -173,10 +170,12 @@ def _resize_antialiased(x, size=(64, 64)):
 
 
 def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
+    # Comment out 2, 7 and 8 for normal image testing
+
     # 1) Resize secret to 64×64
     secrets = _resize_antialiased(secrets, size=secret_scene_processing_size)
 
-    # 2) Convert secret into lensless domain (no gradient propagation)
+    # # 2) Convert secret into lensless domain (no gradient propagation)
     with torch.no_grad():
         lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
 
