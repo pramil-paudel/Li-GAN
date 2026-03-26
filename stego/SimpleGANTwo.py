@@ -151,12 +151,14 @@ class ConditionalGenerator(nn.Module):
         self.u1 = UpBlock(b,   b*2, b)      # skip=e1 (b*2)
         self.u0 = UpBlock(b,   b,   b)      # skip=stem (b)
 
-        # output — tanh, pure generation (no residual, no blend gate)
+        # output head — no tanh, predicts residual delta
         self.head = nn.Sequential(
             ConvGN(b, b//2, 3, 1, 1),
-            nn.Conv2d(b//2, 3, 1),
-            nn.Tanh()
+            nn.Conv2d(b//2, 3, 1)
         )
+        # initialise head to near-zero so output ≈ x_in at epoch 0
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
 
         self._init_weights()
 
@@ -175,7 +177,8 @@ class ConditionalGenerator(nn.Module):
         z  = self.u1(z,  e1)   # (B, b,    64,  64) -> upsample to 128
         z  = self.u0(z,  s)    # (B, b,   128, 128)
 
-        return self.head(z)
+        delta = self.head(z)
+        return (x_in + delta).clamp(-1.0, 1.0)
 
     def _init_weights(self):
         for m in self.modules():
