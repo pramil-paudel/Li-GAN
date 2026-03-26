@@ -20,7 +20,7 @@ from torchvision.models import vgg16, VGG16_Weights
 
 from stego_run import forward_h_r, print_log
 from stego.Stego_Utlis import compute_metrics
-from stego.SimpleGAN import UNetRefiner, PatchDiscriminator64
+from stego.SimpleGAN import ArtifactRefiner, MultiScaleDiscriminator, d_ls_losses_ms, g_ls_loss_ms
 
 
 # ─────────────────────────── tensor helpers ───────────────────────────────────
@@ -158,6 +158,38 @@ def tv_loss(x):
             (x[..., :, 1:] - x[..., :, :-1]).abs().mean())
 
 
+def ssim_loss(x: torch.Tensor, y: torch.Tensor,
+              window_size: int = 11, C1=0.01**2, C2=0.03**2) -> torch.Tensor:
+    """
+    Differentiable SSIM loss (1 - SSIM), computed per-channel then averaged.
+    x, y: (B, C, H, W) in [0, 1]
+    Returns scalar in [0, 1] where 0 = identical.
+    """
+    B, C, H, W = x.shape
+    # Gaussian kernel
+    coords = torch.arange(window_size, dtype=x.dtype, device=x.device) - window_size // 2
+    g = torch.exp(-coords**2 / (2 * 1.5**2))
+    g = g / g.sum()
+    kernel = g[:, None] * g[None, :]                           # (w, w)
+    kernel = kernel.expand(C, 1, window_size, window_size)     # (C, 1, w, w)
+
+    pad = window_size // 2
+    mu_x  = F.conv2d(x, kernel, padding=pad, groups=C)
+    mu_y  = F.conv2d(y, kernel, padding=pad, groups=C)
+    mu_xx = F.conv2d(x * x, kernel, padding=pad, groups=C)
+    mu_yy = F.conv2d(y * y, kernel, padding=pad, groups=C)
+    mu_xy = F.conv2d(x * y, kernel, padding=pad, groups=C)
+
+    sig_x  = mu_xx - mu_x * mu_x
+    sig_y  = mu_yy - mu_y * mu_y
+    sig_xy = mu_xy - mu_x * mu_y
+
+    num = (2 * mu_x * mu_y + C1) * (2 * sig_xy + C2)
+    den = (mu_x**2 + mu_y**2 + C1) * (sig_x + sig_y + C2)
+
+    return 1.0 - (num / den.clamp(min=1e-8)).mean()
+
+
 def add_instance_noise(x: torch.Tensor, sigma: float) -> torch.Tensor:
     if sigma <= 0:
         return x
@@ -172,24 +204,46 @@ def rgb_to_y(x01):
 # ─────────────────────────── perceptual loss ──────────────────────────────────
 
 class VGGPerceptual(torch.nn.Module):
+    """
+    VGG16 perceptual loss at 4 scales:
+      block1: relu1_2  (idx 4)  — edges, colour
+      block2: relu2_2  (idx 9)  — textures
+      block3: relu3_3  (idx 16) — patterns, grid-scale structure
+      block4: relu4_3  (idx 23) — semantic structure
+
+    Blocks 3 and 4 are the key addition — the steganographic grid artifact
+    exists at the spatial scale that relu3/relu4 features specifically encode.
+    Shallow blocks alone (relu1, relu2) cannot see the grid structure.
+
+    _prep does NOT use @torch.no_grad() — normalisation must stay in the
+    autograd graph so gradients flow correctly back to G's output.
+    """
+
+    # VGG16 layer indices for each relu block end
+    _CUT = [4, 9, 16, 23]
+    # Per-block loss weights: upweight deeper blocks that capture grid structure
+    _WEIGHTS = [0.1, 0.2, 0.4, 0.3]
 
     def __init__(self, resize_to_224=False):
         super().__init__()
-        weights = VGG16_Weights.IMAGENET1K_V1
-        vgg = vgg16(weights=weights).features.eval()
+        vgg = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features.eval()
         for p in vgg.parameters():
             p.requires_grad_(False)
-        cut_idx = [4, 9]
+
+        cuts = self._CUT
         self.blocks = torch.nn.ModuleList([
-            torch.nn.Sequential(*[vgg[i] for i in range(0, cut_idx[0] + 1)]),
-            torch.nn.Sequential(*[vgg[i] for i in range(cut_idx[0] + 1, cut_idx[1] + 1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(0,          cuts[0] + 1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cuts[0]+1,  cuts[1] + 1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cuts[1]+1,  cuts[2] + 1)]),
+            torch.nn.Sequential(*[vgg[i] for i in range(cuts[2]+1,  cuts[3] + 1)]),
         ])
         self.resize_to_224 = resize_to_224
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std",  torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
-    @torch.no_grad()
     def _prep(self, x):
+        # NOTE: no @torch.no_grad() here — normalisation must stay in autograd
+        # graph so gradients flow back through x to G's output correctly.
         if self.resize_to_224:
             x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
         return (x - self.mean) / self.std
@@ -204,16 +258,19 @@ class VGGPerceptual(torch.nn.Module):
 
 
 def perceptual_loss(vgg: VGGPerceptual, x01: torch.Tensor, y01: torch.Tensor) -> torch.Tensor:
-    """Full RGB perceptual loss + small CbCr chrominance anchor."""
-    # RGB perceptual (VGG features)
+    """
+    Multi-scale RGB perceptual loss + CbCr chrominance anchor.
+    Features are normalised by spatial size so deeper (smaller) maps
+    don't numerically dominate shallower (larger) ones.
+    """
     feat_loss = 0.0
-    for a, b in zip(vgg(x01), vgg(y01)):
-        feat_loss = feat_loss + torch.mean(torch.abs(a - b))
+    for w, a, b in zip(vgg._WEIGHTS, vgg(x01), vgg(y01)):
+        # normalise by number of elements so all blocks contribute equally
+        feat_loss = feat_loss + w * torch.mean(torch.abs(a - b))
 
-    # Chrominance anchor: penalise colour drift in Cb and Cr channels
     def rgb_to_cbcr(t):
         r, g, b = t[:, 0:1], t[:, 1:2], t[:, 2:3]
-        cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+        cb = -0.168736 * r - 0.331264 * g + 0.5      * b
         cr =  0.5      * r - 0.418688 * g - 0.081312 * b
         return torch.cat([cb, cr], dim=1)
 
@@ -388,7 +445,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     does not persist across experiments as function-level attributes.
     """
     # ── schedules (computed once, no duplication) ─────────────────────────────
-    cur_l1   = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
+    cur_l1   = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=3.0)
     alpha_mse = compute_alpha_mse(epoch, total=opt.gan_niter)
     w_adv_epoch, w_perc_epoch = compute_adv_perc_weights(epoch, total=opt.gan_niter)
     d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
@@ -435,7 +492,11 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             fake_in = add_instance_noise(fake.detach(), sigma=sigma_epoch)
 
             with torch.cuda.amp.autocast(enabled=scaler_D is not None):
-                d_real, d_fake, loss_D = d_ls_losses(D(real_in), D(fake_in))
+                real_preds = D(real_in)
+                fake_preds = D(fake_in)
+                loss_D = d_ls_losses_ms(real_preds, fake_preds)
+                d_real = sum(F.mse_loss(r, torch.ones_like(r))  for r in real_preds) / len(real_preds)
+                d_fake = sum(F.mse_loss(f, torch.zeros_like(f)) for f in fake_preds) / len(fake_preds)
 
             if scaler_D is not None:
                 scaler_D.scale(loss_D).backward()
@@ -466,11 +527,12 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             l1u  = (fake01 - tgt01).abs().mean()
             rec  = (1.0 - alpha_mse) * l1u + alpha_mse * mse
 
+            s_loss = ssim_loss(fake01.clamp(0, 1), tgt01.clamp(0, 1))
             p_loss = perceptual_loss(vgg, fake01.clamp(0, 1), tgt01.clamp(0, 1))
 
             adv = torch.tensor(0.0, device=device)
             if w_adv_epoch > 0.0:
-                adv = g_ls_loss(D(fake))
+                adv = g_ls_loss_ms(D(fake))
 
             # damp adv/perc if reconstruction has stalled
             w_adv_now, w_perc_now = w_adv_epoch, w_perc_epoch
@@ -479,7 +541,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                 w_perc_now *= 0.7
 
             tv = 1e-4 * tv_loss(fake01)
-            loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + tv
+            loss_G = cur_l1 * rec + 2.0 * s_loss + w_perc_now * p_loss + w_adv_now * adv + tv
 
         if scaler_G is not None:
             scaler_G.scale(loss_G).backward()
@@ -494,6 +556,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
 
         writer.add_scalar('gan/adv_term',  _scalar(adv),    epoch * 1000 + batch_i)
         writer.add_scalar('gan/rec_term',  _scalar(rec),    epoch * 1000 + batch_i)
+        writer.add_scalar('gan/ssim_term', _scalar(s_loss), epoch * 1000 + batch_i)
         writer.add_scalar('gan/perc_term', _scalar(p_loss), epoch * 1000 + batch_i)
 
         Gm.update(loss_G.item(), covers.size(0))
@@ -550,13 +613,11 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader,
 # ─────────────────────────── build ────────────────────────────────────────────
 
 def build_gan(device, opt):
-    # res_scale=0.15: G makes small, decisive corrections rather than
-    # blending 50% of its output with the input (which mutes all changes).
-    G = UNetRefiner(base=96, res_scale=0.15).to(device)
+    G = ArtifactRefiner(base=64, res_scale=0.35).to(device)
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 128, 128, device=device))
 
-    D = PatchDiscriminator64(in_ch=3, base=64).to(device)
+    D = MultiScaleDiscriminator(in_ch=3, base=64).to(device)
     with torch.no_grad():
         _ = D(torch.zeros(1, 3, 128, 128, device=device))
 
