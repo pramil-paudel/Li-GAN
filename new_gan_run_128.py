@@ -468,12 +468,11 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         "adv":    adv_sum  / max(1, n_adv),
         "fm":     fm_sum   / max(1, n_fm),
         "perc":   perc_sum / max(1, n_perc),
-        "rec":    rec_sum  / max(1, n_rec),
+        "rec":    0.0,
         "d_real": dreal_sum / max(1, n_dreal),
         "d_fake": dfake_sum / max(1, n_dfake),
         "w_adv":  w_adv_epoch,
-        # kept for GanHistory compat
-        "l1_lambda": W_REC,
+        "l1_lambda": W_PERC,
         "w_perc":    W_PERC,
     }
 
