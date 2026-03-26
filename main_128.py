@@ -13,7 +13,7 @@ from torch.optim.lr_scheduler import LambdaLR
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 # from gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
-from new_gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
+from new_gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training, VGGPerceptual, PlateauGuard
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
 from stego.SwinReveal128 import RevealNet128
 from stego_run import (
@@ -208,6 +208,8 @@ if __name__ == '__main__':
         G, D, optG, optD = build_gan(device, opt)
         schedG = LambdaLR(optG, lr_lambda=g_sched)
         schedD = LambdaLR(optD, lr_lambda=d_sched)
+        vgg = VGGPerceptual(resize_to_224=True).to(device).eval()
+        plateau_guard = PlateauGuard(patience=8, eps=2e-4)
         for ge in range(opt.gan_niter):
             stats = gan_train_epoch(
                 ge,
@@ -216,6 +218,8 @@ if __name__ == '__main__':
                 Hnet=Hnet, Rnet=Rnet,
                 G=G, D=D, optG=optG, optD=optD,
                 device=device, opt=opt, logPath=logPath, writer=writer,
+                vgg=vgg,
+                plateau_guard=plateau_guard,
             )
             history.append(stats)
 
