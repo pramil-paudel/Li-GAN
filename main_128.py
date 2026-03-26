@@ -210,6 +210,8 @@ if __name__ == '__main__':
         schedD = LambdaLR(optD, lr_lambda=d_sched)
         vgg = VGGPerceptual(resize_to_224=True).to(device).eval()
         plateau_guard = PlateauGuard(patience=8, eps=2e-4)
+        scaler_G = torch.cuda.amp.GradScaler() if device.type == 'cuda' else None
+        scaler_D = torch.cuda.amp.GradScaler() if device.type == 'cuda' else None
         for ge in range(opt.gan_niter):
             stats = gan_train_epoch(
                 ge,
@@ -220,6 +222,8 @@ if __name__ == '__main__':
                 device=device, opt=opt, logPath=logPath, writer=writer,
                 vgg=vgg,
                 plateau_guard=plateau_guard,
+                scaler_G=scaler_G,
+                scaler_D=scaler_D,
             )
             history.append(stats)
 
