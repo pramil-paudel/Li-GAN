@@ -1,13 +1,14 @@
 # SimpleGAN.py
-# Architecture designed specifically for steganographic artifact removal.
-# Task: rev_partial (128x128, grid artifact + colour shift) -> clean secret image
+# Conditional image generation from rev_partial.
+# Goal: photorealistic output, not pixel-accurate reconstruction.
 #
-# Key design decisions vs original UNetRefiner:
-#   1. Artifact suppression stem before encoder (targets periodic grid pattern)
-#   2. Attention-gated skip connections (decoder controls how much artifact leaks back)
-#   3. CBAM attention at bottleneck (spatial attention localises the grid)
-#   4. Multi-scale discriminator (two heads: 128x128 and 64x64 downsampled)
-#      for more localised gradient signal on the artifact pattern
+# Design principles:
+#   Generator — weak encoder extracts semantic content, strong free decoder
+#               generates photorealistic images. No skip connections so the
+#               decoder cannot copy artifact-contaminated encoder features.
+#               Style injection from bottleneck at every decoder level.
+#   Discriminator — strong multi-scale PatchGAN with feature matching.
+#               D is the teacher in this setup, not a side signal.
 
 import torch
 import torch.nn as nn
@@ -26,234 +27,164 @@ class ConvGN(nn.Module):
         super().__init__()
         self.conv = nn.Conv2d(in_ch, out_ch, k, s, p, bias=False)
         self.norm = gn(out_ch)
-        self.act  = nn.LeakyReLU(0.1, inplace=True) if act else nn.Identity()
+        self.act  = nn.LeakyReLU(0.2, inplace=True) if act else nn.Identity()
 
     def forward(self, x):
         return self.act(self.norm(self.conv(x)))
 
 
-class DepthwiseSep(nn.Module):
-    """Depthwise separable conv — efficient for high-frequency pattern suppression."""
-    def __init__(self, ch, dil=1):
-        super().__init__()
-        self.dw = nn.Conv2d(ch, ch, 3, 1, dil, dilation=dil, groups=ch, bias=False)
-        self.pw = nn.Conv2d(ch, ch, 1, bias=False)
-        self.norm = gn(ch)
-        self.act  = nn.LeakyReLU(0.1, inplace=True)
-
-    def forward(self, x):
-        return self.act(self.norm(self.pw(self.dw(x))))
-
-
 class ResBlock(nn.Module):
     def __init__(self, ch, dil=1):
         super().__init__()
-        self.c1 = ConvGN(ch, ch, k=3, s=1, p=dil)
+        self.c1  = ConvGN(ch, ch, k=3, s=1, p=dil)
         self.c1.conv.dilation = (dil, dil)
-        self.c2 = nn.Sequential(
+        self.c2  = nn.Sequential(
             nn.Conv2d(ch, ch, 3, 1, dil, dilation=dil, bias=False),
             gn(ch)
         )
-        self.act = nn.LeakyReLU(0.1, inplace=True)
+        self.act = nn.LeakyReLU(0.2, inplace=True)
 
     def forward(self, x):
         return self.act(x + self.c2(self.c1(x)))
 
 
-# ─────────────────────────── attention modules ────────────────────────────────
+# ─────────────────────────── style injection ──────────────────────────────────
 
-class ChannelAttn(nn.Module):
-    """Squeeze-and-excitation channel attention."""
-    def __init__(self, ch, r=8):
+class StyleInject(nn.Module):
+    """
+    Injects style (scale + shift) from bottleneck into decoder feature maps.
+    Replaces GroupNorm with learned affine transform conditioned on style vector.
+    Allows bottleneck to globally control character of each decoder level —
+    key for coherent generation without skip connections.
+    """
+    def __init__(self, style_dim, ch):
         super().__init__()
-        mid = max(4, ch // r)
-        self.fc = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(ch, mid, 1), nn.ReLU(inplace=True),
-            nn.Conv2d(mid, ch, 1), nn.Sigmoid()
+        self.norm  = nn.InstanceNorm2d(ch, affine=False)
+        self.scale = nn.Linear(style_dim, ch)
+        self.shift = nn.Linear(style_dim, ch)
+        nn.init.ones_(self.scale.weight);  nn.init.zeros_(self.scale.bias)
+        nn.init.zeros_(self.shift.weight); nn.init.zeros_(self.shift.bias)
+
+    def forward(self, x, style):
+        s = self.scale(style).view(-1, x.size(1), 1, 1)
+        b = self.shift(style).view(-1, x.size(1), 1, 1)
+        return self.norm(x) * (1 + s) + b
+
+
+class StyledResBlock(nn.Module):
+    """ResBlock with style injection — decoder building block."""
+    def __init__(self, ch, style_dim):
+        super().__init__()
+        self.c1   = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
+        self.s1   = StyleInject(style_dim, ch)
+        self.act1 = nn.LeakyReLU(0.2, inplace=True)
+        self.c2   = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
+        self.s2   = StyleInject(style_dim, ch)
+        self.act2 = nn.LeakyReLU(0.2, inplace=True)
+
+    def forward(self, x, style):
+        y = self.act1(self.s1(self.c1(x), style))
+        y = self.s2(self.c2(y), style)
+        return self.act2(x + y)
+
+
+# ─────────────────────────── encoder ──────────────────────────────────────────
+
+class SemanticEncoder(nn.Module):
+    """
+    Weak encoder — extracts semantic content from rev_partial.
+    Deliberately bottlenecked to discard artifact details.
+    Output is a style vector (semantic embedding) + spatial seed.
+    """
+    def __init__(self, base=64, style_dim=512):
+        super().__init__()
+        b = base
+        self.enc = nn.Sequential(
+            ConvGN(3,   b,   k=7, s=1, p=3),    # 128x128
+            ConvGN(b,   b*2, k=4, s=2, p=1),    # 64x64
+            ResBlock(b*2),
+            ConvGN(b*2, b*4, k=4, s=2, p=1),    # 32x32
+            ResBlock(b*4),
+            ConvGN(b*4, b*8, k=4, s=2, p=1),    # 16x16
+            ResBlock(b*8),
+            ConvGN(b*8, b*8, k=4, s=2, p=1),    # 8x8
+            ResBlock(b*8),
+            ConvGN(b*8, b*8, k=4, s=2, p=1),    # 4x4
+        )
+        self.pool     = nn.AdaptiveAvgPool2d(1)
+        self.to_style = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(b*8, style_dim),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Linear(style_dim, style_dim),
         )
 
     def forward(self, x):
-        return x * self.fc(x)
+        feat  = self.enc(x)                      # (B, b*8, 4, 4)
+        style = self.to_style(self.pool(feat))   # (B, style_dim)
+        return style, feat
 
 
-class SpatialAttn(nn.Module):
-    """Spatial attention — learns where the artifact is located."""
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv2d(2, 1, kernel_size=7, padding=3, bias=False)
-        self.sig  = nn.Sigmoid()
+# ─────────────────────────── decoder ──────────────────────────────────────────
 
-    def forward(self, x):
-        avg = x.mean(dim=1, keepdim=True)
-        mx  = x.max(dim=1, keepdim=True).values
-        m   = self.sig(self.conv(torch.cat([avg, mx], dim=1)))
-        return x * m
-
-
-class CBAM(nn.Module):
-    """Channel + Spatial attention (Woo et al. 2018)."""
-    def __init__(self, ch, r=8):
-        super().__init__()
-        self.ca = ChannelAttn(ch, r)
-        self.sa = SpatialAttn()
-
-    def forward(self, x):
-        return self.sa(self.ca(x))
-
-
-# ─────────────────────────── attention-gated skip ─────────────────────────────
-
-class AttnGate(nn.Module):
+class GenerativeDecoder(nn.Module):
     """
-    Attention gate on skip connection (Oktay et al. 2018).
-    Decoder signal (g) gates the encoder skip (x).
-    f_g: channels of decoder feature after upsampling (out_ch of Up block)
-    f_x: channels of encoder skip
+    Strong free decoder with style injection at every level.
+    No skip connections — generates from bottleneck freely.
+    4x4 -> 8 -> 16 -> 32 -> 64 -> 128
     """
-    def __init__(self, f_g, f_x):
+    def __init__(self, base=64, style_dim=512):
         super().__init__()
-        f_int = max(f_x // 2, 16)
-        self.Wg  = nn.Sequential(nn.Conv2d(f_g, f_int, 1, bias=False), gn(f_int))
-        self.Wx  = nn.Sequential(nn.Conv2d(f_x, f_int, 1, bias=False), gn(f_int))
-        self.psi = nn.Sequential(
-            nn.Conv2d(f_int, 1, 1, bias=False),
-            gn(1),
-            nn.Sigmoid()
-        )
-        self.act = nn.ReLU(inplace=True)
-
-    def forward(self, g, x):
-        # g: decoder feature (already upsampled to skip spatial size)
-        # x: encoder skip
-        if g.shape[2:] != x.shape[2:]:
-            g = F.interpolate(g, size=x.shape[2:], mode='bilinear', align_corners=False)
-        attn = self.psi(self.act(self.Wg(g) + self.Wx(x)))
-        return x * attn
-
-
-# ─────────────────────────── encoder / decoder blocks ─────────────────────────
-
-class Down(nn.Module):
-    def __init__(self, in_ch, out_ch):
-        super().__init__()
-        self.ds = ConvGN(in_ch, out_ch, k=3, s=2, p=1)
-        self.rb = ResBlock(out_ch)
-
-    def forward(self, x):
-        return self.rb(self.ds(x))
-
-
-class Up(nn.Module):
-    def __init__(self, in_ch, skip_ch, out_ch):
-        super().__init__()
-        self.up   = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode='nearest'),
-            ConvGN(in_ch, out_ch, 3, 1, 1)
-        )
-        # f_g=out_ch because gate receives x AFTER upsampling conv
-        self.gate = AttnGate(f_g=out_ch, f_x=skip_ch)
-        self.proj = nn.Conv2d(skip_ch, out_ch, 1, bias=False)
-        self.norm = gn(out_ch)
-        self.fuse = ConvGN(out_ch * 2, out_ch, 3, 1, 1)
-        self.rb   = ResBlock(out_ch)
-
-    def forward(self, x, skip):
-        x    = self.up(x)                      # in_ch -> out_ch, spatial x2
-        if x.shape[2:] != skip.shape[2:]:
-            x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
-        skip = self.gate(x, skip)              # g=x (out_ch), x=skip (skip_ch)
-        skip = self.norm(self.proj(skip))      # skip_ch -> out_ch
-        x    = self.fuse(torch.cat([x, skip], dim=1))
-        return self.rb(x)
-
-
-# ─────────────────────────── Generator: ArtifactRefiner ───────────────────────
-
-class ArtifactRefiner(nn.Module):
-    """
-    Steganographic artifact removal network for 128x128 images.
-
-    Architecture:
-      1. Artifact suppression stem — depthwise separable convs with varying
-         dilation (1, 2, 4) to suppress periodic grid patterns before they
-         enter skip connections
-      2. UNet encoder/decoder with attention-gated skips — decoder controls
-         how much of each encoder feature passes through, preventing artifact
-         re-injection via skips
-      3. CBAM bottleneck — spatial attention explicitly localises the grid
-      4. Residual output: y = x_in + res_scale * delta (stable training)
-
-    Args:
-        base      : base channel width (default 64; use 96 for more capacity)
-        res_scale : residual blend (0.35 recommended for restoration tasks)
-    """
-
-    def __init__(self, base=64, res_scale=0.35):
-        super().__init__()
-        self.res_scale = res_scale
         b = base
 
-        # ── 1. Artifact suppression stem ──────────────────────────────────────
-        # Depthwise separable convs at dilation 1, 2, 4 cover the spatial
-        # frequencies of the steganographic grid pattern without striding
-        self.suppress = nn.Sequential(
-            ConvGN(3, b, 3, 1, 1),
-            DepthwiseSep(b, dil=1),
-            DepthwiseSep(b, dil=2),
-            DepthwiseSep(b, dil=4),
-        )                                        # (B, b, 128, 128)
+        self.seed_proj = ConvGN(b*8, b*8, k=1, s=1, p=0)
 
-        # ── 2. Encoder ────────────────────────────────────────────────────────
-        self.d1 = Down(b,     b * 2)             # -> (B, b*2, 64, 64)
-        self.d2 = Down(b * 2, b * 4)             # -> (B, b*4, 32, 32)
-        self.d3 = Down(b * 4, b * 8)             # -> (B, b*8, 16, 16)
-        self.d4 = Down(b * 8, b * 8)             # -> (B, b*8,  8,  8)
+        self.up5 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.r5a = StyledResBlock(b*8, style_dim)
+        self.r5b = StyledResBlock(b*8, style_dim)
 
-        # ── 3. Bottleneck with CBAM ───────────────────────────────────────────
-        self.bottleneck = nn.Sequential(
-            ResBlock(b * 8, dil=1),
-            ResBlock(b * 8, dil=2),
-            CBAM(b * 8),                         # spatial attention on artifact locus
-            ResBlock(b * 8, dil=4),
-            ResBlock(b * 8, dil=2),
-        )
+        self.c4  = nn.Conv2d(b*8, b*4, 3, 1, 1, bias=False)
+        self.up4 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.r4a = StyledResBlock(b*4, style_dim)
+        self.r4b = StyledResBlock(b*4, style_dim)
 
-        # ── 4. Decoder with attention-gated skips ─────────────────────────────
-        self.u4 = Up(in_ch=b * 8, skip_ch=b * 8, out_ch=b * 4)   # 8  -> 16,  skip=e4 (b*8)
-        self.u3 = Up(in_ch=b * 4, skip_ch=b * 8, out_ch=b * 2)   # 16 -> 32,  skip=e3 (b*8)
-        self.u2 = Up(in_ch=b * 2, skip_ch=b * 4, out_ch=b)        # 32 -> 64,  skip=e2 (b*4)
-        self.u1 = Up(in_ch=b,     skip_ch=b * 2, out_ch=b)        # 64 -> 128, skip=e1 (b*2)
-        # u1 upsamples 64->128 but skip=e1 is 64x64, so Up.forward clamps back to 64.
-        # Use stem s (128x128, b channels) as the final skip to stay at 128x128.
-        self.u0 = Up(in_ch=b,     skip_ch=b,     out_ch=b)        # 64 -> 128, skip=s  (b)
+        self.c3  = nn.Conv2d(b*4, b*2, 3, 1, 1, bias=False)
+        self.up3 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.r3a = StyledResBlock(b*2, style_dim)
+        self.r3b = StyledResBlock(b*2, style_dim)
 
-        # ── 5. Output head ────────────────────────────────────────────────────
+        self.c2  = nn.Conv2d(b*2, b, 3, 1, 1, bias=False)
+        self.up2 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.r2a = StyledResBlock(b, style_dim)
+        self.r2b = StyledResBlock(b, style_dim)
+
+        self.c1  = nn.Conv2d(b, b, 3, 1, 1, bias=False)
+        self.up1 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.r1a = StyledResBlock(b, style_dim)
+
         self.head = nn.Sequential(
-            ConvGN(b, b, 3, 1, 1),
-            nn.Conv2d(b, 3, 1)
+            nn.Conv2d(b, b//2, 3, 1, 1, bias=False),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(b//2, 3, 1),
+            nn.Tanh()
         )
 
         self._init_weights()
 
-    def forward(self, x_in: torch.Tensor) -> torch.Tensor:
-        # x_in: (B, 3, 128, 128) in [-1, 1]
-        s  = self.suppress(x_in)                # (B, b,   128, 128)
-        e1 = self.d1(s)                         # (B, b*2,  64,  64)
-        e2 = self.d2(e1)                        # (B, b*4,  32,  32)
-        e3 = self.d3(e2)                        # (B, b*8,  16,  16)
-        e4 = self.d4(e3)                        # (B, b*8,   8,   8)
+    def forward(self, feat, style):
+        x = self.seed_proj(feat)                # (B, b*8, 4, 4)
 
-        z = self.bottleneck(e4)                 # (B, b*8,   8,   8)
+        x = self.r5b(self.r5a(self.up5(x), style), style)          # 8x8
 
-        z = self.u4(z, e4)                      # (B, b*4,  16,  16)
-        z = self.u3(z, e3)                      # (B, b*2,  32,  32)
-        z = self.u2(z, e2)                      # (B, b,    64,  64)
-        z = self.u1(z, e1)                      # (B, b,    64,  64)  Up clamps to skip size
-        z = self.u0(z, s)                       # (B, b,   128, 128)  skip=s restores full res
+        x = self.r4b(self.r4a(self.up4(self.c4(x)), style), style)  # 16x16
 
-        delta = self.head(z)                    # (B, 3,   128, 128)
-        return x_in + self.res_scale * delta
+        x = self.r3b(self.r3a(self.up3(self.c3(x)), style), style)  # 32x32
+
+        x = self.r2b(self.r2a(self.up2(self.c2(x)), style), style)  # 64x64
+
+        x = self.r1a(self.up1(self.c1(x)), style)                   # 128x128
+
+        return self.head(x)
 
     def _init_weights(self):
         for m in self.modules():
@@ -261,32 +192,45 @@ class ArtifactRefiner(nn.Module):
                 nn.init.kaiming_normal_(m.weight, nonlinearity='leaky_relu')
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
-            elif isinstance(m, (nn.GroupNorm, nn.BatchNorm2d)):
-                nn.init.ones_(m.weight)
-                nn.init.zeros_(m.bias)
+
+
+# ─────────────────────────── Generator ────────────────────────────────────────
+
+class ConditionalGenerator(nn.Module):
+    """
+    Conditional photorealistic image generator.
+    Input:  rev_partial (B, 3, 128, 128) in [-1, 1]
+    Output: generated image (B, 3, 128, 128) in [-1, 1]
+    """
+    def __init__(self, base=64, style_dim=512):
+        super().__init__()
+        self.encoder = SemanticEncoder(base=base, style_dim=style_dim)
+        self.decoder = GenerativeDecoder(base=base, style_dim=style_dim)
+        self._init_weights()
+
+    def forward(self, x_in):
+        style, feat = self.encoder(x_in)
+        return self.decoder(feat, style)
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, (nn.Conv2d, nn.Linear)):
+                nn.init.kaiming_normal_(m.weight, nonlinearity='leaky_relu')
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
 
 
 # ─────────────────────────── Discriminator ────────────────────────────────────
 
 class MultiScaleDiscriminator(nn.Module):
     """
-    Two-scale PatchGAN discriminator for 128x128 input.
-
-    Scale 1 operates on the full 128x128 — captures global colour/structure.
-    Scale 2 operates on 64x64 (avg-pooled) — captures local artifact patterns.
-
-    Both heads output patch logits; losses are averaged.
-    Spectral norm on all conv layers for training stability.
-
-    This replaces PatchDiscriminator64 which was designed for 64x64 input
-    and gave too-coarse patch feedback on the artifact pattern at 128x128.
+    Three-scale PatchGAN. D is the teacher — needs to be strong.
+    Returns intermediate features per scale for feature matching loss.
     """
-
     def __init__(self, in_ch=3, base=64, leaky=0.2):
         super().__init__()
-        self.scale2_pool = nn.AvgPool2d(2, 2)   # 128 -> 64 for second head
 
-        def make_head(first_norm=False):
+        def make_head():
             def C(ic, oc, k=4, s=2, p=1, norm=True):
                 layers = [spectral_norm(nn.Conv2d(ic, oc, k, s, p, bias=not norm))]
                 if norm:
@@ -294,58 +238,81 @@ class MultiScaleDiscriminator(nn.Module):
                 layers += [nn.LeakyReLU(leaky, inplace=True)]
                 return nn.Sequential(*layers)
 
-            return nn.Sequential(
-                C(in_ch,     base,    norm=False),   # 128->64 or 64->32
-                C(base,      base*2),                # 64->32  or 32->16
-                C(base*2,    base*4),                # 32->16  or 16->8
-                nn.Sequential(                       # stride-1, grow receptive field
+            return nn.ModuleList([
+                C(in_ch,  base,   norm=False),
+                C(base,   base*2),
+                C(base*2, base*4),
+                nn.Sequential(
                     spectral_norm(nn.Conv2d(base*4, base*8, 4, 1, 1, bias=False)),
                     nn.InstanceNorm2d(base*8, affine=True),
                     nn.LeakyReLU(leaky, inplace=True)
                 ),
-                spectral_norm(nn.Conv2d(base*8, 1, 4, 1, 1))  # patch logits
-            )
+                spectral_norm(nn.Conv2d(base*8, 1, 4, 1, 1))
+            ])
 
-        self.head1 = make_head()   # full scale
-        self.head2 = make_head()   # half scale
+        self.head1 = make_head()
+        self.head2 = make_head()
+        self.head3 = make_head()
+        self.pool2 = nn.AvgPool2d(2, 2)
+        self.pool4 = nn.AvgPool2d(4, 4)
+
+    def _run_head(self, layers, x):
+        feats, cur = [], x
+        for layer in layers:
+            cur = layer(cur)
+            feats.append(cur)
+        return feats  # last = logits, rest = intermediate features
 
     def forward(self, x):
-        x2 = self.scale2_pool(x)
-        return self.head1(x), self.head2(x2)
+        return (
+            self._run_head(self.head1, x),
+            self._run_head(self.head2, self.pool2(x)),
+            self._run_head(self.head3, self.pool4(x)),
+        )
 
 
-# ─────────────────────────── multi-scale losses ───────────────────────────────
+# ─────────────────────────── losses ───────────────────────────────────────────
 
-def d_ls_losses_ms(real_preds, fake_preds):
-    """
-    LSGAN discriminator loss across both scales.
-    real_preds, fake_preds: tuples of (scale1_logits, scale2_logits)
-    """
+def d_loss_ms(real_feats_ms, fake_feats_ms):
+    """LSGAN D loss across all scales."""
     loss = 0.0
-    for r, f in zip(real_preds, fake_preds):
+    for real_feats, fake_feats in zip(real_feats_ms, fake_feats_ms):
+        r = real_feats[-1]
+        f = fake_feats[-1]
         loss = loss + F.mse_loss(r, torch.ones_like(r))
         loss = loss + F.mse_loss(f, torch.zeros_like(f))
-    return loss / len(real_preds)
+    return loss / len(real_feats_ms)
 
 
-def g_ls_loss_ms(fake_preds):
-    """LSGAN generator loss across both scales."""
+def g_adv_loss_ms(fake_feats_ms):
+    """LSGAN G adversarial loss across all scales."""
     loss = 0.0
-    for f in fake_preds:
+    for fake_feats in fake_feats_ms:
+        f = fake_feats[-1]
         loss = loss + F.mse_loss(f, torch.ones_like(f))
-    return loss / len(fake_preds)
+    return loss / len(fake_feats_ms)
 
 
-# ─────────────────────────── kept for compatibility ───────────────────────────
-# These are retained so existing imports don't break.
-# New code should use ArtifactRefiner and MultiScaleDiscriminator directly.
+def feature_matching_loss(real_feats_ms, fake_feats_ms, n_layers=3):
+    """
+    G matches D's intermediate activations of real images.
+    Primary stabiliser for generation training.
+    """
+    loss = 0.0
+    count = 0
+    for real_feats, fake_feats in zip(real_feats_ms, fake_feats_ms):
+        for rf, ff in zip(real_feats[:-1][:n_layers], fake_feats[:-1][:n_layers]):
+            loss = loss + F.l1_loss(ff, rf.detach())
+            count += 1
+    return loss / max(count, 1)
 
-class UNetRefiner(ArtifactRefiner):
-    """Alias for backwards compatibility."""
+
+# ─────────────────────────── backwards compatibility ──────────────────────────
+
+class UNetRefiner(ConditionalGenerator):
     def __init__(self, base=64, res_scale=0.35, **kwargs):
-        super().__init__(base=base, res_scale=res_scale)
+        super().__init__(base=base, style_dim=512)
 
 
 class PatchDiscriminator64(MultiScaleDiscriminator):
-    """Alias for backwards compatibility."""
     pass
