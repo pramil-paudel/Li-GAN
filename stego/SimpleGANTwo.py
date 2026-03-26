@@ -220,10 +220,13 @@ class ArtifactRefiner(nn.Module):
         )
 
         # ── 4. Decoder with attention-gated skips ─────────────────────────────
-        self.u4 = Up(in_ch=b * 8, skip_ch=b * 8, out_ch=b * 4)   # skip=e4 (b*8)
-        self.u3 = Up(in_ch=b * 4, skip_ch=b * 8, out_ch=b * 2)   # skip=e3 (b*8)
-        self.u2 = Up(in_ch=b * 2, skip_ch=b * 4, out_ch=b)        # skip=e2 (b*4)
-        self.u1 = Up(in_ch=b,     skip_ch=b * 2, out_ch=b)        # skip=e1 (b*2)
+        self.u4 = Up(in_ch=b * 8, skip_ch=b * 8, out_ch=b * 4)   # 8  -> 16,  skip=e4 (b*8)
+        self.u3 = Up(in_ch=b * 4, skip_ch=b * 8, out_ch=b * 2)   # 16 -> 32,  skip=e3 (b*8)
+        self.u2 = Up(in_ch=b * 2, skip_ch=b * 4, out_ch=b)        # 32 -> 64,  skip=e2 (b*4)
+        self.u1 = Up(in_ch=b,     skip_ch=b * 2, out_ch=b)        # 64 -> 128, skip=e1 (b*2)
+        # u1 upsamples 64->128 but skip=e1 is 64x64, so Up.forward clamps back to 64.
+        # Use stem s (128x128, b channels) as the final skip to stay at 128x128.
+        self.u0 = Up(in_ch=b,     skip_ch=b,     out_ch=b)        # 64 -> 128, skip=s  (b)
 
         # ── 5. Output head ────────────────────────────────────────────────────
         self.head = nn.Sequential(
@@ -235,21 +238,22 @@ class ArtifactRefiner(nn.Module):
 
     def forward(self, x_in: torch.Tensor) -> torch.Tensor:
         # x_in: (B, 3, 128, 128) in [-1, 1]
-        s  = self.suppress(x_in)                # (B, b, 128, 128)
-        e1 = self.d1(s)                         # (B, b*2, 64, 64)
-        e2 = self.d2(e1)                        # (B, b*4, 32, 32)
-        e3 = self.d3(e2)                        # (B, b*8, 16, 16)
-        e4 = self.d4(e3)                        # (B, b*8,  8,  8)
+        s  = self.suppress(x_in)                # (B, b,   128, 128)
+        e1 = self.d1(s)                         # (B, b*2,  64,  64)
+        e2 = self.d2(e1)                        # (B, b*4,  32,  32)
+        e3 = self.d3(e2)                        # (B, b*8,  16,  16)
+        e4 = self.d4(e3)                        # (B, b*8,   8,   8)
 
-        z = self.bottleneck(e4)                 # (B, b*8,  8,  8)
+        z = self.bottleneck(e4)                 # (B, b*8,   8,   8)
 
-        z = self.u4(z, e4)                      # skip=e4 (b*8) -> out (b*4)
-        z = self.u3(z, e3)                      # skip=e3 (b*8) -> out (b*2)
-        z = self.u2(z, e2)                      # skip=e2 (b*4) -> out (b)
-        z = self.u1(z, e1)                      # skip=e1 (b*2) -> out (b)
+        z = self.u4(z, e4)                      # (B, b*4,  16,  16)
+        z = self.u3(z, e3)                      # (B, b*2,  32,  32)
+        z = self.u2(z, e2)                      # (B, b,    64,  64)
+        z = self.u1(z, e1)                      # (B, b,    64,  64)  Up clamps to skip size
+        z = self.u0(z, s)                       # (B, b,   128, 128)  skip=s restores full res
 
-        delta = self.head(z)
-        return x_in + self.res_scale * delta    # residual output, no tanh
+        delta = self.head(z)                    # (B, 3,   128, 128)
+        return x_in + self.res_scale * delta
 
     def _init_weights(self):
         for m in self.modules():
