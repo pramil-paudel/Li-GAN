@@ -1,14 +1,15 @@
 # SimpleGAN.py
-# Conditional image generation from rev_partial.
-# Goal: photorealistic output, not pixel-accurate reconstruction.
+# Practical conditional generator for steganographic secret generation.
 #
-# Design principles:
-#   Generator — weak encoder extracts semantic content, strong free decoder
-#               generates photorealistic images. No skip connections so the
-#               decoder cannot copy artifact-contaminated encoder features.
-#               Style injection from bottleneck at every decoder level.
-#   Discriminator — strong multi-scale PatchGAN with feature matching.
-#               D is the teacher in this setup, not a side signal.
+# Key insight: full no-skip decoder collapses immediately with random init.
+# Solution: gated skip connections initialised near zero — early training
+# is stable (decoder works freely), later training can use encoder features
+# selectively as the gate learns.
+#
+# Loss hierarchy for generation:
+#   Primary:   adversarial + feature matching (realism)
+#   Secondary: perceptual (structure)
+#   Anchor:    L1 (colour stability, prevent collapse)
 
 import torch
 import torch.nn as nn
@@ -48,143 +49,139 @@ class ResBlock(nn.Module):
         return self.act(x + self.c2(self.c1(x)))
 
 
-# ─────────────────────────── style injection ──────────────────────────────────
-
-class StyleInject(nn.Module):
-    """
-    Injects style (scale + shift) from bottleneck into decoder feature maps.
-    Replaces GroupNorm with learned affine transform conditioned on style vector.
-    Allows bottleneck to globally control character of each decoder level —
-    key for coherent generation without skip connections.
-    """
-    def __init__(self, style_dim, ch):
+class Down(nn.Module):
+    def __init__(self, in_ch, out_ch):
         super().__init__()
-        self.norm  = nn.InstanceNorm2d(ch, affine=False)
-        self.scale = nn.Linear(style_dim, ch)
-        self.shift = nn.Linear(style_dim, ch)
-        nn.init.ones_(self.scale.weight);  nn.init.zeros_(self.scale.bias)
-        nn.init.zeros_(self.shift.weight); nn.init.zeros_(self.shift.bias)
-
-    def forward(self, x, style):
-        s = self.scale(style).view(-1, x.size(1), 1, 1)
-        b = self.shift(style).view(-1, x.size(1), 1, 1)
-        return self.norm(x) * (1 + s) + b
-
-
-class StyledResBlock(nn.Module):
-    """ResBlock with style injection — decoder building block."""
-    def __init__(self, ch, style_dim):
-        super().__init__()
-        self.c1   = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
-        self.s1   = StyleInject(style_dim, ch)
-        self.act1 = nn.LeakyReLU(0.2, inplace=True)
-        self.c2   = nn.Conv2d(ch, ch, 3, 1, 1, bias=False)
-        self.s2   = StyleInject(style_dim, ch)
-        self.act2 = nn.LeakyReLU(0.2, inplace=True)
-
-    def forward(self, x, style):
-        y = self.act1(self.s1(self.c1(x), style))
-        y = self.s2(self.c2(y), style)
-        return self.act2(x + y)
-
-
-# ─────────────────────────── encoder ──────────────────────────────────────────
-
-class SemanticEncoder(nn.Module):
-    """
-    Weak encoder — extracts semantic content from rev_partial.
-    Deliberately bottlenecked to discard artifact details.
-    Output is a style vector (semantic embedding) + spatial seed.
-    """
-    def __init__(self, base=64, style_dim=512):
-        super().__init__()
-        b = base
-        self.enc = nn.Sequential(
-            ConvGN(3,   b,   k=7, s=1, p=3),    # 128x128
-            ConvGN(b,   b*2, k=4, s=2, p=1),    # 64x64
-            ResBlock(b*2),
-            ConvGN(b*2, b*4, k=4, s=2, p=1),    # 32x32
-            ResBlock(b*4),
-            ConvGN(b*4, b*8, k=4, s=2, p=1),    # 16x16
-            ResBlock(b*8),
-            ConvGN(b*8, b*8, k=4, s=2, p=1),    # 8x8
-            ResBlock(b*8),
-            ConvGN(b*8, b*8, k=4, s=2, p=1),    # 4x4
-        )
-        self.pool     = nn.AdaptiveAvgPool2d(1)
-        self.to_style = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(b*8, style_dim),
-            nn.LeakyReLU(0.2, inplace=True),
-            nn.Linear(style_dim, style_dim),
-        )
+        self.ds = ConvGN(in_ch, out_ch, k=4, s=2, p=1)
+        self.rb = ResBlock(out_ch)
 
     def forward(self, x):
-        feat  = self.enc(x)                      # (B, b*8, 4, 4)
-        style = self.to_style(self.pool(feat))   # (B, style_dim)
-        return style, feat
+        return self.rb(self.ds(x))
 
 
-# ─────────────────────────── decoder ──────────────────────────────────────────
+# ─────────────────────────── gated skip connection ────────────────────────────
 
-class GenerativeDecoder(nn.Module):
+class GatedSkip(nn.Module):
     """
-    Strong free decoder with style injection at every level.
-    No skip connections — generates from bottleneck freely.
-    4x4 -> 8 -> 16 -> 32 -> 64 -> 128
+    Learnable skip gate initialised to near-zero.
+
+    Early training: gate ~ 0, decoder works freely without artifact features.
+    Later training: gate learns how much of each encoder feature to use.
+
+    This avoids the white-collapse problem of no-skip decoders while
+    preventing artifact-contaminated features from dominating.
     """
-    def __init__(self, base=64, style_dim=512):
+    def __init__(self, skip_ch, out_ch):
+        super().__init__()
+        self.proj = nn.Conv2d(skip_ch, out_ch, 1, bias=False)
+        self.norm = gn(out_ch)
+        # gate initialised near zero — skip starts inactive
+        self.gate = nn.Parameter(torch.zeros(1))
+
+    def forward(self, skip):
+        return torch.tanh(self.gate) * self.norm(self.proj(skip))
+
+
+class UpBlock(nn.Module):
+    def __init__(self, in_ch, skip_ch, out_ch):
+        super().__init__()
+        self.up      = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
+            ConvGN(in_ch, out_ch, 3, 1, 1)
+        )
+        self.skip    = GatedSkip(skip_ch, out_ch)
+        self.fuse    = ConvGN(out_ch, out_ch, 3, 1, 1)
+        self.rb      = ResBlock(out_ch)
+
+    def forward(self, x, enc_feat):
+        x = self.up(x)
+        if x.shape[2:] != enc_feat.shape[2:]:
+            x = F.interpolate(x, size=enc_feat.shape[2:],
+                              mode='bilinear', align_corners=False)
+        x = self.fuse(x + self.skip(enc_feat))
+        return self.rb(x)
+
+
+# ─────────────────────────── Generator ────────────────────────────────────────
+
+class ConditionalGenerator(nn.Module):
+    """
+    Conditional generator for photorealistic secret image generation.
+
+    Input:  rev_partial (B, 3, 128, 128) in [-1, 1]
+    Output: generated image (B, 3, 128, 128) in [-1, 1] via tanh
+
+    Architecture:
+      - Standard UNet encoder (extracts structure from rev_partial)
+      - Strong bottleneck with dilated ResBlocks (semantic compression)
+      - Decoder with gated skips (gate init=0, learns to open selectively)
+      - tanh output — no residual, G generates the image freely
+
+    The gated skips are the key design choice:
+      - At init: gate=0, decoder sees no encoder features → stable training
+      - During training: gates open as needed, selectively using content
+        from encoder while ignoring artifact-contaminated features
+    """
+
+    def __init__(self, base=64, style_dim=None):  # style_dim ignored, compat only
         super().__init__()
         b = base
 
-        self.seed_proj = ConvGN(b*8, b*8, k=1, s=1, p=0)
+        # encoder
+        self.stem = ConvGN(3, b, k=7, s=1, p=3)         # 128x128
+        self.d1   = Down(b,     b*2)                      # 64x64
+        self.d2   = Down(b*2,   b*4)                      # 32x32
+        self.d3   = Down(b*4,   b*8)                      # 16x16
+        self.d4   = Down(b*8,   b*8)                      # 8x8
 
-        self.up5 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        self.r5a = StyledResBlock(b*8, style_dim)
-        self.r5b = StyledResBlock(b*8, style_dim)
+        # bottleneck
+        self.bot  = nn.Sequential(
+            ResBlock(b*8, dil=1),
+            ResBlock(b*8, dil=2),
+            ResBlock(b*8, dil=4),
+            ResBlock(b*8, dil=2),
+            ResBlock(b*8, dil=1),
+        )
 
-        self.c4  = nn.Conv2d(b*8, b*4, 3, 1, 1, bias=False)
-        self.up4 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        self.r4a = StyledResBlock(b*4, style_dim)
-        self.r4b = StyledResBlock(b*4, style_dim)
+        # decoder with gated skips
+        # skip_ch matches encoder output at each level
+        self.u4 = UpBlock(b*8, b*8, b*4)    # skip=e4 (b*8)
+        self.u3 = UpBlock(b*4, b*8, b*2)    # skip=e3 (b*8)
+        self.u2 = UpBlock(b*2, b*4, b)      # skip=e2 (b*4)
+        self.u1 = UpBlock(b,   b*2, b)      # skip=e1 (b*2)
+        self.u0 = UpBlock(b,   b,   b)      # skip=stem (b)
 
-        self.c3  = nn.Conv2d(b*4, b*2, 3, 1, 1, bias=False)
-        self.up3 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        self.r3a = StyledResBlock(b*2, style_dim)
-        self.r3b = StyledResBlock(b*2, style_dim)
-
-        self.c2  = nn.Conv2d(b*2, b, 3, 1, 1, bias=False)
-        self.up2 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        self.r2a = StyledResBlock(b, style_dim)
-        self.r2b = StyledResBlock(b, style_dim)
-
-        self.c1  = nn.Conv2d(b, b, 3, 1, 1, bias=False)
-        self.up1 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        self.r1a = StyledResBlock(b, style_dim)
-
+        # output — tanh for [-1,1], no residual
         self.head = nn.Sequential(
-            nn.Conv2d(b, b//2, 3, 1, 1, bias=False),
-            nn.LeakyReLU(0.2, inplace=True),
+            ConvGN(b, b//2, 3, 1, 1),
             nn.Conv2d(b//2, 3, 1),
             nn.Tanh()
         )
+        # blend gate: init at -4 → sigmoid(-4)≈0.02
+        # G starts as near-identity, blend opens as training progresses
+        self.blend_gate = nn.Parameter(torch.full((1,), -4.0))
 
         self._init_weights()
 
-    def forward(self, feat, style):
-        x = self.seed_proj(feat)                # (B, b*8, 4, 4)
+    def forward(self, x_in):
+        s  = self.stem(x_in)    # (B, b,   128, 128)
+        e1 = self.d1(s)         # (B, b*2,  64,  64)
+        e2 = self.d2(e1)        # (B, b*4,  32,  32)
+        e3 = self.d3(e2)        # (B, b*8,  16,  16)
+        e4 = self.d4(e3)        # (B, b*8,   8,   8)
 
-        x = self.r5b(self.r5a(self.up5(x), style), style)          # 8x8
+        z  = self.bot(e4)       # (B, b*8,   8,   8)
 
-        x = self.r4b(self.r4a(self.up4(self.c4(x)), style), style)  # 16x16
+        z  = self.u4(z,  e4)   # (B, b*4,  16,  16)
+        z  = self.u3(z,  e3)   # (B, b*2,  32,  32)
+        z  = self.u2(z,  e2)   # (B, b,    64,  64)
+        z  = self.u1(z,  e1)   # (B, b,    64,  64) -> upsample to 128
+        z  = self.u0(z,  s)    # (B, b,   128, 128)
 
-        x = self.r3b(self.r3a(self.up3(self.c3(x)), style), style)  # 32x32
-
-        x = self.r2b(self.r2a(self.up2(self.c2(x)), style), style)  # 64x64
-
-        x = self.r1a(self.up1(self.c1(x)), style)                   # 128x128
-
-        return self.head(x)
+        generated = self.head(z)
+        # blend: starts ~0.02 (near identity), learns to open toward generation
+        blend = torch.sigmoid(self.blend_gate)
+        return blend * generated + (1.0 - blend) * x_in
 
     def _init_weights(self):
         for m in self.modules():
@@ -192,41 +189,24 @@ class GenerativeDecoder(nn.Module):
                 nn.init.kaiming_normal_(m.weight, nonlinearity='leaky_relu')
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
-
-
-# ─────────────────────────── Generator ────────────────────────────────────────
-
-class ConditionalGenerator(nn.Module):
-    """
-    Conditional photorealistic image generator.
-    Input:  rev_partial (B, 3, 128, 128) in [-1, 1]
-    Output: generated image (B, 3, 128, 128) in [-1, 1]
-    """
-    def __init__(self, base=64, style_dim=512):
-        super().__init__()
-        self.encoder = SemanticEncoder(base=base, style_dim=style_dim)
-        self.decoder = GenerativeDecoder(base=base, style_dim=style_dim)
-        self._init_weights()
-
-    def forward(self, x_in):
-        style, feat = self.encoder(x_in)
-        return self.decoder(feat, style)
-
-    def _init_weights(self):
-        for m in self.modules():
-            if isinstance(m, (nn.Conv2d, nn.Linear)):
-                nn.init.kaiming_normal_(m.weight, nonlinearity='leaky_relu')
-                if m.bias is not None:
+            elif isinstance(m, (nn.GroupNorm, nn.InstanceNorm2d)):
+                if hasattr(m, 'weight') and m.weight is not None:
+                    nn.init.ones_(m.weight)
+                if hasattr(m, 'bias') and m.bias is not None:
                     nn.init.zeros_(m.bias)
+        # gate already initialised to zero in GatedSkip
 
 
 # ─────────────────────────── Discriminator ────────────────────────────────────
 
 class MultiScaleDiscriminator(nn.Module):
     """
-    Three-scale PatchGAN. D is the teacher — needs to be strong.
-    Returns intermediate features per scale for feature matching loss.
+    Two-scale PatchGAN with spectral norm.
+    Returns intermediate feature lists for feature matching loss.
+    Scale 1: 128x128 — global structure
+    Scale 2: 64x64  — local texture and artifacts
     """
+
     def __init__(self, in_ch=3, base=64, leaky=0.2):
         super().__init__()
 
@@ -245,63 +225,53 @@ class MultiScaleDiscriminator(nn.Module):
                 nn.Sequential(
                     spectral_norm(nn.Conv2d(base*4, base*8, 4, 1, 1, bias=False)),
                     nn.InstanceNorm2d(base*8, affine=True),
-                    nn.LeakyReLU(leaky, inplace=True)
+                    nn.LeakyReLU(leaky, inplace=True),
                 ),
-                spectral_norm(nn.Conv2d(base*8, 1, 4, 1, 1))
+                spectral_norm(nn.Conv2d(base*8, 1, 4, 1, 1)),
             ])
 
         self.head1 = make_head()
         self.head2 = make_head()
-        self.head3 = make_head()
-        self.pool2 = nn.AvgPool2d(2, 2)
-        self.pool4 = nn.AvgPool2d(4, 4)
+        self.pool  = nn.AvgPool2d(2, 2)
 
-    def _run_head(self, layers, x):
+    def _run(self, layers, x):
         feats, cur = [], x
         for layer in layers:
             cur = layer(cur)
             feats.append(cur)
-        return feats  # last = logits, rest = intermediate features
+        return feats
 
     def forward(self, x):
         return (
-            self._run_head(self.head1, x),
-            self._run_head(self.head2, self.pool2(x)),
-            self._run_head(self.head3, self.pool4(x)),
+            self._run(self.head1, x),
+            self._run(self.head2, self.pool(x)),
         )
 
 
 # ─────────────────────────── losses ───────────────────────────────────────────
 
 def d_loss_ms(real_feats_ms, fake_feats_ms):
-    """LSGAN D loss across all scales."""
     loss = 0.0
-    for real_feats, fake_feats in zip(real_feats_ms, fake_feats_ms):
-        r = real_feats[-1]
-        f = fake_feats[-1]
+    for rf, ff in zip(real_feats_ms, fake_feats_ms):
+        r, f = rf[-1], ff[-1]
         loss = loss + F.mse_loss(r, torch.ones_like(r))
         loss = loss + F.mse_loss(f, torch.zeros_like(f))
     return loss / len(real_feats_ms)
 
 
 def g_adv_loss_ms(fake_feats_ms):
-    """LSGAN G adversarial loss across all scales."""
     loss = 0.0
-    for fake_feats in fake_feats_ms:
-        f = fake_feats[-1]
+    for ff in fake_feats_ms:
+        f = ff[-1]
         loss = loss + F.mse_loss(f, torch.ones_like(f))
     return loss / len(fake_feats_ms)
 
 
 def feature_matching_loss(real_feats_ms, fake_feats_ms, n_layers=3):
-    """
-    G matches D's intermediate activations of real images.
-    Primary stabiliser for generation training.
-    """
     loss = 0.0
     count = 0
-    for real_feats, fake_feats in zip(real_feats_ms, fake_feats_ms):
-        for rf, ff in zip(real_feats[:-1][:n_layers], fake_feats[:-1][:n_layers]):
+    for rf_list, ff_list in zip(real_feats_ms, fake_feats_ms):
+        for rf, ff in zip(rf_list[:-1][:n_layers], ff_list[:-1][:n_layers]):
             loss = loss + F.l1_loss(ff, rf.detach())
             count += 1
     return loss / max(count, 1)
@@ -311,7 +281,7 @@ def feature_matching_loss(real_feats_ms, fake_feats_ms, n_layers=3):
 
 class UNetRefiner(ConditionalGenerator):
     def __init__(self, base=64, res_scale=0.35, **kwargs):
-        super().__init__(base=base, style_dim=512)
+        super().__init__(base=base)
 
 
 class PatchDiscriminator64(MultiScaleDiscriminator):
