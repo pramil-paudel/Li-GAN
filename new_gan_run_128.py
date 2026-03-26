@@ -388,7 +388,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     does not persist across experiments as function-level attributes.
     """
     # ── schedules (computed once, no duplication) ─────────────────────────────
-    cur_l1   = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=1.0)
+    cur_l1   = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=3.0)
     alpha_mse = compute_alpha_mse(epoch, total=opt.gan_niter)
     w_adv_epoch, w_perc_epoch = compute_adv_perc_weights(epoch, total=opt.gan_niter)
     d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
