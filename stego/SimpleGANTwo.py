@@ -108,14 +108,14 @@ class AttnGate(nn.Module):
     """
     Attention gate on skip connection (Oktay et al. 2018).
     Decoder signal (g) gates the encoder skip (x).
-    This suppresses artifact-carrying encoder features that the decoder
-    doesn't need — the key fix over standard UNet skips.
+    f_g: channels of decoder feature after upsampling (out_ch of Up block)
+    f_x: channels of encoder skip
     """
     def __init__(self, f_g, f_x):
         super().__init__()
         f_int = max(f_x // 2, 16)
-        self.Wg = nn.Sequential(nn.Conv2d(f_g, f_int, 1, bias=False), gn(f_int))
-        self.Wx = nn.Sequential(nn.Conv2d(f_x, f_int, 1, bias=False), gn(f_int))
+        self.Wg  = nn.Sequential(nn.Conv2d(f_g, f_int, 1, bias=False), gn(f_int))
+        self.Wx  = nn.Sequential(nn.Conv2d(f_x, f_int, 1, bias=False), gn(f_int))
         self.psi = nn.Sequential(
             nn.Conv2d(f_int, 1, 1, bias=False),
             gn(1),
@@ -124,9 +124,11 @@ class AttnGate(nn.Module):
         self.act = nn.ReLU(inplace=True)
 
     def forward(self, g, x):
-        # g: decoder feature (coarser), x: encoder skip (finer)
-        g_up = F.interpolate(g, size=x.shape[2:], mode='bilinear', align_corners=False)
-        attn = self.psi(self.act(self.Wg(g_up) + self.Wx(x)))
+        # g: decoder feature (already upsampled to skip spatial size)
+        # x: encoder skip
+        if g.shape[2:] != x.shape[2:]:
+            g = F.interpolate(g, size=x.shape[2:], mode='bilinear', align_corners=False)
+        attn = self.psi(self.act(self.Wg(g) + self.Wx(x)))
         return x * attn
 
 
@@ -149,6 +151,7 @@ class Up(nn.Module):
             nn.Upsample(scale_factor=2, mode='nearest'),
             ConvGN(in_ch, out_ch, 3, 1, 1)
         )
+        # f_g=out_ch because gate receives x AFTER upsampling conv
         self.gate = AttnGate(f_g=out_ch, f_x=skip_ch)
         self.proj = nn.Conv2d(skip_ch, out_ch, 1, bias=False)
         self.norm = gn(out_ch)
@@ -156,11 +159,11 @@ class Up(nn.Module):
         self.rb   = ResBlock(out_ch)
 
     def forward(self, x, skip):
-        x    = self.up(x)
+        x    = self.up(x)                      # in_ch -> out_ch, spatial x2
         if x.shape[2:] != skip.shape[2:]:
             x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
-        skip = self.gate(x, skip)          # attention-gated: suppresses artifact leakage
-        skip = self.norm(self.proj(skip))
+        skip = self.gate(x, skip)              # g=x (out_ch), x=skip (skip_ch)
+        skip = self.norm(self.proj(skip))      # skip_ch -> out_ch
         x    = self.fuse(torch.cat([x, skip], dim=1))
         return self.rb(x)
 
