@@ -157,9 +157,10 @@ class ConditionalGenerator(nn.Module):
             nn.Conv2d(b//2, 3, 1),
             nn.Tanh()
         )
-        # blend gate: init at -4 → sigmoid(-4)≈0.02
-        # G starts as near-identity, blend opens as training progresses
-        self.blend_gate = nn.Parameter(torch.full((1,), -4.0))
+        # blend gate: init at -2 → sigmoid(-2)≈0.12
+        # mostly identity at start but sigmoid'(-2)≈0.10 gives usable gradient
+        # blend_gate gets 10x LR in build_gan to ensure it opens
+        self.blend_gate = nn.Parameter(torch.full((1,), -2.0))
 
         self._init_weights()
 

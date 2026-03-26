@@ -457,10 +457,11 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         perc_sum += float(p_loss.item()); n_perc += 1
         rec_sum  += float(rec.item());    n_rec  += 1
 
-    msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
+    msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f} | blend: {torch.sigmoid(G.blend_gate).item():.4f}"
     print_log(msg, logPath, debug=opt.debug)
     writer.add_scalar('gan/G_loss_avg', Gm.avg, epoch)
     writer.add_scalar('gan/D_loss_avg', Dm.avg, epoch)
+    writer.add_scalar('gan/blend',      torch.sigmoid(G.blend_gate).item(), epoch)
 
     return {
         "g_loss": Gm.avg,
@@ -517,7 +518,14 @@ def build_gan(device, opt):
     with torch.no_grad():
         _ = D(torch.zeros(1, 3, 128, 128, device=device))
 
-    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr,        betas=(0.5, 0.999))
-    # D slightly slower than G — D is the teacher but shouldn't dominate early
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5,  betas=(0.5, 0.999))
+    # blend_gate gets 10x LR — sigmoid(-4) has tiny gradient so gate
+    # won't open with standard LR even after many epochs
+    gate_params  = [G.blend_gate]
+    other_params = [p for n, p in G.named_parameters() if 'blend_gate' not in n]
+    optG = torch.optim.Adam([
+        {'params': other_params, 'lr': opt.gan_lr},
+        {'params': gate_params,  'lr': opt.gan_lr * 10.0},
+    ], betas=(0.5, 0.999))
+
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
     return G, D, optG, optD
