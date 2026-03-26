@@ -349,9 +349,9 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     writer.add_scalar('gan/w_adv',       w_adv_epoch, epoch)
     writer.add_scalar('gan/d_stride',    d_stride,    epoch)
 
-    adv_sum = fm_sum = perc_sum = rec_sum = 0.0
+    adv_sum = fm_sum = perc_sum = 0.0
     dreal_sum = dfake_sum = 0.0
-    n_adv = n_fm = n_perc = n_rec = n_dreal = n_dfake = 0
+    n_adv = n_fm = n_perc = n_dreal = n_dfake = 0
 
     for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader,
                                                         seed=opt.gan_perm_seed + epoch)):
@@ -383,11 +383,15 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             with torch.cuda.amp.autocast(enabled=scaler_D is not None):
                 real_feats_ms = D(real_in)
                 fake_feats_ms = D(fake_in)
-                loss_D = d_loss_ms(real_feats_ms, fake_feats_ms)
-                d_real = sum(F.mse_loss(fs[-1], torch.ones_like(fs[-1]))
-                             for fs in real_feats_ms) / len(real_feats_ms)
-                d_fake = sum(F.mse_loss(fs[-1], torch.zeros_like(fs[-1]))
-                             for fs in fake_feats_ms) / len(fake_feats_ms)
+                # rev_partial as explicit negative — D learns to reject
+                # the degraded input distribution, not just G's output
+                rp_feats_ms   = D(rev_partial_norm)
+                loss_D = d_loss_ms(real_feats_ms, fake_feats_ms,
+                                   rp_feats_ms=rp_feats_ms)
+                _, _, g_real = real_feats_ms
+                _, _, g_fake = fake_feats_ms
+                d_real = F.mse_loss(g_real, torch.ones_like(g_real))
+                d_fake = F.mse_loss(g_fake, torch.zeros_like(g_fake))
 
             if scaler_D is not None:
                 scaler_D.scale(loss_D).backward()
@@ -413,27 +417,25 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             fake01 = to_01(fake)
             tgt01  = to_01(secret_target_norm)
 
-            # adversarial
+            # adversarial — fool D into thinking output is real
             fake_feats_ms = D(fake)
             adv = g_adv_loss_ms(fake_feats_ms)
 
-            # feature matching — D's intermediate features of real images
+            # feature matching — G matches D's activations of clean secret images
             with torch.no_grad():
                 real_feats_ms = D(secret_target_norm)
             fm = feature_matching_loss(real_feats_ms, fake_feats_ms)
 
-            # perceptual — structural plausibility
+            # perceptual — output should look structurally like the secret
             p_loss = perceptual_loss(vgg, fake01.clamp(0, 1), tgt01.clamp(0, 1))
-
-            # colour anchor — L1 at low weight to prevent full hallucination
-            rec = (fake01 - tgt01).abs().mean()
 
             tv = tv_loss(fake01)
 
+            # No L1/MSE anchor — removing it forces G to deviate from rev_partial
+            # and generate genuinely. Perceptual + FM + adv provide all guidance.
             loss_G = (w_adv_epoch * W_ADV  * adv +
-                      w_adv_epoch * W_FM   * fm  +   # FM ramps in with adv
+                      w_adv_epoch * W_FM   * fm  +
                       W_PERC               * p_loss +
-                      W_REC                * rec +
                       W_TV                 * tv)
 
         if scaler_G is not None:
@@ -449,19 +451,16 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         writer.add_scalar('gan/adv_term',  _scalar(adv),    epoch * 1000 + batch_i)
         writer.add_scalar('gan/fm_term',   _scalar(fm),     epoch * 1000 + batch_i)
         writer.add_scalar('gan/perc_term', _scalar(p_loss), epoch * 1000 + batch_i)
-        writer.add_scalar('gan/rec_term',  _scalar(rec),    epoch * 1000 + batch_i)
 
         Gm.update(loss_G.item(), covers.size(0))
         adv_sum  += float(adv.item());    n_adv  += 1
         fm_sum   += float(fm.item());     n_fm   += 1
         perc_sum += float(p_loss.item()); n_perc += 1
-        rec_sum  += float(rec.item());    n_rec  += 1
 
-    msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f} | blend: {torch.sigmoid(G.blend_gate).item():.4f}"
+    msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
     writer.add_scalar('gan/G_loss_avg', Gm.avg, epoch)
     writer.add_scalar('gan/D_loss_avg', Dm.avg, epoch)
-    writer.add_scalar('gan/blend',      torch.sigmoid(G.blend_gate).item(), epoch)
 
     return {
         "g_loss": Gm.avg,
@@ -514,18 +513,12 @@ def build_gan(device, opt):
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 128, 128, device=device))
 
+    # Unconditional D: judges image on its own merit
+    # Two-way pressure via explicit rev_partial negative in d_loss_ms
     D = MultiScaleDiscriminator(in_ch=3, base=64).to(device)
     with torch.no_grad():
         _ = D(torch.zeros(1, 3, 128, 128, device=device))
 
-    # blend_gate gets 10x LR — sigmoid(-4) has tiny gradient so gate
-    # won't open with standard LR even after many epochs
-    gate_params  = [G.blend_gate]
-    other_params = [p for n, p in G.named_parameters() if 'blend_gate' not in n]
-    optG = torch.optim.Adam([
-        {'params': other_params, 'lr': opt.gan_lr},
-        {'params': gate_params,  'lr': opt.gan_lr * 10.0},
-    ], betas=(0.5, 0.999))
-
+    optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr,       betas=(0.5, 0.999))
     optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
     return G, D, optG, optD

@@ -151,16 +151,12 @@ class ConditionalGenerator(nn.Module):
         self.u1 = UpBlock(b,   b*2, b)      # skip=e1 (b*2)
         self.u0 = UpBlock(b,   b,   b)      # skip=stem (b)
 
-        # output — tanh for [-1,1], no residual
+        # output — tanh, pure generation (no residual, no blend gate)
         self.head = nn.Sequential(
             ConvGN(b, b//2, 3, 1, 1),
             nn.Conv2d(b//2, 3, 1),
             nn.Tanh()
         )
-        # blend gate: init at -2 → sigmoid(-2)≈0.12
-        # mostly identity at start but sigmoid'(-2)≈0.10 gives usable gradient
-        # blend_gate gets 10x LR in build_gan to ensure it opens
-        self.blend_gate = nn.Parameter(torch.full((1,), -2.0))
 
         self._init_weights()
 
@@ -179,10 +175,7 @@ class ConditionalGenerator(nn.Module):
         z  = self.u1(z,  e1)   # (B, b,    64,  64) -> upsample to 128
         z  = self.u0(z,  s)    # (B, b,   128, 128)
 
-        generated = self.head(z)
-        # blend: starts ~0.02 (near identity), learns to open toward generation
-        blend = torch.sigmoid(self.blend_gate)
-        return blend * generated + (1.0 - blend) * x_in
+        return self.head(z)
 
     def _init_weights(self):
         for m in self.modules():
@@ -200,79 +193,152 @@ class ConditionalGenerator(nn.Module):
 
 # ─────────────────────────── Discriminator ────────────────────────────────────
 
-class MultiScaleDiscriminator(nn.Module):
+class PatchHead(nn.Module):
     """
-    Two-scale PatchGAN with spectral norm.
-    Returns intermediate feature lists for feature matching loss.
-    Scale 1: 128x128 — global structure
-    Scale 2: 64x64  — local texture and artifacts
+    Single-scale patch discriminator.
+    No InstanceNorm — D must see absolute colour/brightness values.
+    Spectral norm only for stability.
     """
-
     def __init__(self, in_ch=3, base=64, leaky=0.2):
         super().__init__()
 
-        def make_head():
-            def C(ic, oc, k=4, s=2, p=1, norm=True):
-                layers = [spectral_norm(nn.Conv2d(ic, oc, k, s, p, bias=not norm))]
-                if norm:
-                    layers += [nn.InstanceNorm2d(oc, affine=True)]
-                layers += [nn.LeakyReLU(leaky, inplace=True)]
-                return nn.Sequential(*layers)
+        def C(ic, oc, k=4, s=2, p=1):
+            return nn.Sequential(
+                spectral_norm(nn.Conv2d(ic, oc, k, s, p, bias=True)),
+                nn.LeakyReLU(leaky, inplace=True),
+            )
 
-            return nn.ModuleList([
-                C(in_ch,  base,   norm=False),
-                C(base,   base*2),
-                C(base*2, base*4),
-                nn.Sequential(
-                    spectral_norm(nn.Conv2d(base*4, base*8, 4, 1, 1, bias=False)),
-                    nn.InstanceNorm2d(base*8, affine=True),
-                    nn.LeakyReLU(leaky, inplace=True),
-                ),
-                spectral_norm(nn.Conv2d(base*8, 1, 4, 1, 1)),
-            ])
+        self.layers = nn.ModuleList([
+            C(in_ch,  base),
+            C(base,   base*2),
+            C(base*2, base*4),
+            nn.Sequential(
+                spectral_norm(nn.Conv2d(base*4, base*8, 4, 1, 1, bias=True)),
+                nn.LeakyReLU(leaky, inplace=True),
+            ),
+            spectral_norm(nn.Conv2d(base*8, 1, 4, 1, 1)),
+        ])
 
-        self.head1 = make_head()
-        self.head2 = make_head()
-        self.pool  = nn.AvgPool2d(2, 2)
-
-    def _run(self, layers, x):
+    def forward(self, x):
         feats, cur = [], x
-        for layer in layers:
+        for layer in self.layers:
             cur = layer(cur)
             feats.append(cur)
         return feats
 
-    def forward(self, x):
-        return (
-            self._run(self.head1, x),
-            self._run(self.head2, self.pool(x)),
+
+class GlobalHead(nn.Module):
+    """
+    Global discriminator — sees full-image colour distribution and statistics.
+    Critical for detecting the colour shift in rev_partial vs clean images.
+    """
+    def __init__(self, in_ch=3, base=32, leaky=0.2):
+        super().__init__()
+        self.net = nn.Sequential(
+            spectral_norm(nn.Conv2d(in_ch,  base,   4, 2, 1, bias=True)),
+            nn.LeakyReLU(leaky, inplace=True),
+            spectral_norm(nn.Conv2d(base,   base*2, 4, 2, 1, bias=True)),
+            nn.LeakyReLU(leaky, inplace=True),
+            spectral_norm(nn.Conv2d(base*2, base*4, 4, 2, 1, bias=True)),
+            nn.LeakyReLU(leaky, inplace=True),
+            spectral_norm(nn.Conv2d(base*4, base*8, 4, 2, 1, bias=True)),
+            nn.LeakyReLU(leaky, inplace=True),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            spectral_norm(nn.Linear(base*8, 1)),
         )
+
+    def forward(self, x):
+        return self.net(x)  # (B, 1)
+
+
+class MultiScaleDiscriminator(nn.Module):
+    """
+    Unconditional discriminator with two-way pressure:
+      Real:  secret_target  → score 1  (clean natural image distribution)
+      Fake:  G(rev_partial) → score 0  (G output must improve to score 1)
+      Fake:  rev_partial    → score 0  (explicitly rejects degraded input)
+
+    G is caught between:
+      - Push AWAY from rev_partial (artifact-contaminated, scores 0)
+      - Push TOWARD secret_target distribution (clean, scores 1)
+
+    This is genuine adversarial pressure — G must generate something
+    clean and natural, not just copy or slightly modify the input.
+
+    No InstanceNorm — colour/brightness are the primary distinguishing signal.
+    Two scales (patch + global) to catch both local texture and global stats.
+    """
+
+    def __init__(self, in_ch=3, base=64, leaky=0.2):
+        super().__init__()
+        self.patch1 = PatchHead(in_ch=in_ch, base=base,    leaky=leaky)
+        self.patch2 = PatchHead(in_ch=in_ch, base=base,    leaky=leaky)
+        self.glob   = GlobalHead(in_ch=in_ch, base=base//2, leaky=leaky)
+        self.pool   = nn.AvgPool2d(2, 2)
+
+    def forward(self, x):
+        """x: (B, 3, 128, 128) — unconditional, judges image on its own merit."""
+        f1    = self.patch1(x)
+        f2    = self.patch2(self.pool(x))
+        g_out = self.glob(x)
+        return f1, f2, g_out
 
 
 # ─────────────────────────── losses ───────────────────────────────────────────
 
-def d_loss_ms(real_feats_ms, fake_feats_ms):
+def d_loss_ms(real_feats_ms, fake_feats_ms, rp_feats_ms=None):
+    """
+    LSGAN D loss.
+    real: secret_target  → 1
+    fake: G output       → 0
+    rp:   rev_partial    → 0  (explicit negative, breaks copy trap)
+    """
+    f1_real, f2_real, g_real = real_feats_ms
+    f1_fake, f2_fake, g_fake = fake_feats_ms
+
+    # patch losses
     loss = 0.0
-    for rf, ff in zip(real_feats_ms, fake_feats_ms):
-        r, f = rf[-1], ff[-1]
-        loss = loss + F.mse_loss(r, torch.ones_like(r))
-        loss = loss + F.mse_loss(f, torch.zeros_like(f))
-    return loss / len(real_feats_ms)
+    for r_feats, f_feats in [(f1_real, f1_fake), (f2_real, f2_fake)]:
+        loss = loss + F.mse_loss(r_feats[-1], torch.ones_like(r_feats[-1]))
+        loss = loss + F.mse_loss(f_feats[-1], torch.zeros_like(f_feats[-1]))
+    loss = loss / 2.0
+
+    # global loss
+    loss = loss + F.mse_loss(g_real, torch.ones_like(g_real))
+    loss = loss + F.mse_loss(g_fake, torch.zeros_like(g_fake))
+
+    # rev_partial explicit negative — D rejects degraded input distribution
+    if rp_feats_ms is not None:
+        f1_rp, f2_rp, g_rp = rp_feats_ms
+        for f_feats in [f1_rp, f2_rp]:
+            loss = loss + 0.5 * F.mse_loss(f_feats[-1], torch.zeros_like(f_feats[-1]))
+        loss = loss + 0.5 * F.mse_loss(g_rp, torch.zeros_like(g_rp))
+
+    return loss
 
 
 def g_adv_loss_ms(fake_feats_ms):
+    """LSGAN G adversarial loss — G must score 1 on both patch and global heads."""
+    f1_fake, f2_fake, g_fake = fake_feats_ms
+
     loss = 0.0
-    for ff in fake_feats_ms:
-        f = ff[-1]
-        loss = loss + F.mse_loss(f, torch.ones_like(f))
-    return loss / len(fake_feats_ms)
+    for f_feats in [f1_fake, f2_fake]:
+        loss = loss + F.mse_loss(f_feats[-1], torch.ones_like(f_feats[-1]))
+    loss = loss / 2.0
+    loss = loss + F.mse_loss(g_fake, torch.ones_like(g_fake))
+    return loss
 
 
 def feature_matching_loss(real_feats_ms, fake_feats_ms, n_layers=3):
+    """Feature matching from patch heads only."""
+    f1_real, f2_real, _ = real_feats_ms
+    f1_fake, f2_fake, _ = fake_feats_ms
+
     loss = 0.0
     count = 0
-    for rf_list, ff_list in zip(real_feats_ms, fake_feats_ms):
-        for rf, ff in zip(rf_list[:-1][:n_layers], ff_list[:-1][:n_layers]):
+    for r_list, f_list in [(f1_real, f1_fake), (f2_real, f2_fake)]:
+        for rf, ff in zip(r_list[:-1][:n_layers], f_list[:-1][:n_layers]):
             loss = loss + F.l1_loss(ff, rf.detach())
             count += 1
     return loss / max(count, 1)
