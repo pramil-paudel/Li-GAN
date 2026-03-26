@@ -254,90 +254,65 @@ class GlobalHead(nn.Module):
 
 class MultiScaleDiscriminator(nn.Module):
     """
-    Unconditional discriminator with two-way pressure:
-      Real:  secret_target  → score 1  (clean natural image distribution)
-      Fake:  G(rev_partial) → score 0  (G output must improve to score 1)
-      Fake:  rev_partial    → score 0  (explicitly rejects degraded input)
+    Two-scale patch discriminator. No global head — it caused colour misfiring.
+    No InstanceNorm — spectral norm only, D sees raw colour/brightness.
 
-    G is caught between:
-      - Push AWAY from rev_partial (artifact-contaminated, scores 0)
-      - Push TOWARD secret_target distribution (clean, scores 1)
-
-    This is genuine adversarial pressure — G must generate something
-    clean and natural, not just copy or slightly modify the input.
-
-    No InstanceNorm — colour/brightness are the primary distinguishing signal.
-    Two scales (patch + global) to catch both local texture and global stats.
+    Two-way pressure:
+      Real:  secret_target  → 1
+      Fake:  G(rev_partial) → 0
+      Fake:  rev_partial    → 0  (explicit negative, breaks copy trap)
     """
 
     def __init__(self, in_ch=3, base=64, leaky=0.2):
         super().__init__()
-        self.patch1 = PatchHead(in_ch=in_ch, base=base,    leaky=leaky)
-        self.patch2 = PatchHead(in_ch=in_ch, base=base,    leaky=leaky)
-        self.glob   = GlobalHead(in_ch=in_ch, base=base//2, leaky=leaky)
+        self.patch1 = PatchHead(in_ch=in_ch, base=base, leaky=leaky)
+        self.patch2 = PatchHead(in_ch=in_ch, base=base, leaky=leaky)
         self.pool   = nn.AvgPool2d(2, 2)
 
     def forward(self, x):
-        """x: (B, 3, 128, 128) — unconditional, judges image on its own merit."""
-        f1    = self.patch1(x)
-        f2    = self.patch2(self.pool(x))
-        g_out = self.glob(x)
-        return f1, f2, g_out
+        return (
+            self.patch1(x),
+            self.patch2(self.pool(x)),
+        )
 
 
 # ─────────────────────────── losses ───────────────────────────────────────────
 
 def d_loss_ms(real_feats_ms, fake_feats_ms, rp_feats_ms=None):
     """
-    LSGAN D loss.
-    real: secret_target  → 1
-    fake: G output       → 0
-    rp:   rev_partial    → 0  (explicit negative, breaks copy trap)
+    LSGAN D loss across two patch scales.
+    real: secret_target → 1
+    fake: G output      → 0
+    rp:   rev_partial   → 0  (explicit negative)
     """
-    f1_real, f2_real, g_real = real_feats_ms
-    f1_fake, f2_fake, g_fake = fake_feats_ms
-
-    # patch losses
     loss = 0.0
-    for r_feats, f_feats in [(f1_real, f1_fake), (f2_real, f2_fake)]:
+    for r_feats, f_feats in zip(real_feats_ms, fake_feats_ms):
         loss = loss + F.mse_loss(r_feats[-1], torch.ones_like(r_feats[-1]))
         loss = loss + F.mse_loss(f_feats[-1], torch.zeros_like(f_feats[-1]))
-    loss = loss / 2.0
+    loss = loss / len(real_feats_ms)
 
-    # global loss
-    loss = loss + F.mse_loss(g_real, torch.ones_like(g_real))
-    loss = loss + F.mse_loss(g_fake, torch.zeros_like(g_fake))
-
-    # rev_partial explicit negative — D rejects degraded input distribution
     if rp_feats_ms is not None:
-        f1_rp, f2_rp, g_rp = rp_feats_ms
-        for f_feats in [f1_rp, f2_rp]:
-            loss = loss + 0.5 * F.mse_loss(f_feats[-1], torch.zeros_like(f_feats[-1]))
-        loss = loss + 0.5 * F.mse_loss(g_rp, torch.zeros_like(g_rp))
+        rp_loss = 0.0
+        for rp_feats in rp_feats_ms:
+            rp_loss = rp_loss + F.mse_loss(rp_feats[-1], torch.zeros_like(rp_feats[-1]))
+        loss = loss + 0.5 * rp_loss / len(rp_feats_ms)
 
     return loss
 
 
 def g_adv_loss_ms(fake_feats_ms):
-    """LSGAN G adversarial loss — G must score 1 on both patch and global heads."""
-    f1_fake, f2_fake, g_fake = fake_feats_ms
-
+    """LSGAN G adversarial loss across two patch scales."""
     loss = 0.0
-    for f_feats in [f1_fake, f2_fake]:
+    for f_feats in fake_feats_ms:
         loss = loss + F.mse_loss(f_feats[-1], torch.ones_like(f_feats[-1]))
-    loss = loss / 2.0
-    loss = loss + F.mse_loss(g_fake, torch.ones_like(g_fake))
-    return loss
+    return loss / len(fake_feats_ms)
 
 
 def feature_matching_loss(real_feats_ms, fake_feats_ms, n_layers=3):
-    """Feature matching from patch heads only."""
-    f1_real, f2_real, _ = real_feats_ms
-    f1_fake, f2_fake, _ = fake_feats_ms
-
+    """Feature matching across two patch scales."""
     loss = 0.0
     count = 0
-    for r_list, f_list in [(f1_real, f1_fake), (f2_real, f2_fake)]:
+    for r_list, f_list in zip(real_feats_ms, fake_feats_ms):
         for rf, ff in zip(r_list[:-1][:n_layers], f_list[:-1][:n_layers]):
             loss = loss + F.l1_loss(ff, rf.detach())
             count += 1

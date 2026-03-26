@@ -82,17 +82,8 @@ def gan_swapped_zip(cover_loader, secret_loader, seed: int):
 # ─────────────────────────── schedules ───────────────────────────────────────
 
 def compute_adv_weights(epoch, total, warm=0.05):
-    """
-    Generation schedule:
-      [0, warm) — short warmup, ramp adversarial in
-      [warm, 1] — full adversarial + feature matching throughout
-    No late decay — adversarial is the primary driver for generation.
-    """
-    t = epoch / max(1, total - 1)
-    if t < warm:
-        u = t / warm
-        return float(u)   # w_adv ramps 0 -> 1.0
-    return 1.0
+    # kept for compat — actual weights come from compute_curriculum
+    return compute_curriculum(epoch, total)[3]  # w_adv
 
 
 def compute_d_controls(epoch):
@@ -326,12 +317,40 @@ class GanHistory:
 
 # ─────────────────────────── train / eval ─────────────────────────────────────
 
-# Loss weights — generation objective
-W_ADV  = 1.0    # adversarial: primary driver
-W_FM   = 2.0    # feature matching: stabiliser (was 10.0 — caused white collapse)
-W_PERC = 2.0    # perceptual: structural plausibility
-W_REC  = 0.5    # colour anchor: prevent collapse (was 0.1 — too weak)
-W_TV   = 1e-4   # total variation: mild smoothness
+# ─────────────────────────── curriculum loss schedule ────────────────────────
+#
+# Phase 1 (0 - 40%): Pure reconstruction
+#   G learns to remove artifact and correct colour via L1 + perceptual.
+#   No adversarial — G builds a clean foundation first.
+#   Expected: 22-23 dB by epoch 40.
+#
+# Phase 2 (40% - 100%): Generative refinement
+#   L1/MSE decay, adversarial + FM ramp in.
+#   G refines the clean foundation toward photorealism.
+#   Expected: 24-25 dB by epoch 100.
+
+def compute_curriculum(epoch, total):
+    t = epoch / max(total - 1, 1)
+    pivot = 0.4
+
+    if t < pivot:
+        # Phase 1: reconstruction only
+        u = t / pivot           # 0 -> 1 over phase 1
+        w_l1   = 10.0
+        w_mse  = 5.0
+        w_perc = 2.0
+        w_adv  = 0.0
+        w_fm   = 0.0
+    else:
+        # Phase 2: reconstruction decays, adversarial ramps
+        u = (t - pivot) / (1.0 - pivot)   # 0 -> 1 over phase 2
+        w_l1   = 10.0 * (1.0 - 0.9 * u)   # 10.0 -> 1.0
+        w_mse  = 5.0  * (1.0 - u)          # 5.0  -> 0.0
+        w_perc = 2.0                        # constant
+        w_adv  = u                          # 0.0  -> 1.0
+        w_fm   = 2.0 * u                    # 0.0  -> 2.0
+
+    return w_l1, w_mse, w_perc, w_adv, w_fm
 
 
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
@@ -340,18 +359,20 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
                     plateau_guard=None,     # unused in generation mode
                     scaler_G=None, scaler_D=None):
 
-    w_adv_epoch = compute_adv_weights(epoch, total=opt.gan_niter)
+    w_l1_e, w_mse_e, w_perc_e, w_adv_epoch, w_fm_e = compute_curriculum(epoch, opt.gan_niter)
     d_stride, sigma_epoch = compute_d_controls(epoch)
 
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
     Gm, Dm = Avg(), Avg()
 
-    writer.add_scalar('gan/w_adv',       w_adv_epoch, epoch)
-    writer.add_scalar('gan/d_stride',    d_stride,    epoch)
+    writer.add_scalar('gan/w_adv',    w_adv_epoch, epoch)
+    writer.add_scalar('gan/w_l1',     w_l1_e,      epoch)
+    writer.add_scalar('gan/w_perc',   w_perc_e,    epoch)
+    writer.add_scalar('gan/d_stride', d_stride,     epoch)
 
-    adv_sum = fm_sum = perc_sum = 0.0
+    adv_sum = fm_sum = perc_sum = rec_sum = 0.0
     dreal_sum = dfake_sum = 0.0
-    n_adv = n_fm = n_perc = n_dreal = n_dfake = 0
+    n_adv = n_fm = n_perc = n_rec = n_dreal = n_dfake = 0
 
     for batch_i, (cb, sb) in enumerate(gan_swapped_zip(cover_loader, secret_loader,
                                                         seed=opt.gan_perm_seed + epoch)):
@@ -383,15 +404,13 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             with torch.cuda.amp.autocast(enabled=scaler_D is not None):
                 real_feats_ms = D(real_in)
                 fake_feats_ms = D(fake_in)
-                # rev_partial as explicit negative — D learns to reject
-                # the degraded input distribution, not just G's output
                 rp_feats_ms   = D(rev_partial_norm)
                 loss_D = d_loss_ms(real_feats_ms, fake_feats_ms,
                                    rp_feats_ms=rp_feats_ms)
-                _, _, g_real = real_feats_ms
-                _, _, g_fake = fake_feats_ms
-                d_real = F.mse_loss(g_real, torch.ones_like(g_real))
-                d_fake = F.mse_loss(g_fake, torch.zeros_like(g_fake))
+                d_real = sum(F.mse_loss(fs[-1], torch.ones_like(fs[-1]))
+                             for fs in real_feats_ms) / len(real_feats_ms)
+                d_fake = sum(F.mse_loss(fs[-1], torch.zeros_like(fs[-1]))
+                             for fs in fake_feats_ms) / len(fake_feats_ms)
 
             if scaler_D is not None:
                 scaler_D.scale(loss_D).backward()
@@ -412,31 +431,35 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # ── G step ───────────────────────────────────────────────────────────
         optG.zero_grad(set_to_none=True)
 
+        w_l1, w_mse, w_perc, w_adv_now, w_fm = compute_curriculum(epoch, opt.gan_niter)
+
         with torch.cuda.amp.autocast(enabled=scaler_G is not None):
             fake   = G(rev_partial_norm)
             fake01 = to_01(fake)
             tgt01  = to_01(secret_target_norm)
 
-            # adversarial — fool D into thinking output is real
-            fake_feats_ms = D(fake)
-            adv = g_adv_loss_ms(fake_feats_ms)
+            # reconstruction (phase 1 dominant, decays in phase 2)
+            l1_loss  = (fake01 - tgt01).abs().mean()
+            mse_loss = F.mse_loss(fake01, tgt01)
 
-            # feature matching — G matches D's activations of clean secret images
-            with torch.no_grad():
-                real_feats_ms = D(secret_target_norm)
-            fm = feature_matching_loss(real_feats_ms, fake_feats_ms)
-
-            # perceptual — output should look structurally like the secret
+            # perceptual — constant throughout
             p_loss = perceptual_loss(vgg, fake01.clamp(0, 1), tgt01.clamp(0, 1))
 
-            tv = tv_loss(fake01)
+            # adversarial + FM (phase 2 only, zero in phase 1)
+            adv = torch.tensor(0.0, device=device)
+            fm  = torch.tensor(0.0, device=device)
+            if w_adv_now > 0.0:
+                fake_feats_ms = D(fake)
+                adv = g_adv_loss_ms(fake_feats_ms)
+                with torch.no_grad():
+                    real_feats_ms = D(secret_target_norm)
+                fm = feature_matching_loss(real_feats_ms, fake_feats_ms)
 
-            # No L1/MSE anchor — removing it forces G to deviate from rev_partial
-            # and generate genuinely. Perceptual + FM + adv provide all guidance.
-            loss_G = (w_adv_epoch * W_ADV  * adv +
-                      w_adv_epoch * W_FM   * fm  +
-                      W_PERC               * p_loss +
-                      W_TV                 * tv)
+            loss_G = (w_l1       * l1_loss  +
+                      w_mse      * mse_loss  +
+                      w_perc     * p_loss    +
+                      w_adv_now  * adv       +
+                      w_fm       * fm)
 
         if scaler_G is not None:
             scaler_G.scale(loss_G).backward()
@@ -448,32 +471,36 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
             optG.step()
 
-        writer.add_scalar('gan/adv_term',  _scalar(adv),    epoch * 1000 + batch_i)
-        writer.add_scalar('gan/fm_term',   _scalar(fm),     epoch * 1000 + batch_i)
-        writer.add_scalar('gan/perc_term', _scalar(p_loss), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/l1_term',   _scalar(l1_loss),  epoch * 1000 + batch_i)
+        writer.add_scalar('gan/mse_term',  _scalar(mse_loss), epoch * 1000 + batch_i)
+        writer.add_scalar('gan/perc_term', _scalar(p_loss),   epoch * 1000 + batch_i)
+        writer.add_scalar('gan/adv_term',  _scalar(adv),      epoch * 1000 + batch_i)
+        writer.add_scalar('gan/fm_term',   _scalar(fm),       epoch * 1000 + batch_i)
 
         Gm.update(loss_G.item(), covers.size(0))
-        adv_sum  += float(adv.item());    n_adv  += 1
-        fm_sum   += float(fm.item());     n_fm   += 1
-        perc_sum += float(p_loss.item()); n_perc += 1
+        adv_sum  += float(adv.item());      n_adv  += 1
+        fm_sum   += float(fm.item());       n_fm   += 1
+        perc_sum += float(p_loss.item());   n_perc += 1
+        rec_sum  += float(l1_loss.item());  n_rec  += 1
 
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
     print_log(msg, logPath, debug=opt.debug)
     writer.add_scalar('gan/G_loss_avg', Gm.avg, epoch)
     writer.add_scalar('gan/D_loss_avg', Dm.avg, epoch)
 
+    w_l1, w_mse, w_perc, w_adv_now, w_fm = compute_curriculum(epoch, opt.gan_niter)
     return {
         "g_loss": Gm.avg,
         "d_loss": Dm.avg,
         "adv":    adv_sum  / max(1, n_adv),
         "fm":     fm_sum   / max(1, n_fm),
         "perc":   perc_sum / max(1, n_perc),
-        "rec":    0.0,
+        "rec":    rec_sum  / max(1, n_rec),
         "d_real": dreal_sum / max(1, n_dreal),
         "d_fake": dfake_sum / max(1, n_dfake),
-        "w_adv":  w_adv_epoch,
-        "l1_lambda": W_PERC,
-        "w_perc":    W_PERC,
+        "w_adv":  w_adv_now,
+        "l1_lambda": w_l1,
+        "w_perc":    w_perc,
     }
 
 
