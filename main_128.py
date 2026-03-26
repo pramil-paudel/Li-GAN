@@ -68,6 +68,7 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 if __name__ == '__main__':
     train_gan_only = True
     opt = build_args()
+    opt.gan_lambda_l1 = 2.0  # override argparse default (50.0) for polishing regime
 
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
     opt.batchSize = default_bs
