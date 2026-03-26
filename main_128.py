@@ -12,7 +12,8 @@ from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import LambdaLR
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
-from gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
+# from gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
+from new_gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
 from stego.SwinReveal128 import RevealNet128
 from stego_run import (
@@ -65,14 +66,14 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = False
+    train_gan_only = True
     opt = build_args()
 
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
     opt.batchSize = default_bs
     # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_03_2025_03-27-52_AM_test/"
-    # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Nov_17_2025_10-33-38_PM_test/"
-    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/128_DIV2K_OP/"
+    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g018_Mar_25_2026_01-36-47_PM_test/"
+    # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/128_DIV2K_OP/"
 
     # exp naming & paths
     cur_time = time.strftime('%b_%d_%Y_%I-%M-%S_%p', time.localtime())
