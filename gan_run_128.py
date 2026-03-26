@@ -20,7 +20,7 @@ from torchvision.models import vgg16, VGG16_Weights
 
 from stego_run import forward_h_r, print_log
 from stego.Stego_Utlis import compute_metrics
-from stego.SimpleGAN import ArtifactRefiner, MultiScaleDiscriminator, d_ls_losses_ms, g_ls_loss_ms
+from stego.SimpleGANTwo import ArtifactRefiner, MultiScaleDiscriminator, d_ls_losses_ms, g_ls_loss_ms
 
 
 # ─────────────────────────── tensor helpers ───────────────────────────────────
