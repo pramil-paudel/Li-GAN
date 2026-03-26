@@ -379,7 +379,8 @@ class GanHistory:
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
                     device, opt, logPath, writer,
                     vgg: VGGPerceptual = None,
-                    plateau_guard: PlateauGuard = None):
+                    plateau_guard: PlateauGuard = None,
+                    scaler_G=None, scaler_D=None):
     """
     Single GAN epoch.
 
@@ -387,7 +388,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
     does not persist across experiments as function-level attributes.
     """
     # ── schedules (computed once, no duplication) ─────────────────────────────
-    cur_l1   = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=8.0)
+    cur_l1   = compute_l1_lambda(epoch, total=opt.gan_niter, high=opt.gan_lambda_l1, low=1.0)
     alpha_mse = compute_alpha_mse(epoch, total=opt.gan_niter)
     w_adv_epoch, w_perc_epoch = compute_adv_perc_weights(epoch, total=opt.gan_niter)
     d_stride, sigma_epoch = compute_d_controls(epoch, cycle_len=getattr(opt, "gan_d_cycle", 20))
@@ -433,10 +434,19 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             real_in = add_instance_noise(secret_target_norm, sigma=sigma_epoch)
             fake_in = add_instance_noise(fake.detach(), sigma=sigma_epoch)
 
-            d_real, d_fake, loss_D = d_ls_losses(D(real_in), D(fake_in))
-            loss_D.backward()
-            torch.nn.utils.clip_grad_norm_(D.parameters(), 0.5)
-            optD.step()
+            with torch.cuda.amp.autocast(enabled=scaler_D is not None):
+                d_real, d_fake, loss_D = d_ls_losses(D(real_in), D(fake_in))
+
+            if scaler_D is not None:
+                scaler_D.scale(loss_D).backward()
+                scaler_D.unscale_(optD)
+                torch.nn.utils.clip_grad_norm_(D.parameters(), 0.5)
+                scaler_D.step(optD)
+                scaler_D.update()
+            else:
+                loss_D.backward()
+                torch.nn.utils.clip_grad_norm_(D.parameters(), 0.5)
+                optD.step()
 
             Dm.update(loss_D.item(), covers.size(0))
             dreal_sum += float(d_real.item()); n_dreal += 1
@@ -447,32 +457,40 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
         # ── G step ───────────────────────────────────────────────────────────
         optG.zero_grad(set_to_none=True)
 
-        fake    = G(rev_partial_norm)
-        fake01  = to_01(fake)
-        tgt01   = to_01(secret_target_norm)
+        with torch.cuda.amp.autocast(enabled=scaler_G is not None):
+            fake    = G(rev_partial_norm)
+            fake01  = to_01(fake)
+            tgt01   = to_01(secret_target_norm)
 
-        mse  = F.mse_loss(fake01, tgt01)
-        l1u  = (fake01 - tgt01).abs().mean()
-        rec  = (1.0 - alpha_mse) * l1u + alpha_mse * mse
+            mse  = F.mse_loss(fake01, tgt01)
+            l1u  = (fake01 - tgt01).abs().mean()
+            rec  = (1.0 - alpha_mse) * l1u + alpha_mse * mse
 
-        p_loss = perceptual_loss(vgg, fake01.clamp(0, 1), tgt01.clamp(0, 1))
+            p_loss = perceptual_loss(vgg, fake01.clamp(0, 1), tgt01.clamp(0, 1))
 
-        adv = torch.tensor(0.0, device=device)
-        if w_adv_epoch > 0.0:
-            adv = g_ls_loss(D(fake))
+            adv = torch.tensor(0.0, device=device)
+            if w_adv_epoch > 0.0:
+                adv = g_ls_loss(D(fake))
 
-        # damp adv/perc if reconstruction has stalled
-        w_adv_now, w_perc_now = w_adv_epoch, w_perc_epoch
-        if plateau_guard is not None and plateau_guard.update(float(rec.item())):
-            w_adv_now  *= 0.4
-            w_perc_now *= 0.7
+            # damp adv/perc if reconstruction has stalled
+            w_adv_now, w_perc_now = w_adv_epoch, w_perc_epoch
+            if plateau_guard is not None and plateau_guard.update(float(rec.item())):
+                w_adv_now  *= 0.4
+                w_perc_now *= 0.7
 
-        tv = 1e-4 * tv_loss(fake01)
-        # Polishing loss: light anchor + strong perceptual + meaningful adversarial
-        loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + tv
-        loss_G.backward()
-        torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)  # tight clip throughout
-        optG.step()
+            tv = 1e-4 * tv_loss(fake01)
+            loss_G = cur_l1 * rec + w_perc_now * p_loss + w_adv_now * adv + tv
+
+        if scaler_G is not None:
+            scaler_G.scale(loss_G).backward()
+            scaler_G.unscale_(optG)
+            torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
+            scaler_G.step(optG)
+            scaler_G.update()
+        else:
+            loss_G.backward()
+            torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
+            optG.step()
 
         writer.add_scalar('gan/adv_term',  _scalar(adv),    epoch * 1000 + batch_i)
         writer.add_scalar('gan/rec_term',  _scalar(rec),    epoch * 1000 + batch_i)
