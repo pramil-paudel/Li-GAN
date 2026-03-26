@@ -20,7 +20,7 @@ from torchvision.models import vgg16, VGG16_Weights
 
 from stego_run import forward_h_r, print_log
 from stego.Stego_Utlis import compute_metrics
-from stego.SimpleGAN import UNetRefiner, PatchDiscriminator64
+from stego.SimpleGANTwo import ArtifactRefiner, MultiScaleDiscriminator, d_ls_losses_ms, g_ls_loss_ms
 
 
 # ─────────────────────────── tensor helpers ───────────────────────────────────
@@ -435,7 +435,11 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             fake_in = add_instance_noise(fake.detach(), sigma=sigma_epoch)
 
             with torch.cuda.amp.autocast(enabled=scaler_D is not None):
-                d_real, d_fake, loss_D = d_ls_losses(D(real_in), D(fake_in))
+                real_preds = D(real_in)
+                fake_preds = D(fake_in)
+                loss_D = d_ls_losses_ms(real_preds, fake_preds)
+                d_real = sum(F.mse_loss(r, torch.ones_like(r))  for r in real_preds) / len(real_preds)
+                d_fake = sum(F.mse_loss(f, torch.zeros_like(f)) for f in fake_preds) / len(fake_preds)
 
             if scaler_D is not None:
                 scaler_D.scale(loss_D).backward()
@@ -470,7 +474,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
 
             adv = torch.tensor(0.0, device=device)
             if w_adv_epoch > 0.0:
-                adv = g_ls_loss(D(fake))
+                adv = g_ls_loss_ms(D(fake))
 
             # damp adv/perc if reconstruction has stalled
             w_adv_now, w_perc_now = w_adv_epoch, w_perc_epoch
@@ -550,13 +554,11 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader,
 # ─────────────────────────── build ────────────────────────────────────────────
 
 def build_gan(device, opt):
-    # res_scale=0.15: G makes small, decisive corrections rather than
-    # blending 50% of its output with the input (which mutes all changes).
-    G = UNetRefiner(base=96, res_scale=0.15).to(device)
+    G = ArtifactRefiner(base=64, res_scale=0.35).to(device)
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 128, 128, device=device))
 
-    D = PatchDiscriminator64(in_ch=3, base=64).to(device)
+    D = MultiScaleDiscriminator(in_ch=3, base=64).to(device)
     with torch.no_grad():
         _ = D(torch.zeros(1, 3, 128, 128, device=device))
 
