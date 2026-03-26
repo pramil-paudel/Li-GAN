@@ -328,10 +328,10 @@ class GanHistory:
 
 # Loss weights — generation objective
 W_ADV  = 1.0    # adversarial: primary driver
-W_FM   = 10.0   # feature matching: primary stabiliser
+W_FM   = 2.0    # feature matching: stabiliser (was 10.0 — caused white collapse)
 W_PERC = 2.0    # perceptual: structural plausibility
-W_REC  = 0.1    # colour anchor: prevent full hallucination
-W_TV   = 1e-5   # total variation: mild smoothness
+W_REC  = 0.5    # colour anchor: prevent collapse (was 0.1 — too weak)
+W_TV   = 1e-4   # total variation: mild smoothness
 
 
 def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, optD,
@@ -431,7 +431,7 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
             tv = tv_loss(fake01)
 
             loss_G = (w_adv_epoch * W_ADV  * adv +
-                      W_FM                 * fm  +
+                      w_adv_epoch * W_FM   * fm  +   # FM ramps in with adv
                       W_PERC               * p_loss +
                       W_REC                * rec +
                       W_TV                 * tv)
