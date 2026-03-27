@@ -334,21 +334,20 @@ def compute_curriculum(epoch, total):
     pivot = 0.4
 
     if t < pivot:
-        # Phase 1: reconstruction only
-        u = t / pivot           # 0 -> 1 over phase 1
+        # Phase 1: pure reconstruction
         w_l1   = 10.0
         w_mse  = 5.0
         w_perc = 2.0
         w_adv  = 0.0
         w_fm   = 0.0
     else:
-        # Phase 2: reconstruction decays, adversarial ramps
+        # Phase 2: reconstruction stays strong, adversarial ramps slowly
         u = (t - pivot) / (1.0 - pivot)   # 0 -> 1 over phase 2
-        w_l1   = 10.0 * (1.0 - 0.9 * u)   # 10.0 -> 1.0
-        w_mse  = 5.0  * (1.0 - u)          # 5.0  -> 0.0
+        w_l1   = 10.0 * (1.0 - 0.5 * u)   # 10.0 -> 5.0  (was -> 1.0)
+        w_mse  = 5.0  * (1.0 - 0.5 * u)   # 5.0  -> 2.5  (was -> 0.0)
         w_perc = 2.0                        # constant
-        w_adv  = u                          # 0.0  -> 1.0
-        w_fm   = 2.0 * u                    # 0.0  -> 2.0
+        w_adv  = 0.3 * u                    # 0.0  -> 0.3  (was -> 1.0)
+        w_fm   = 1.0 * u                    # 0.0  -> 1.0  (was -> 2.0)
 
     return w_l1, w_mse, w_perc, w_adv, w_fm
 
@@ -361,6 +360,13 @@ def gan_train_epoch(epoch, cover_loader, secret_loader, Hnet, Rnet, G, D, optG, 
 
     w_l1_e, w_mse_e, w_perc_e, w_adv_epoch, w_fm_e = compute_curriculum(epoch, opt.gan_niter)
     d_stride, sigma_epoch = compute_d_controls(epoch)
+
+    # halve both LRs when entering phase 2 — G needs stability, D is already trained
+    pivot_epoch = int(opt.gan_niter * 0.4)
+    if epoch == pivot_epoch:
+        for pg in optG.param_groups: pg['lr'] *= 0.5
+        for pg in optD.param_groups: pg['lr'] *= 0.5
+        print_log(f"[GAN] Phase 2 start — LRs halved at epoch {epoch}", logPath, debug=False)
 
     Hnet.eval(); Rnet.eval(); G.train(); D.train()
     Gm, Dm = Avg(), Avg()
@@ -539,12 +545,12 @@ def build_gan(device, opt):
     with torch.no_grad():
         _ = G(torch.zeros(1, 3, 128, 128, device=device))
 
-    # Unconditional D: judges image on its own merit
-    # Two-way pressure via explicit rev_partial negative in d_loss_ms
     D = MultiScaleDiscriminator(in_ch=3, base=64).to(device)
     with torch.no_grad():
         _ = D(torch.zeros(1, 3, 128, 128, device=device))
 
+    # D at 0.1x G LR — D learns boundary quickly, keeping it slow
+    # prevents it dominating G's adversarial signal in phase 2
     optG = torch.optim.Adam(G.parameters(), lr=opt.gan_lr,       betas=(0.5, 0.999))
-    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.5, betas=(0.5, 0.999))
+    optD = torch.optim.Adam(D.parameters(), lr=opt.gan_lr * 0.1, betas=(0.5, 0.999))
     return G, D, optG, optD
