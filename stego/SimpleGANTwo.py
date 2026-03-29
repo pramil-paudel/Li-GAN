@@ -106,33 +106,27 @@ class UpBlock(nn.Module):
 
 class ConditionalGenerator(nn.Module):
     """
-    Conditional generator for photorealistic secret image generation.
-
+    Conditional generator for steganographic artifact removal.
     Input:  rev_partial (B, 3, 128, 128) in [-1, 1]
-    Output: generated image (B, 3, 128, 128) in [-1, 1] via tanh
+    Output: (B, 3, 128, 128) in [-1, 1]
 
-    Architecture:
-      - Standard UNet encoder (extracts structure from rev_partial)
-      - Strong bottleneck with dilated ResBlocks (semantic compression)
-      - Decoder with gated skips (gate init=0, learns to open selectively)
-      - tanh output — no residual, G generates the image freely
-
-    The gated skips are the key design choice:
-      - At init: gate=0, decoder sees no encoder features → stable training
-      - During training: gates open as needed, selectively using content
-        from encoder while ignoring artifact-contaminated features
+    Key fixes:
+      - res_scale=1.0: delta is not artificially suppressed
+      - head NOT zero-initialised: kaiming init lets delta start meaningful
+      - GatedSkip init changed from 0 to 0.5: skips open faster
     """
 
-    def __init__(self, base=64, style_dim=None):  # style_dim ignored, compat only
+    def __init__(self, base=64, style_dim=None, res_scale=1.0):
         super().__init__()
         b = base
+        self.res_scale = res_scale
 
         # encoder
-        self.stem = ConvGN(3, b, k=7, s=1, p=3)         # 128x128
-        self.d1   = Down(b,     b*2)                      # 64x64
-        self.d2   = Down(b*2,   b*4)                      # 32x32
-        self.d3   = Down(b*4,   b*8)                      # 16x16
-        self.d4   = Down(b*8,   b*8)                      # 8x8
+        self.stem = ConvGN(3, b, k=7, s=1, p=3)
+        self.d1   = Down(b,     b*2)
+        self.d2   = Down(b*2,   b*4)
+        self.d3   = Down(b*4,   b*8)
+        self.d4   = Down(b*8,   b*8)
 
         # bottleneck
         self.bot  = nn.Sequential(
@@ -144,41 +138,41 @@ class ConditionalGenerator(nn.Module):
         )
 
         # decoder with gated skips
-        # skip_ch matches encoder output at each level
-        self.u4 = UpBlock(b*8, b*8, b*4)    # skip=e4 (b*8)
-        self.u3 = UpBlock(b*4, b*8, b*2)    # skip=e3 (b*8)
-        self.u2 = UpBlock(b*2, b*4, b)      # skip=e2 (b*4)
-        self.u1 = UpBlock(b,   b*2, b)      # skip=e1 (b*2)
-        self.u0 = UpBlock(b,   b,   b)      # skip=stem (b)
+        self.u4 = UpBlock(b*8, b*8, b*4)
+        self.u3 = UpBlock(b*4, b*8, b*2)
+        self.u2 = UpBlock(b*2, b*4, b)
+        self.u1 = UpBlock(b,   b*2, b)
+        self.u0 = UpBlock(b,   b,   b)
 
-        # output head — no tanh, predicts residual delta
+        # output head — kaiming init, delta is not suppressed
         self.head = nn.Sequential(
             ConvGN(b, b//2, 3, 1, 1),
             nn.Conv2d(b//2, 3, 1)
         )
-        # initialise head to near-zero so output ≈ x_in at epoch 0
-        nn.init.zeros_(self.head[-1].weight)
-        nn.init.zeros_(self.head[-1].bias)
 
         self._init_weights()
+        # open gates to 0.5 after general init — skips contribute from epoch 0
+        for m in self.modules():
+            if isinstance(m, GatedSkip):
+                nn.init.constant_(m.gate, 0.5)
 
     def forward(self, x_in):
-        s  = self.stem(x_in)    # (B, b,   128, 128)
-        e1 = self.d1(s)         # (B, b*2,  64,  64)
-        e2 = self.d2(e1)        # (B, b*4,  32,  32)
-        e3 = self.d3(e2)        # (B, b*8,  16,  16)
-        e4 = self.d4(e3)        # (B, b*8,   8,   8)
+        s  = self.stem(x_in)
+        e1 = self.d1(s)
+        e2 = self.d2(e1)
+        e3 = self.d3(e2)
+        e4 = self.d4(e3)
 
-        z  = self.bot(e4)       # (B, b*8,   8,   8)
+        z  = self.bot(e4)
 
-        z  = self.u4(z,  e4)   # (B, b*4,  16,  16)
-        z  = self.u3(z,  e3)   # (B, b*2,  32,  32)
-        z  = self.u2(z,  e2)   # (B, b,    64,  64)
-        z  = self.u1(z,  e1)   # (B, b,    64,  64) -> upsample to 128
-        z  = self.u0(z,  s)    # (B, b,   128, 128)
+        z  = self.u4(z,  e4)
+        z  = self.u3(z,  e3)
+        z  = self.u2(z,  e2)
+        z  = self.u1(z,  e1)
+        z  = self.u0(z,  s)
 
         delta = self.head(z)
-        return (x_in + delta).clamp(-1.0, 1.0)
+        return (x_in + self.res_scale * delta).clamp(-1.0, 1.0)
 
     def _init_weights(self):
         for m in self.modules():
