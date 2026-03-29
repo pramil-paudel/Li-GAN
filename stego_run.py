@@ -81,7 +81,7 @@ def tfms_secret(train=True, img_size=64):
     ])
 
 
-def load_folders(root, bs, workers, cover_size=128, secret_size=64):
+def load_folders(root, bs, workers, cover_size=128, secret_size=128):
     # separate per-stream transforms
     def folder_cov(p, train):
         return datasets.ImageFolder(p, transform=tfms_cover(train=train, img_size=cover_size))
