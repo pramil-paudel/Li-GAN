@@ -259,13 +259,16 @@ def convert_into_lensless_center(input_tensor: torch.Tensor, center_hw: int = 12
 #   RECON (full lensless sensor -> scene)
 # =========================
 def reconstruct_an_image(image):
-    image = np.array(image).transpose(2, 0, 1).astype(np.float32)
+    image = np.array(image)
+    image = image.transpose(2, 0, 1).astype(np.float32)
 
-    psf = create_mask_for_lensless()
+    psf = create_mask_for_lensless()   # <-- only psf now
+
     fullLength = numSensorPix + numScenePix - 1
     crop_img = make_center_cropper(numScenePix, fullLength)
 
     psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
+
     lambda_snr = float(np.sqrt(std))
     eps = 1e-8
     denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
@@ -273,15 +276,15 @@ def reconstruct_an_image(image):
     xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
     xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
 
-    if np.any(xhat):
+    all_zero = not np.any(xhat)
+    if not all_zero:
         global_min = xhat.min()
         global_max = xhat.max()
-        xhat = (xhat - global_min) / max(global_max - global_min, eps)
-
-    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0).clip(0.0, 1.0)
-
-    # return float32 HWC [0,1] — no uint8 cast
-    return xhat.transpose(1, 2, 0).astype(np.float32)
+        span = max(global_max - global_min, eps)
+        xhat = (xhat - global_min) / span
+    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
+    xhat = (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
+    return xhat
 
 
 # =========================
