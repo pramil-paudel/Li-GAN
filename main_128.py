@@ -73,7 +73,7 @@ if __name__ == '__main__':
     device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
     opt.batchSize = default_bs
     # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_03_2025_03-27-52_AM_test/"
-    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g018_Mar_25_2026_01-36-47_PM_test/"
+    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/"
     # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/128_DIV2K_OP/"
 
     # exp naming & paths
