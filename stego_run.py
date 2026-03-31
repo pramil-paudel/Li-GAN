@@ -169,41 +169,75 @@ def _resize_antialiased(x, size=(64, 64)):
         return F.interpolate(x, size=size, mode="bicubic", align_corners=False)
 
 
-def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
-    # Comment out 2, 7 and 8 for normal image testing
+# def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
+#     # Comment out 2, 7 and 8 for normal image testing
+#
+#     # 1) Resize secret to 64×64
+#     secrets = _resize_antialiased(secrets, size=secret_scene_processing_size)
+#
+#     # # 2) Convert secret into lensless domain (no gradient propagation)
+#     with torch.no_grad():
+#         lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
+#
+#     # 3) Diagnostic LSB embedding (not used directly in forward pass)
+#     # int_cont = embed_lsb_2bits_batch(covers, lensless)
+#     int_cont = covers
+#
+#     # 4) Generate container
+#     container = Hnet(covers, secrets)
+#
+#     # 5) Cover fidelity
+#     loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
+#
+#     # 6) Reveal
+#     rev_secret = Rnet(container)
+#     if isinstance(rev_secret, tuple):
+#         rev_secret = rev_secret[0]
+#
+#     # 7) Partial reconstruction received image from the network
+#     rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
+#     # 8) Reconstruction to create ground truth of the lensless image
+#     rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
+#
+#     # 8) Secret fidelity
+#     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
+#
+#     return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
 
-    # 1) Resize secret to 64×64
+
+def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
+
     secrets = _resize_antialiased(secrets, size=secret_scene_processing_size)
 
-    # # 2) Convert secret into lensless domain (no gradient propagation)
+    # normalise to [-1,1] for networks
+    covers_11  = covers  * 2.0 - 1.0
+    secrets_11 = secrets * 2.0 - 1.0
+
     with torch.no_grad():
         lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
+        # lensless is [0,1] — normalise to [-1,1] to match rev_secret
+        lensless_11 = lensless * 2.0 - 1.0
 
-    # 3) Diagnostic LSB embedding (not used directly in forward pass)
-    # int_cont = embed_lsb_2bits_batch(covers, lensless)
     int_cont = covers
 
-    # 4) Generate container
-    container = Hnet(covers, secrets)
+    # Hnet now gets correct [-1,1] input
+    container = Hnet(covers_11, secrets_11)       # [-1,1] in, [-1,1] out
 
-    # 5) Cover fidelity
-    loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
+    loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers_11)
 
-    # 6) Reveal
     rev_secret = Rnet(container)
     if isinstance(rev_secret, tuple):
         rev_secret = rev_secret[0]
 
-    # 7) Partial reconstruction received image from the network
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
-    # 8) Reconstruction to create ground truth of the lensless image
-    rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
+    rev_partial  = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
+    rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless_11).to(device)
 
-    # 8) Secret fidelity
-    loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
+    loss_R = loss_R_simple_two(rev_secret, lensless_11, container, w_neg=0.2)
 
-    return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
+    # convert container back to [0,1] for display/metrics
+    container_01 = container * 0.5 + 0.5
 
+    return container_01, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
 
 def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
                 optimizerH, optimizerR, cut_off_epoch=100):
