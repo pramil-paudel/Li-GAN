@@ -66,7 +66,7 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = False
+    train_gan_only = True
     opt = build_args()
     opt.gan_lambda_l1 = 8.0   # restoration regime: enough pressure to remove grid artifacts
 

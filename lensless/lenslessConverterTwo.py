@@ -287,11 +287,10 @@ def reconstruct_an_image(image):
 
     all_zero = not np.any(xhat)
     if not all_zero:
-        # per-channel min/max with keepdims
-        ch_min = np.amin(xhat, axis=(1, 2), keepdims=True)
-        ch_max = np.amax(xhat, axis=(1, 2), keepdims=True)
-        span = np.maximum(ch_max - ch_min, eps)
-        xhat = (xhat - ch_min) / span
+        global_min = xhat.min()
+        global_max = xhat.max()
+        span = max(global_max - global_min, eps)
+        xhat = (xhat - global_min) / span
     xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
     xhat = (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
     return xhat
