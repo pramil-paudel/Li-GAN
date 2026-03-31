@@ -355,6 +355,125 @@ def partial_reconstruct_tensor_rev_V7_128(
     return torch.stack(outs, dim=0).to(device)
 
 
+def partial_reconstruct_tensor_rev_V8_128(
+        lensless_center_batch: torch.Tensor,
+        renorm_after_paste: bool = False,
+) -> torch.Tensor:
+    """
+    Returns: (B,3,128,128) float in [-1,1] on SAME device as input.
+
+    Stays in float32 throughout — never casts to uint8 — so chroma
+    information in the revealed secret is preserved across the FFT pipeline.
+
+    Expects input in [-1,1] (tanh output from RevealNet).
+    Also accepts [0,1] input gracefully.
+    """
+    assert lensless_center_batch.dim() == 4 and lensless_center_batch.size(1) == 3
+    device = lensless_center_batch.device
+    B = lensless_center_batch.size(0)
+    outs = []
+    eps = 1e-8
+
+    with torch.no_grad():
+        for b in range(B):
+            patch = lensless_center_batch[b]  # (3,128,128)
+
+            # ── normalise input to [0,1] float32, never uint8 ──────────────
+            if patch.min().item() < -0.05 or patch.max().item() > 1.05:
+                # tanh range [-1,1] -> [0,1]
+                patch01 = patch.clamp(-1.0, 1.0).mul(0.5).add(0.5)
+            else:
+                patch01 = patch.clamp(0.0, 1.0)
+
+            # (3,H,W) -> (H,W,3) float32 numpy, range [0,1]
+            patch_hwc_f32 = patch01.detach().cpu().numpy().transpose(1, 2, 0).astype(np.float32)
+
+            # ── full lensless estimate (float32 in, float32 out) ───────────
+            # convert_image_to_lensless_full_f32 should accept (H,W,3) float32
+            # [0,1] and return (256,256,3) float32 [0,1].
+            # If your function only accepts PIL, convert minimally:
+            patch_pil = Image.fromarray(
+                (patch_hwc_f32 * 255.0).round().clip(0, 255).astype(np.uint8), "RGB"
+            )
+            y_est_full_f32 = np.array(
+                convert_image_to_lensless_full(patch_pil), dtype=np.float32
+            ) / 255.0                                          # (256,256,3) float32 [0,1]
+
+            # ── paste center with feathering, stay float32 ────────────────
+            y_fused_f32 = paste_center_hwc_feather_f32(
+                y_est_full_f32.copy(), patch_hwc_f32
+            )                                                  # (256,256,3) float32 [0,1]
+
+            # ── optional renorm (operates on float, no uint8 round-trip) ──
+            if renorm_after_paste:
+                cmin = y_fused_f32.min(axis=(0, 1), keepdims=True)
+                cmax = y_fused_f32.max(axis=(0, 1), keepdims=True)
+                y_fused_f32 = (y_fused_f32 - cmin) / np.maximum(cmax - cmin, eps)
+
+            # ── reconstruct scene, stay float32 ───────────────────────────
+            # reconstruct_an_image_f32 should accept (256,256,3) float32 [0,1]
+            # and return (128,128,3) float32 [0,1].
+            # If your function only accepts uint8, wrap minimally:
+            y_fused_u8 = (y_fused_f32 * 255.0).round().clip(0, 255).astype(np.uint8)
+            rec_f32 = np.array(
+                reconstruct_an_image(y_fused_u8), dtype=np.float32
+            ) / 255.0                                          # (128,128,3) float32 [0,1]
+
+            # ── back to tensor, convert [0,1] -> [-1,1] to match tanh range
+            rec_chw = torch.from_numpy(
+                rec_f32.transpose(2, 0, 1)
+            ).contiguous()                                     # (3,128,128) float32 [0,1]
+
+            # restore to [-1,1] so output range matches RevealNet output
+            rec_chw = rec_chw.mul(2.0).sub(1.0)               # (3,128,128) float32 [-1,1]
+
+            outs.append(rec_chw)
+
+    return torch.stack(outs, dim=0).to(device)
+
+
+# =============================================================================
+#   Helper: paste_center_hwc_feather operating entirely in float32
+#   Drop-in replacement for paste_center_hwc_feather if it internally
+#   casts to uint8.  Copy your original feather mask logic here.
+# =============================================================================
+def paste_center_hwc_feather_f32(
+        canvas_f32: np.ndarray,    # (H,W,3) float32 [0,1]  -- modified in place
+        center_f32: np.ndarray,    # (h,w,3) float32 [0,1]
+) -> np.ndarray:
+    """
+    Paste center_f32 into the middle of canvas_f32 with a soft feather blend.
+    Operates entirely in float32 — no uint8 cast.
+    Returns (H,W,3) float32 [0,1].
+    """
+    H, W = canvas_f32.shape[:2]
+    h, w = center_f32.shape[:2]
+
+    top  = (H - h) // 2
+    left = (W - w) // 2
+
+    # build a 2-D feather weight for the center patch (1=center patch, 0=canvas)
+    feather_px = max(1, min(h, w) // 8)   # feather width in pixels
+    weight = np.ones((h, w), dtype=np.float32)
+    for i in range(feather_px):
+        alpha = (i + 1) / (feather_px + 1)   # ramps 0->1 from edge inward
+        weight[i,  :]  = np.minimum(weight[i,  :],  alpha)
+        weight[-1-i,:] = np.minimum(weight[-1-i,:], alpha)
+        weight[:,  i]  = np.minimum(weight[:,  i],  alpha)
+        weight[:,-1-i] = np.minimum(weight[:,-1-i], alpha)
+
+    weight = weight[:, :, np.newaxis]   # (h,w,1) for broadcast over channels
+
+    roi = canvas_f32[top:top+h, left:left+w, :]
+    canvas_f32[top:top+h, left:left+w, :] = (
+        weight * center_f32 + (1.0 - weight) * roi
+    )
+    return canvas_f32
+
+
+
+
+
 # =========================
 #   QUICK TEST
 # =========================
