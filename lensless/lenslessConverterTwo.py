@@ -183,33 +183,25 @@ def create_mask_for_lensless() -> np.ndarray:
 #   FORWARD (scene -> lensless full sensor)
 # =========================
 def convert_image_to_lensless_full(pil_image: Image.Image) -> np.ndarray:
-    """
-    Input : PIL RGB
-    Output: full lensless measurement uint8 HWC (numSensorPix,numSensorPix,3) = (256,256,3)
-    """
     img = pil_image.convert("RGB").resize((numScenePix, numScenePix), resample=Image.BICUBIC)
     img = np.asarray(img, dtype=np.float32) / 255.0
-    img = img.transpose(2, 0, 1).astype(np.float64)  # CHW
+    img = img.transpose(2, 0, 1).astype(np.float64)
 
     psf = create_mask_for_lensless()
-
-    full_len = numSensorPix + numScenePix - 1  # 256+128-1=383
+    full_len = numSensorPix + numScenePix - 1
     crop_sensor = make_center_cropper(numSensorPix, full_len)
 
     psf_fft = np.fft.fft2(psf, s=(full_len, full_len))
     img_fft = np.fft.fft2(img, s=(full_len, full_len), axes=(1, 2))
-    y_fft = psf_fft * img_fft
-    y_full = np.fft.ifft2(y_fft, axes=(1, 2)).real  # (C,383,383)
+    y = crop_sensor(np.fft.ifft2(psf_fft * img_fft, axes=(1, 2)).real)
 
-    y = crop_sensor(y_full)  # (C,256,256)
-
-    # Normalize per-channel
     eps = 1e-8
-    ch_min = np.amin(y, axis=(1, 2), keepdims=True)
-    ch_max = np.amax(y, axis=(1, 2), keepdims=True)
-    y = (y - ch_min) / np.maximum(ch_max - ch_min, eps)
+    global_min = y.min()
+    global_max = y.max()
+    y = (y - global_min) / max(global_max - global_min, eps)
 
-    return (y * 255.0).clip(0, 255).astype(np.uint8).transpose(1, 2, 0)  # HWC
+    # return float32 HWC [0,1] — no uint8 cast
+    return y.astype(np.float32).transpose(1, 2, 0)
 
 
 def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) -> torch.Tensor:
@@ -268,16 +260,13 @@ def convert_into_lensless_center(input_tensor: torch.Tensor, center_hw: int = 12
 #   RECON (full lensless sensor -> scene)
 # =========================
 def reconstruct_an_image(image):
-    image = np.array(image)
-    image = image.transpose(2, 0, 1).astype(np.float32)
+    image = np.array(image).transpose(2, 0, 1).astype(np.float32)
 
-    psf = create_mask_for_lensless()   # <-- only psf now
-
+    psf = create_mask_for_lensless()
     fullLength = numSensorPix + numScenePix - 1
     crop_img = make_center_cropper(numScenePix, fullLength)
 
     psf_fft = np.fft.fft2(psf, s=[fullLength, fullLength])
-
     lambda_snr = float(np.sqrt(std))
     eps = 1e-8
     denom = (np.abs(psf_fft) ** 2) + max(lambda_snr, eps)
@@ -285,15 +274,15 @@ def reconstruct_an_image(image):
     xhat_fft = (np.conjugate(psf_fft) * np.fft.fft2(image, s=[fullLength, fullLength], axes=[1, 2])) / denom
     xhat = crop_img(np.fft.fftshift(np.fft.ifft2(xhat_fft, axes=[1, 2]).real, axes=[1, 2]))
 
-    all_zero = not np.any(xhat)
-    if not all_zero:
+    if np.any(xhat):
         global_min = xhat.min()
         global_max = xhat.max()
-        span = max(global_max - global_min, eps)
-        xhat = (xhat - global_min) / span
-    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
-    xhat = (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
-    return xhat
+        xhat = (xhat - global_min) / max(global_max - global_min, eps)
+
+    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0).clip(0.0, 1.0)
+
+    # return float32 HWC [0,1] — no uint8 cast
+    return xhat.transpose(1, 2, 0).astype(np.float32)
 
 
 # =========================
