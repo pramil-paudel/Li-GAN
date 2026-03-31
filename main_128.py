@@ -154,10 +154,10 @@ if __name__ == '__main__':
     # (optional) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
-                                        map_location='cpu'))
+                                        map_location='cpu'),  strict = False)
+
         Rnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netR.pth"),
                                         map_location='cpu'))
-
     if opt.ngpu > 1:
         Hnet = nn.DataParallel(Hnet).to(device)
         Rnet = nn.DataParallel(Rnet).to(device)
