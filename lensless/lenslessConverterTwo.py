@@ -192,16 +192,15 @@ def convert_image_to_lensless_full(pil_image: Image.Image) -> np.ndarray:
     crop_sensor = make_center_cropper(numSensorPix, full_len)
 
     psf_fft = np.fft.fft2(psf, s=(full_len, full_len))
-    img_fft = np.fft.fft2(img, s=(full_len, full_len), axes=(1, 2))
-    y = crop_sensor(np.fft.ifft2(psf_fft * img_fft, axes=(1, 2)).real)
+    y = crop_sensor(np.fft.ifft2(psf_fft * np.fft.fft2(img, s=(full_len, full_len), axes=(1,2)), axes=(1,2)).real)
 
     eps = 1e-8
     global_min = y.min()
     global_max = y.max()
     y = (y - global_min) / max(global_max - global_min, eps)
 
-    # return float32 HWC [0,1] — no uint8 cast
-    return y.astype(np.float32).transpose(1, 2, 0)
+    # keep uint8 return — callers expect this
+    return (y * 255.0).clip(0, 255).astype(np.uint8).transpose(1, 2, 0)
 
 
 def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) -> torch.Tensor:
