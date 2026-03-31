@@ -203,38 +203,63 @@ def convert_image_to_lensless_full(pil_image: Image.Image) -> np.ndarray:
     return (y * 255.0).clip(0, 255).astype(np.uint8).transpose(1, 2, 0)
 
 
-def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) -> torch.Tensor:
-    """
-    input_tensor: (B,3,128,128) in [0,1] or [-1,1]
-    returns     : (B,3,128,128) lensless center crop in [0,1]
-
-    Matches the 64×64 version behaviour:
-      - relies on convert_image_to_lensless_full() to do normalisation
-      - NO extra min/max normalisation here
-    """
+def convert_into_lensless(input_tensor, center_size=(128, 128)):
     image_array = []
-
     with torch.no_grad():
         for img in input_tensor.detach().cpu():
-            img01 = img
-            # tensor -> uint8 HWC
+
+            # handle both [-1,1] and [0,1] input
+            if img.min().item() < -0.05:
+                img01 = img.clamp(-1.0, 1.0) * 0.5 + 0.5  # [-1,1] -> [0,1]
+            else:
+                img01 = img.clamp(0.0, 1.0)
+
             img_np = (img01.numpy().transpose(1, 2, 0) * 255.0).astype(np.uint8)
             pil_img = Image.fromarray(img_np, "RGB")
 
-            # full lensless 256×256 (already normalised inside)
-            lensless_u8 = convert_image_to_lensless_full(pil_img)  # (256,256,3) uint8
-            lensless01 = lensless_u8.astype(np.float32) / 255.0  # [0,1]
+            lensless_u8 = convert_image_to_lensless_full(pil_img)
+            lensless_f32 = lensless_u8.astype(np.float32) / 255.0
 
-            # center crop to 128×128
-            H, W, _ = lensless01.shape
+            H, W, _ = lensless_f32.shape
             ch, cw = center_size
-            sh = (H - ch) // 2
-            sw = (W - cw) // 2
-            center = lensless01[sh:sh + ch, sw:sw + cw, :]  # (128,128,3)
-
-            image_array.append(center.transpose(2, 0, 1))  # CHW
+            sh, sw = (H - ch) // 2, (W - cw) // 2
+            center = lensless_f32[sh:sh+ch, sw:sw+cw, :]
+            image_array.append(center.transpose(2, 0, 1))
 
     return torch.from_numpy(np.stack(image_array)).float().to(input_tensor.device)
+
+# def convert_into_lensless(input_tensor: torch.Tensor, center_size=(128, 128)) -> torch.Tensor:
+#     """
+#     input_tensor: (B,3,128,128) in [0,1] or [-1,1]
+#     returns     : (B,3,128,128) lensless center crop in [0,1]
+#
+#     Matches the 64×64 version behaviour:
+#       - relies on convert_image_to_lensless_full() to do normalisation
+#       - NO extra min/max normalisation here
+#     """
+#     image_array = []
+#
+#     with torch.no_grad():
+#         for img in input_tensor.detach().cpu():
+#             img01 = img
+#             # tensor -> uint8 HWC
+#             img_np = (img01.numpy().transpose(1, 2, 0) * 255.0).astype(np.uint8)
+#             pil_img = Image.fromarray(img_np, "RGB")
+#
+#             # full lensless 256×256 (already normalised inside)
+#             lensless_u8 = convert_image_to_lensless_full(pil_img)  # (256,256,3) uint8
+#             lensless01 = lensless_u8.astype(np.float32) / 255.0  # [0,1]
+#
+#             # center crop to 128×128
+#             H, W, _ = lensless01.shape
+#             ch, cw = center_size
+#             sh = (H - ch) // 2
+#             sw = (W - cw) // 2
+#             center = lensless01[sh:sh + ch, sw:sw + cw, :]  # (128,128,3)
+#
+#             image_array.append(center.transpose(2, 0, 1))  # CHW
+#
+#     return torch.from_numpy(np.stack(image_array)).float().to(input_tensor.device)
 
 
 def convert_into_lensless_center(input_tensor: torch.Tensor, center_hw: int = 128) -> torch.Tensor:
