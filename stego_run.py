@@ -195,7 +195,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
         rev_secret = rev_secret[0]
 
     # 7) Partial reconstruction received image from the network
-    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V8_128(rev_secret).to(device)
+    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
     # 8) Reconstruction to create ground truth of the lensless image
     rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
 
