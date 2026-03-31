@@ -126,35 +126,99 @@ def load_folders(root, bs, workers, cover_size=128, secret_size=128):
 
 
 # -------------------------- plotting --------------------------
-def to_grid_img(t):
+def to_grid_img(t, auto_norm=False):
+    """
+    Convert tensor to displayable HWC numpy array in [0,1].
+
+    Handles:
+      - [-1,1] tensors  -> shift to [0,1]
+      - [0,1]  tensors  -> use as-is
+      - auto_norm=True  -> min/max stretch (only for diff maps)
+    """
     t = t.detach().cpu()
-    if t.ndim == 4 and t.size(1) in (1, 3): t = t[0]
-    if t.ndim == 3 and t.size(0) in (1, 3): t = t.permute(1, 2, 0)
-    a = t.numpy()
-    a = (a - a.min()) / (a.max() - a.min() + 1e-8)
+    if t.ndim == 4 and t.size(1) in (1, 3):
+        t = t[0]
+    if t.ndim == 3 and t.size(0) in (1, 3):
+        t = t.permute(1, 2, 0)
+    a = t.numpy().astype(np.float32)
+
+    if auto_norm:
+        # stretch to [0,1] — only use for diff maps
+        a = (a - a.min()) / (a.max() - a.min() + 1e-8)
+    elif a.min() < -0.05:
+        # [-1,1] range — shift to [0,1]
+        a = a * 0.5 + 0.5
+    # else already [0,1], use as-is
+
     return np.clip(a, 0, 1)
 
 
-def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec, save_path, metrics=None, n=6):
-    titles = ["Cover", "Container", "Secret", "Recovered Secret", "Partial Reconstruction",
-              "Diff(Cont-Cov)"]
-    stacks = [cover, cont, secret_lensless, rec_secret, partial_rec, cont - cover]
-    r = len(stacks)
+def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec,
+                      save_path, metrics=None, n=6):
+    """
+    Rows:
+      Cover                : [0,1]   direct display
+      Container            : [-1,1]  shift to [0,1]
+      Secret               : [0,1]   direct display  (raw lensless target)
+      Recovered Secret     : [-1,1]  shift to [0,1]  (Rnet tanh output)
+      Partial Recon        : [0,1]   direct display
+      Diff(Cont-Cov)       : small values, auto-norm to show residual
+    """
+    titles = [
+        "Cover",
+        "Container",
+        "Secret",
+        "Recovered Secret",
+        "Partial Reconstruction",
+        "Diff(Cont-Cov)"
+    ]
+
+    # auto_norm flags per row
+    # True = stretch min/max (diff map), False = range-aware display
+    auto_norms = [False, False, False, False, False, True]
+
     n = min(n, cover.size(0))
+    diff = cont.detach() - cover  # compute diff before any conversion
+
+    stacks = [
+        cover,
+        cont.detach(),
+        secret_lensless,
+        rec_secret.detach(),
+        partial_rec.detach(),
+        diff,
+    ]
+
+    r = len(stacks)
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
+
     for i in range(r):
         for j in range(n):
             axes[i, j].axis("off")
-            img = to_grid_img(stacks[i][j])
+            img = to_grid_img(stacks[i][j], auto_norm=auto_norms[i])
             axes[i, j].imshow(img)
-            if i == 0: axes[i, j].set_title(f"#{j + 1}", fontsize=11)
-        axes[i, 0].annotate(titles[i], xy=(0, 0.5), xytext=(-35, 0), xycoords='axes fraction',
-                            textcoords='offset points', ha='right', va='center', fontsize=10, fontweight='bold')
+            if i == 0:
+                axes[i, j].set_title(f"#{j + 1}", fontsize=11)
+
+        axes[i, 0].annotate(
+            titles[i],
+            xy=(0, 0.5), xytext=(-35, 0),
+            xycoords='axes fraction', textcoords='offset points',
+            ha='right', va='center', fontsize=10, fontweight='bold'
+        )
+
     if metrics:
         for j in range(min(n, len(metrics))):
-            psnr, ssim, rmse = float(metrics[j]["PSNR"]), float(metrics[j]["SSIM"]), float(metrics[j]["RMSE"])
-            axes[-1, j].text(0.5, -0.25, f"PSNR {psnr:.2f}\nSSIM {ssim:.3f}\nRMSE {rmse:.5f}",
-                             ha='center', va='top', fontsize=9, transform=axes[-1, j].transAxes)
+            psnr = float(metrics[j]["PSNR"])
+            ssim = float(metrics[j]["SSIM"])
+            rmse = float(metrics[j]["RMSE"])
+            axes[-1, j].text(
+                0.5, -0.25,
+                f"PSNR {psnr:.2f}\nSSIM {ssim:.3f}\nRMSE {rmse:.5f}",
+                ha='center', va='top', fontsize=9,
+                transform=axes[-1, j].transAxes
+            )
+
     make_dirs(os.path.dirname(save_path))
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
