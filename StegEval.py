@@ -261,10 +261,22 @@ def run_inference(loader, Hnet, Rnet, device, max_batches=None):
     for i, batch in enumerate(loader):
         if max_batches and i >= max_batches:
             break
+
+        # handle all three loader shapes:
+        #   PairedFolderDataset  → (Tensor, Tensor)
+        #   load_folders ZipLoader → ((Tensor, label), (Tensor, label))
+        #   synthetic _dummy     → (Tensor, Tensor)
         if isinstance(batch, (list, tuple)) and len(batch) == 2:
-            cover_batch, secret_batch = batch
-        else:                                   # ZipLoader → two sub-batches
-            (cover_batch,), (secret_batch,) = batch
+            a, b = batch
+            # ZipLoader yields two sub-batches, each may be a (tensor, label) tuple
+            cover_batch  = a[0] if isinstance(a, (list, tuple)) else a
+            secret_batch = b[0] if isinstance(b, (list, tuple)) else b
+        else:
+            raise ValueError(f"Unexpected batch format: {type(batch)}")
+
+        if not isinstance(cover_batch, torch.Tensor):
+            raise TypeError(f"Expected Tensor for cover_batch, got {type(cover_batch)}")
+
         cover_batch  = cover_batch.to(device)
         secret_batch = secret_batch.to(device)
 
