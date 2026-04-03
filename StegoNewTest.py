@@ -62,7 +62,7 @@ def get_args():
                                             "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",    default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size",  type=int, default=4)
-    p.add_argument("--out_dir",     default="./eval_output_band_analysis_4")
+    p.add_argument("--out_dir",     default="./eval_output_band_analysis_5")
     p.add_argument("--device",      default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--max_batches", type=int, default=None)
     return p.parse_args()
@@ -389,7 +389,7 @@ def _save(fig, stem, out_dir):
 # ══════════════════════════════════════════════════════════════════════════════
 def plot_roc(fpr, tpr, roc_auc, out_dir):
     fig, ax = _make_fig()
-    ax.set_title("ROC Curve — Blind SRM Steganalyzer")
+    ax.set_title("ROC Curve (Blind SRM)")
     ax.fill_between(fpr, tpr, alpha=0.08, color=C_COVER)
     ax.plot(fpr, tpr, color=C_COVER, lw=1.6, label=fr"Swin-H  (AUC $=$ {roc_auc:.4f})")
     ax.plot([0,1],[0,1], color=C_RANDOM, lw=1.0, ls="--", label="Chance level")
@@ -404,7 +404,7 @@ def plot_roc(fpr, tpr, roc_auc, out_dir):
 def plot_score_hist(sc_c, sc_s, out_dir):
     from scipy.stats import gaussian_kde
     fig, ax = _make_fig()
-    ax.set_title("Blind Detection Score Distribution")
+    ax.set_title("Detection Score Distribution")
     lo = min(sc_c.min(), sc_s.min()); hi = max(sc_c.max(), sc_s.max())
     xs = np.linspace(lo, hi, 500)
     for sc, col, ls_style, marker, label in [
@@ -422,7 +422,7 @@ def plot_score_hist(sc_c, sc_s, out_dir):
 
 def plot_dct(dct_cover_mean, dct_stego_mean, out_dir):
     fig, ax = _make_fig(double=True, h=_ROW_H)
-    ax.set_title("DCT Coefficient Magnitude Distribution")
+    ax.set_title("DCT Coefficient Distribution")
     x = np.arange(64); bw = 0.38
     ax.bar(x-bw/2, dct_cover_mean, width=bw, color=C_DCT_C, alpha=0.85,
            label="Cover", linewidth=0, zorder=3)
@@ -444,7 +444,7 @@ def plot_dct(dct_cover_mean, dct_stego_mean, out_dir):
 
 def plot_fft(fft_cover_mean, fft_stego_mean, out_dir):
     fig, ax = _make_fig()
-    ax.set_title("FFT Radial Energy Spectrum")
+    ax.set_title("FFT Radial Energy")
     x = np.arange(64)
     lc = np.log1p(fft_cover_mean); ls_fft = np.log1p(fft_stego_mean)
     ax.fill_between(x, lc, ls_fft, where=(ls_fft >= lc), alpha=0.12, color=C_STEGO)
@@ -652,8 +652,7 @@ def plot_06_cover_container(covers, containers, out_dir, n_bands=16):
 
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H),
                               gridspec_kw={"wspace": 0.38})
-    fig.suptitle("Plot 06: Cover vs Container Spectral Energy\n"
-                 "Embedding is invisible — distributions are identical", fontsize=11)
+    fig.suptitle("Cover vs Container Spectral Energy", fontsize=11)
     ax = axes[0]
     ax.plot(band_mids, cover_n, color=CB_BLUE,   lw=1.8, marker="o",
             markevery=2, label="Cover")
@@ -661,7 +660,7 @@ def plot_06_cover_container(covers, containers, out_dir, n_bands=16):
             markevery=2, label="Container (Hnet)")
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Normalised band energy (%)")
-    ax.set_title("Energy distribution"); ax.legend()
+    ax.set_title("Band energy (normalised)"); ax.legend()
     ax.text(0.97, 0.03,
             f"Pearson r = {r_val:.4f}\nKL div = {kl:.4f} nats",
             transform=ax.transAxes, fontsize=8.5, ha="right", va="bottom",
@@ -674,7 +673,7 @@ def plot_06_cover_container(covers, containers, out_dir, n_bands=16):
     ax.axhline(0, color=CB_BLACK, lw=0.8, alpha=0.5)
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Container - Cover (%)")
-    ax.set_title("Difference (near 0 = identical)")
+    ax.set_title("Container - Cover (difference)")
     ax.text(0.97, 0.97,
             f"Max |diff| : {max_diff:.4f}%\nMean |diff|: {mean_diff:.4f}%",
             transform=ax.transAxes, fontsize=8.5, ha="right", va="top",
@@ -735,7 +734,7 @@ def plot_07_lf_psnr(secrets, lensless_secrets, out_dir, n_cutoffs=20):
     peak_psnr = float(psnrs[peak_idx])
 
     fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H + 0.3))
-    fig.suptitle("LF Required for Scene Reconstruction\nWiener recon of LP-filtered lensless vs original secret scene", fontsize=11)
+    fig.suptitle("LF Required for Scene Reconstruction", fontsize=11)
     ax.plot(cutoffs, psnrs, color=CB_BLUE, lw=1.8,
             marker="o", markevery=3, label="PSNR (dB)")
     ax.axvspan(0, peak_f, alpha=0.09, color=CB_GREEN,
@@ -763,7 +762,7 @@ def plot_07_lf_psnr(secrets, lensless_secrets, out_dir, n_cutoffs=20):
     lines1, lbl1 = ax.get_legend_handles_labels()
     lines2, lbl2 = ax2.get_legend_handles_labels()
     ax.legend(lines1+lines2, lbl1+lbl2, fontsize=9, loc="lower left")
-    ax.set_xlabel("LF cutoff (fraction of max radial frequency)")
+    ax.set_xlabel("LF cutoff (fraction of max radial freq.)")
     ax.set_ylabel("PSNR (dB)")
     fig.tight_layout()
     _save(fig, "07_lf_required_for_recon", out_dir)
@@ -830,10 +829,7 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
 
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.3),
                               gridspec_kw={"wspace": 0.38})
-    fig.suptitle("LF Energy Preserved in Rnet Output\n"
-                 f"LF preservation: {lf_preservation*100:.1f}%  |  "
-                 f"Pearson r = {r_val:.4f}",
-                 fontsize=11)
+    fig.suptitle(f"LF Energy in Rnet Output  (preservation: {lf_preservation*100:.1f}%,  r = {r_val:.4f})", fontsize=11)
 
     ax = axes[0]
     ax.plot(band_mids, lens_n, color=CB_GREEN,  lw=1.8,
@@ -845,7 +841,7 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
     ax.axvspan(0, f_split, alpha=0.08, color=CB_GREEN)
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Normalised band energy (%)")
-    ax.set_title("Per-band energy")
+    ax.set_title("Per-band")
     ax.legend(fontsize=8.5)
     # stat box
     ax.text(0.97, 0.97,
@@ -877,7 +873,7 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
                 arrowprops=dict(arrowstyle="->", color=CB_PURPLE, lw=0.7))
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Cumulative energy (%)")
-    ax.set_title("Cumulative energy up to frequency f")
+    ax.set_title("Cumulative energy")
     ax.set_ylim(0, 105)
     ax.legend(fontsize=8.5)
     fig.tight_layout()
@@ -947,10 +943,7 @@ def plot_09_hf_injection(covers, containers, lensless_secrets,
 
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.3),
                               gridspec_kw={"wspace": 0.42})
-    fig.suptitle("HF Injection Claim — Statistical Verification\n"
-                 f"Pearson r(delta, secret LF) = {r_val:.4f}  |  "
-                 f"HF injection ratio = {hf_inject:.4f}",
-                 fontsize=11)
+    fig.suptitle(f"HF Injection: r = {r_val:.4f},  injection ratio = {hf_inject:.4f}", fontsize=11)
 
     # Left: per-band delta vs lensless energy overlay
     ax = axes[0]
@@ -970,7 +963,7 @@ def plot_09_hf_injection(covers, containers, lensless_secrets,
     ax.axvspan(f_split, 1.0,     alpha=0.06, color=CB_ORANGE)
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Delta energy (% of total cover)")
-    ax.set_title("Per-band: delta vs secret LF")
+    ax.set_title("Delta vs secret LF per band")
     from matplotlib.patches import Patch
     lines2, lbl2 = ax2.get_legend_handles_labels()
     ax.legend(handles=[
@@ -1008,7 +1001,7 @@ def plot_09_hf_injection(covers, containers, lensless_secrets,
     ax.set_yticks(ypos)
     ax.set_yticklabels(stat_labels, fontsize=8.5)
     ax.set_xlabel("Value")
-    ax.set_title("Key statistics\n(vertical bar = ideal)")
+    ax.set_title("Key statistics (| = ideal)")
     ax.legend(fontsize=8, loc="lower right")
     fig.tight_layout()
     _save(fig, "09_hf_injection_stats", out_dir)
@@ -1092,9 +1085,7 @@ def plot_10_information_flow(covers, containers, secrets,
     # ── Figure ────────────────────────────────────────────────────────────
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.5),
                               gridspec_kw={"wspace": 0.45})
-    fig.suptitle("Information Flow: Fraction of Secret Energy at Each Stage\n"
-                 f"Overall LF recovery efficiency: {overall_lf_eff*100:.1f}%",
-                 fontsize=11)
+    fig.suptitle(f"Information Flow — LF recovery: {overall_lf_eff*100:.1f}%", fontsize=11)
 
     # Left: Sankey-style bar chart — each stage as a stacked bar
     ax = axes[0]
@@ -1126,7 +1117,7 @@ def plot_10_information_flow(covers, containers, secrets,
     ax.set_xticks(x)
     ax.set_xticklabels(stages, fontsize=9)
     ax.set_ylabel("Fraction of secret total energy")
-    ax.set_title("Energy fraction at each stage")
+    ax.set_title("Energy per stage")
     ax.set_ylim(0, 1.15)
     ax.legend(fontsize=8, loc="upper right")
 
@@ -1160,8 +1151,8 @@ def plot_10_information_flow(covers, containers, secrets,
 
     ax.set_xticks(np.arange(4))
     ax.set_xticklabels(stage_labels, fontsize=9)
-    ax.set_ylabel("LF energy (% of secret total)")
-    ax.set_title("LF energy through pipeline\n(what matters for reconstruction)")
+    ax.set_ylabel("LF energy (% of secret)")
+
     ax.set_ylim(0, max(lf_fracs)*130)
 
     fig.tight_layout()
