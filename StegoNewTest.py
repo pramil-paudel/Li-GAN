@@ -221,8 +221,14 @@ def energy_profile(img_chw: torch.Tensor,
 # Data collection
 # ══════════════════════════════════════════════════════════════════════════════
 @torch.no_grad()
-def collect_data(loader, Hnet, Rnet, device, n_sample=50):
-    """One pass: returns covers, containers, secrets, lensless_secrets, rev_secrets."""
+def collect_data(data_dir, batch_size, Hnet, Rnet, device, n_sample=50):
+    """
+    Creates a fresh loader each call to avoid exhaustion.
+    Returns covers, containers, secrets, lensless_secrets, rev_secrets.
+    """
+    # always create a fresh loader
+    loader = get_loader(data_dir, batch_size)
+
     covers, containers, secrets = [], [], []
     lensless_secrets, rev_secrets = [], []
     collected = 0
@@ -239,10 +245,15 @@ def collect_data(loader, Hnet, Rnet, device, n_sample=50):
 
         if _NETS_AVAILABLE:
             try:
-                (cont, _, _lH, rev, _rp, _lR, lens) = forward_h_r(
-                    Hnet, Rnet, cov_b, sec_b, device, stage_train=False)
+                # forward_h_r returns:
+                # container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless
+                result = forward_h_r(Hnet, Rnet, cov_b, sec_b,
+                                     device, stage_train=False)
+                cont = result[0]   # container (stego cover)
+                rev  = result[3]   # rev_secret (Rnet output, lensless domain)
+                lens = result[6]   # lensless of secret
             except Exception as e:
-                print(f"  [warn] forward_h_r: {e}")
+                print(f"  [warn] forward_h_r failed: {e} — using basic Hnet/Rnet")
                 cont = Hnet(cov_b, sec_b)
                 rev  = Rnet(cont)
                 lens = sec_b
@@ -263,7 +274,11 @@ def collect_data(loader, Hnet, Rnet, device, n_sample=50):
 
         print(f"  collected {collected}/{n_sample}", end="\r")
 
-    print(f"  Collected {collected} image pairs.")
+    print(f"\n  Collected {collected} image pairs.")
+
+    if collected == 0:
+        raise RuntimeError("No data collected — check data_dir path and loader.")
+
     return covers, containers, secrets, lensless_secrets, rev_secrets
 
 
@@ -707,11 +722,11 @@ def main():
     print(f"[OK] Device: {device}  |  Output: {opt.out_dir}")
 
     Hnet, Rnet = build_networks(opt.ckpt_dir, device)
-    loader     = get_loader(opt.data_dir, opt.batch_size)
 
     print("\n-- Collecting data --")
     covers, containers, secrets, lensless_secrets, rev_secrets = collect_data(
-        loader, Hnet, Rnet, device, n_sample=opt.n_sample)
+        opt.data_dir, opt.batch_size, Hnet, Rnet, device,
+        n_sample=opt.n_sample)
 
     print(f"\n-- Generating 5 plots ({len(covers)} images) --\n")
 
