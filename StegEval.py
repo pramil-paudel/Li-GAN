@@ -30,8 +30,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.fft import fft2, fftshift
-from scipy.special import kl_div
-from scipy.spatial.distance import jensenshannon
+from scipy.special import kl_div  # kept for potential reuse
+from scipy.spatial.distance import jensenshannon  # kept for potential reuse
 from scipy.stats import entropy
 from sklearn.metrics import roc_curve, auc
 from torchvision import transforms
@@ -353,57 +353,138 @@ def run_inference(loader, Hnet, Rnet, device, max_batches=None):
 
 
 # ══════════════════════════════════════════════
-# KL / JS divergence
+# RS Steganalysis
 # ══════════════════════════════════════════════
-def pixel_histogram(images: list, bins: int = 256) -> np.ndarray:
-    """Normalised pixel-value histogram from a list of (C,H,W) tensors."""
-    pixels = np.concatenate([img.numpy().flatten() for img in images])
-    hist, _ = np.histogram(pixels, bins=bins, range=(0.0, 1.0), density=True)
-    hist = hist / hist.sum()
-    return hist.astype(np.float64)
+#
+# Fridrich et al. (2001) RS method.
+# Partitions image into pixel groups, applies a flipping mask F,
+# counts Regular (R), Singular (S), and Unusable (U) groups for
+# both +F (positive) and -F (negative) flipping.
+#
+# For a clean cover:  R_m ≈ R_{-m},  S_m ≈ S_{-m}
+# For an LSB-embedded image: R_m > R_{-m}, S_m < S_{-m}
+# Estimated embedding rate p̂ is found by solving a quadratic.
+#
+# We run this per-channel on 8-bit [0,255] pixel values.
+
+def _discriminant(group: np.ndarray) -> float:
+    """Smoothness measure f: sum of |p_{i+1} - p_i| for a 1-D pixel group."""
+    return float(np.sum(np.abs(np.diff(group.astype(np.int32)))))
 
 
-def simulate_lsb(covers: list) -> list:
-    """Simulate LSB embedding by flipping the LSB of the 8-bit representation."""
-    out = []
-    for c in covers:
-        arr = (c.clamp(0, 1).numpy() * 255).astype(np.uint8)
-        arr = (arr & 0xFE) | np.random.randint(0, 2, arr.shape, dtype=np.uint8)
-        out.append(torch.from_numpy(arr.astype(np.float32) / 255.0))
-    return out
+def _flip(group: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Apply LSB-flip mask: 0→no change, 1→flip LSB, -1→shift by ±1 (negative flip)."""
+    out = group.copy().astype(np.int32)
+    for i, m in enumerate(mask):
+        if m == 1:
+            out[i] ^= 1                              # flip LSB
+        elif m == -1:
+            # negative flipping: even→odd shift, odd→even shift
+            out[i] = out[i] - 1 if out[i] % 2 == 0 else out[i] + 1
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def simulate_dct(covers: list, strength: float = 0.03) -> list:
-    """Simulate DCT-domain embedding via small mid-frequency perturbation."""
-    out = []
-    for c in covers:
-        p = c.numpy().astype(np.float64)
-        for ch in range(3):
-            block = p[ch]
-            D = dct2(block)
-            # perturb mid-freq band
-            D[8:24, 8:24] += np.random.randn(16, 16) * strength
-            from scipy.fft import idctn
-            p[ch] = idctn(D, type=2, norm="ortho")
-        out.append(torch.from_numpy(p.astype(np.float32)).clamp(0, 1))
-    return out
+def rs_analysis_channel(channel_u8: np.ndarray,
+                         group_size: int = 4) -> dict:
+    """
+    Run RS analysis on a single 2-D uint8 channel.
+
+    Returns dict with keys:
+        Rm, Sm, R_m, S_m  — regular/singular counts for ±mask
+        p_hat             — estimated LSB embedding rate [0, 0.5]
+        d                 — RS discriminant (R_m - S_m) - (R_{-m} - S_{-m})
+    """
+    H, W  = channel_u8.shape
+    mask  = np.array([0, 1, 0, 1][:group_size])   # standard RS mask
+
+    Rm = Sm = R_m = S_m = n_groups = 0
+
+    for row in range(H):
+        for col in range(0, W - group_size + 1, group_size):
+            g = channel_u8[row, col:col + group_size]
+            f0 = _discriminant(g)
+
+            # positive flip
+            gp = _flip(g, mask)
+            fp = _discriminant(gp)
+            if   fp > f0: Rm  += 1
+            elif fp < f0: Sm  += 1
+
+            # negative flip
+            gn = _flip(g, -mask)
+            fn = _discriminant(gn)
+            if   fn > f0: R_m += 1
+            elif fn < f0: S_m += 1
+
+            n_groups += 1
+
+    if n_groups == 0:
+        return dict(Rm=0, Sm=0, R_m=0, S_m=0, p_hat=0.0, d=0.0)
+
+    # normalise
+    Rm  /= n_groups;  Sm  /= n_groups
+    R_m /= n_groups;  S_m /= n_groups
+
+    # solve quadratic for p̂  (Fridrich 2001, eq. 6)
+    # 2(d1+d0)x² + (d_{-0} - d_{-1} - d1 - 3d0)x + d0 - d_{-0} = 0
+    # simplified: a*p^2 + b*p + c = 0  where p = p_hat
+    a = 2.0 * (Rm + R_m - 2 * (Sm + S_m))
+    b = (R_m - Rm) + (Sm - S_m) - (R_m + Rm - 2.0 * (S_m + Sm))
+    c = (R_m - Rm) / 2.0 if abs(R_m - Rm) > 1e-10 else 0.0
+
+    p_hat = 0.0
+    if abs(a) > 1e-10:
+        disc = b**2 - 4*a*c
+        if disc >= 0:
+            r1 = (-b + math.sqrt(disc)) / (2*a)
+            r2 = (-b - math.sqrt(disc)) / (2*a)
+            # pick the root closest to [0, 0.5]
+            candidates = [r for r in (r1, r2) if 0.0 <= r <= 0.5]
+            p_hat = min(candidates) if candidates else 0.0
+
+    d = (Rm - Sm) - (R_m - S_m)   # RS discriminant; >0 → stego signal present
+
+    return dict(Rm=Rm, Sm=Sm, R_m=R_m, S_m=S_m,
+                p_hat=float(p_hat), d=float(d))
 
 
-def build_divergence_table(covers, stegos_swin):
-    """Compute KL and JS divergences between cover histogram and each method."""
-    eps = 1e-12
-    h_cover = pixel_histogram(covers)
-    lsb_stegos  = simulate_lsb(covers)
-    dct_stegos  = simulate_dct(covers)
+def rs_analysis_image(img_tensor: torch.Tensor) -> dict:
+    """
+    Run RS analysis on all three channels of a (C,H,W) float [0,1] tensor.
+    Returns averaged p_hat and per-channel d values.
+    """
+    arr = (img_tensor.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+    results = []
+    for ch in range(arr.shape[0]):
+        results.append(rs_analysis_channel(arr[ch]))
+    p_hat_mean = float(np.mean([r["p_hat"] for r in results]))
+    d_mean     = float(np.mean([r["d"]     for r in results]))
+    return {"p_hat": p_hat_mean, "d": d_mean}
 
-    rows = {}
-    for name, imgs in [("LSB", lsb_stegos), ("DCT-sim", dct_stegos), ("Swin (ours)", stegos_swin)]:
-        h = pixel_histogram(imgs)
-        h  = np.maximum(h, eps);  h_c = np.maximum(h_cover, eps)
-        kl = float(np.sum(kl_div(h_c, h)))           # scipy kl_div = p*log(p/q)-p+q
-        js = float(jensenshannon(h_c, h, base=2))
-        rows[name] = {"KL (cover→stego)": round(kl, 6), "JS divergence": round(js, 6)}
-    return rows
+
+def run_rs_on_lists(covers: list, stegos: list, n_sample: int = 200) -> dict:
+    """
+    Compute RS p̂ and discriminant d for cover and stego image lists.
+    Returns dict with keys: cover_phat, stego_phat, cover_d, stego_d (all lists).
+    """
+    n = min(n_sample, len(covers), len(stegos))
+    cover_phat, stego_phat = [], []
+    cover_d,    stego_d    = [], []
+
+    print(f"  Running RS analysis on {n} image pairs...", end="")
+    for i in range(n):
+        rc = rs_analysis_image(covers[i])
+        rs = rs_analysis_image(stegos[i])
+        cover_phat.append(rc["p_hat"]);  stego_phat.append(rs["p_hat"])
+        cover_d.append(rc["d"]);         stego_d.append(rs["d"])
+        if (i + 1) % 20 == 0:
+            print(f" {i+1}", end="", flush=True)
+    print()
+
+    return dict(cover_phat=np.array(cover_phat),
+                stego_phat=np.array(stego_phat),
+                cover_d=np.array(cover_d),
+                stego_d=np.array(stego_d))
 
 
 # ══════════════════════════════════════════════
@@ -631,38 +712,60 @@ def plot_fft(fft_cover_mean, fft_stego_mean, out_dir):
     return _save(fig, "04_fft_energy", out_dir)
 
 
-# ── 5. KL / JS divergence bar chart ───────────────────────────────────────────
-def plot_divergence_table(div_table, out_dir):
-    methods = list(div_table.keys())
-    kl_vals = [v["KL (cover→stego)"] for v in div_table.values()]
-    js_vals = [v["JS divergence"]    for v in div_table.values()]
+# ── 5. RS steganalysis ────────────────────────────────────────────────────────
+def plot_rs(rs_data: dict, out_dir: str):
+    """
+    Two-panel RS steganalysis figure:
+      Left  — estimated embedding rate p̂ distribution (cover vs stego)
+      Right — RS discriminant d distribution (cover vs stego)
+
+    For a clean cover image:  p̂ ≈ 0,  d ≈ 0
+    For a stego image:        p̂ > 0,  d > 0
+    """
+    from scipy.stats import gaussian_kde
 
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H))
-    fig.suptitle("Statistical Divergence: Cover vs. Stego Pixel Histograms",
-                 fontsize=11)
+    fig.suptitle("RS Steganalysis — Estimated Embedding Rate", fontsize=11)
 
-    bar_cols = [CB_BLUE, CB_GREEN, CB_ORANGE]
-    x = np.arange(len(methods))
-    bw = 0.5
-
-    for ax, vals, title, ylabel in [
-        (axes[0], kl_vals, "KL Divergence (cover $\\to$ stego)", "KL Divergence"),
-        (axes[1], js_vals, "Jensen–Shannon Divergence",           "JS Divergence"),
+    for ax, c_vals, s_vals, xlabel, title in [
+        (axes[0],
+         rs_data["cover_phat"], rs_data["stego_phat"],
+         r"Estimated Embedding Rate $\hat{p}$",
+         r"RS: Estimated Rate $\hat{p}$"),
+        (axes[1],
+         rs_data["cover_d"], rs_data["stego_d"],
+         r"RS Discriminant $d = (R_m - S_m) - (R_{-m} - S_{-m})$",
+         r"RS Discriminant $d$"),
     ]:
         ax.set_title(title)
-        bars = ax.bar(x, vals, width=bw,
-                      color=bar_cols[:len(methods)], linewidth=0, zorder=3)
-        ax.set_xticks(x);  ax.set_xticklabels(methods, rotation=15, ha="right")
-        ax.set_ylabel(ylabel)
-        ax.set_ylim(0, max(vals) * 1.28)
-        # value annotations
-        for bar, v in zip(bars, vals):
-            ax.text(bar.get_x() + bar.get_width() / 2,
-                    bar.get_height() + max(vals) * 0.03,
-                    f"{v:.2e}", ha="center", va="bottom", fontsize=8)
+        lo = min(c_vals.min(), s_vals.min())
+        hi = max(c_vals.max(), s_vals.max())
+        xs = np.linspace(lo - abs(hi - lo) * 0.05,
+                         hi + abs(hi - lo) * 0.05, 400)
+
+        for vals, col, ls_style, marker, lbl in [
+            (c_vals, C_COVER,  "-",  "o",
+             fr"Cover  ($\mu$={c_vals.mean():.4f})"),
+            (s_vals, C_STEGO,  "--", "s",
+             fr"Stego  ($\mu$={s_vals.mean():.4f})"),
+        ]:
+            if len(vals) > 1 and vals.std() > 1e-10:
+                kde = gaussian_kde(vals, bw_method="scott")
+                ys  = kde(xs)
+                ax.plot(xs, ys, color=col, ls=ls_style,
+                        marker=marker, markevery=40, label=lbl)
+                ax.fill_between(xs, ys, alpha=0.08, color=col)
+                ax.axvline(vals.mean(), color=col, lw=0.8, ls=":")
+
+        # reference line at 0 for both panels
+        ax.axvline(0, color=CB_BLACK, lw=0.6, ls="--", alpha=0.4,
+                   label="Ideal cover ($= 0$)")
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("Density")
+        ax.legend()
 
     fig.tight_layout()
-    return _save(fig, "05_kl_js_divergence", out_dir)
+    return _save(fig, "05_rs_steganalysis", out_dir)
 
 
 # ══════════════════════════════════════════════
@@ -696,28 +799,31 @@ def plot_all(det_scores, covers, stegos, out_dir):
     dct_cover_mean /= n_sample;  dct_stego_mean /= n_sample
     fft_cover_mean /= n_sample;  fft_stego_mean /= n_sample
 
-    div_table = build_divergence_table(covers[:n_sample], stegos[:n_sample])
+    div_table = None   # KL/JS removed — replaced by RS
     sc_c = np.array(det_scores["cover"])
     sc_s = np.array(det_scores["stego"])
+
+    # RS steganalysis (blind, per-image)
+    rs_data = run_rs_on_lists(covers, stegos, n_sample=n_sample)
 
     # save each plot
     p1 = plot_roc(fpr, tpr, roc_auc, out_dir)
     p2 = plot_score_hist(sc_c, sc_s, out_dir)
     p3 = plot_dct(dct_cover_mean, dct_stego_mean, out_dir)
     p4 = plot_fft(fft_cover_mean, fft_stego_mean, out_dir)
-    p5 = plot_divergence_table(div_table, out_dir)
+    p5 = plot_rs(rs_data, out_dir)
 
     # stdout summary
-    print("\n" + "="*54)
-    print(f"  AUC (blind SRM steganalyzer) : {roc_auc:.4f}")
-    print(f"  Cover score  μ ± σ           : {sc_c.mean():.5f} ± {sc_c.std():.5f}")
-    print(f"  Stego score  μ ± σ           : {sc_s.mean():.5f} ± {sc_s.std():.5f}")
-    print(f"  N images evaluated           : {len(covers)}")
-    print("-"*54)
-    print(f"  {'Method':<20} {'KL':>12}  {'JS':>12}")
-    for m, v in div_table.items():
-        print(f"  {m:<20} {v['KL (cover→stego)']:>12.6f}  {v['JS divergence']:>12.6f}")
-    print("="*54 + "\n")
+    print("\n" + "="*58)
+    print(f"  AUC (blind SRM steganalyzer)   : {roc_auc:.4f}")
+    print(f"  Cover SRM score  μ ± σ         : {sc_c.mean():.5f} ± {sc_c.std():.5f}")
+    print(f"  Stego SRM score  μ ± σ         : {sc_s.mean():.5f} ± {sc_s.std():.5f}")
+    print(f"  Cover RS p̂       μ ± σ         : {rs_data['cover_phat'].mean():.5f} ± {rs_data['cover_phat'].std():.5f}")
+    print(f"  Stego RS p̂       μ ± σ         : {rs_data['stego_phat'].mean():.5f} ± {rs_data['stego_phat'].std():.5f}")
+    print(f"  Cover RS d       μ ± σ         : {rs_data['cover_d'].mean():.5f} ± {rs_data['cover_d'].std():.5f}")
+    print(f"  Stego RS d       μ ± σ         : {rs_data['stego_d'].mean():.5f} ± {rs_data['stego_d'].std():.5f}")
+    print(f"  N images evaluated             : {len(covers)}")
+    print("="*58 + "\n")
 
     return p1, p2, p3, p4, p5
 
