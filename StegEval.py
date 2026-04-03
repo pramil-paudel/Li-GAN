@@ -224,21 +224,72 @@ def fft_energy(gray: np.ndarray, n_bins: int = 64) -> np.ndarray:
     return energy
 
 
-def detection_score(cover: torch.Tensor, stego: torch.Tensor) -> float:
+def _srm_kernels() -> torch.Tensor:
     """
-    Simple spatial steganalysis score: normalised L2 of the residual,
-    filtered through a high-pass Laplacian (simulates SRM-style analysis).
-    Higher → more detectable embedding.
+    3-filter SRM-inspired blind high-pass kernel bank (cover-free).
+
+    Filters:
+      F1 – 5x5 spam14v linear prediction residual  (SRM standard)
+      F2 – 3x3 Laplacian zero-padded to 5x5
+      F3 – 5x5 diagonal edge-difference predictor
+
+    Returns: (3, 1, 5, 5) float32 tensor.
     """
-    residual = (stego - cover).abs()                             # (C,H,W)
-    # 3×3 Laplacian of the residual as high-pass proxy
-    kern = torch.tensor([[0,-1,0],[-1,4,-1],[0,-1,0]],
-                        dtype=torch.float32, device=cover.device)
-    kern = kern.view(1, 1, 3, 3).expand(3, 1, 3, 3)
-    res_4d = residual.unsqueeze(0)                               # (1,C,H,W)
-    hp = F.conv2d(res_4d, kern, padding=1, groups=3)
-    score = hp.abs().mean().item()
-    return score
+    f1 = np.array([
+        [-1,  2, -2,  2, -1],
+        [ 2, -6,  8, -6,  2],
+        [-2,  8,-12,  8, -2],
+        [ 2, -6,  8, -6,  2],
+        [-1,  2, -2,  2, -1],
+    ], dtype=np.float32) / 12.0
+
+    f2 = np.zeros((5, 5), dtype=np.float32)
+    f2[1:4, 1:4] = np.array([[0,-1, 0],
+                              [-1, 4,-1],
+                              [ 0,-1, 0]], dtype=np.float32)
+
+    f3 = np.array([
+        [ 0,  0, -1,  0,  0],
+        [ 0, -1,  2, -1,  0],
+        [-1,  2,  0,  2, -1],
+        [ 0, -1,  2, -1,  0],
+        [ 0,  0, -1,  0,  0],
+    ], dtype=np.float32) / 4.0
+
+    kernels = np.stack([f1, f2, f3], axis=0)[:, np.newaxis, :, :]  # (3,1,5,5)
+    return torch.from_numpy(kernels)
+
+
+# build kernel bank once at module level
+_SRM_KERNELS: torch.Tensor = _srm_kernels()   # (3,1,5,5)
+
+
+def blind_srm_score(img: torch.Tensor) -> float:
+    """
+    Blind steganalysis score — NO cover image required.
+
+    Pipeline:
+      1. Grayscale conversion.
+      2. 3-filter SRM high-pass residual bank applied to the single image.
+      3. Responses truncated at ±T/255 (suppress strong edges, keep noise).
+      4. Score = mean |residual| / image energy  (contrast-normalised).
+
+    Natural images → low, stable score.
+    Stego images   → slightly elevated score due to embedding noise patterns.
+    """
+    gray = _to_gray_np(img)
+    gray_t = torch.from_numpy(gray).unsqueeze(0).unsqueeze(0)   # (1,1,H,W)
+
+    kernels = _SRM_KERNELS.to(gray_t.device)                    # (3,1,5,5)
+    residuals = F.conv2d(gray_t, kernels, padding=2)            # (1,3,H,W)
+
+    # truncate at ±T to suppress strong edges — focus on embedding noise
+    T = 3.0 / 255.0
+    residuals = residuals.clamp(-T, T)
+
+    img_energy = gray_t.abs().mean().item() + 1e-8
+    score = residuals.abs().mean().item() / img_energy
+    return float(score)
 
 
 # ══════════════════════════════════════════════
@@ -292,10 +343,9 @@ def run_inference(loader, Hnet, Rnet, device, max_batches=None):
             covers.append(c);  stegos.append(s)
             secrets.append(sc); reveals.append(rv)
 
-            # baseline cover-vs-cover score ≈ 0, stego score > 0
-            det_scores["cover"].append(
-                detection_score(c, c + 0.002 * torch.randn_like(c)))  # tiny noise floor
-            det_scores["stego"].append(detection_score(c, s))
+            # blind scores — no cover reference used
+            det_scores["cover"].append(blind_srm_score(c))
+            det_scores["stego"].append(blind_srm_score(s))
 
         print(f"  batch {i+1} done ({len(covers)} images total)", end="\r")
 
