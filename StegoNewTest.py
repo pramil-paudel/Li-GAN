@@ -1166,6 +1166,9 @@ def plot_10_information_flow(covers, containers, secrets,
 
     fig.tight_layout()
     _save(fig, "10_information_flow", out_dir)
+
+
+def main():
     opt = get_args()
     os.makedirs(opt.out_dir, exist_ok=True)
     device = torch.device(opt.device)
