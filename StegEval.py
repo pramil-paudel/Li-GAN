@@ -62,7 +62,7 @@ def get_args():
                                           "g017_Mar_31_2026_03-05-32_PM_test/checkPoints")
     p.add_argument("--data_dir",  default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size", type=int, default=4)
-    p.add_argument("--out_dir",   default="./eval_output")
+    p.add_argument("--out_dir",   default="./eval_output_new")
     p.add_argument("--device",    default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--max_batches", type=int, default=None,
                    help="Cap the number of test batches (useful for quick smoke-tests)")
