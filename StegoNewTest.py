@@ -32,8 +32,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.fft import fft2, fftshift
+from scipy.special import kl_div
+from scipy.spatial.distance import jensenshannon
+from scipy.stats import entropy
 from sklearn.metrics import roc_curve, auc
 from torchvision import transforms
+from torchvision.datasets import ImageFolder
 from torch.utils.data import DataLoader, Dataset
 from PIL import Image
 
@@ -58,7 +62,7 @@ def get_args():
                                             "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",    default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size",  type=int, default=4)
-    p.add_argument("--out_dir",     default="./eval_output_band_analysis")
+    p.add_argument("--out_dir",     default="./eval_output_band_analysis_2")
     p.add_argument("--device",      default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--max_batches", type=int, default=None)
     return p.parse_args()
@@ -662,37 +666,67 @@ def plot_06_cover_container(covers, containers, out_dir, n_bands=16):
 # ══════════════════════════════════════════════════════════════════════════════
 # Plot 07 — How much LF is needed for good reconstruction PSNR
 # ══════════════════════════════════════════════════════════════════════════════
-def plot_07_lf_psnr(lensless_secrets, rev_secrets, out_dir, n_cutoffs=20):
-    print("-- Plot 07: LF needed for reconstruction PSNR --")
+def plot_07_lf_psnr(secrets, lensless_secrets, out_dir, n_cutoffs=20):
+    """
+    Plot 1: LP-filter lensless at increasing cutoffs -> Wiener reconstruct -> PSNR vs secret.
+    Purely camera physics -- no Hnet/Rnet.
+    """
+    print("-- Plot 07: LF needed for scene reconstruction (camera forward) --")
     from skimage.metrics import peak_signal_noise_ratio as psnr_fn
     from skimage.metrics import structural_similarity as ssim_fn
+
+    _has_recon = False
+    if _NETS_AVAILABLE:
+        try:
+            from lensless.lenslessConverterTwo import reconstruct_an_image
+            from PIL import Image as _PIL
+            _has_recon = True
+        except Exception as e:
+            print(f"  [warn] reconstruct_an_image not available: {e}")
+
     cutoffs = np.linspace(0.02, 1.0, n_cutoffs)
-    psnrs = np.zeros(n_cutoffs); ssims = np.zeros(n_cutoffs)
-    n = len(lensless_secrets)
+    psnrs   = np.zeros(n_cutoffs)
+    ssims   = np.zeros(n_cutoffs)
+    n = len(secrets)
+
     for ci, fc in enumerate(cutoffs):
         ps, ss = [], []
         for i in range(n):
-            lp    = radial_lp_filter(lensless_secrets[i], fc)
-            rev   = rev_secrets[i].numpy().transpose(1, 2, 0)
-            lp_np = lp.numpy().transpose(1, 2, 0)
-            ps.append(psnr_fn(lp_np, rev, data_range=1.0))
-            ss.append(ssim_fn(lp_np, rev, channel_axis=2, data_range=1.0))
-        psnrs[ci] = np.mean(ps); ssims[ci] = np.mean(ss)
+            lp = radial_lp_filter(lensless_secrets[i], fc)
+            if _has_recon:
+                lp_u8 = (lp.numpy().transpose(1,2,0)*255).clip(0,255).astype(np.uint8)
+                recon_u8 = reconstruct_an_image(_PIL.fromarray(lp_u8, "RGB"))
+                recon_np = recon_u8.astype(np.float32) / 255.0
+            else:
+                recon_np = lp.numpy().transpose(1,2,0)
+            sec_np = secrets[i].numpy().transpose(1,2,0)
+            if sec_np.shape != recon_np.shape:
+                from PIL import Image as _PIL2
+                rp = _PIL2.fromarray((recon_np*255).clip(0,255).astype(np.uint8))
+                rp = rp.resize((sec_np.shape[1], sec_np.shape[0]))
+                recon_np = np.array(rp).astype(np.float32)/255.0
+            ps.append(psnr_fn(sec_np, recon_np, data_range=1.0))
+            ss.append(ssim_fn(sec_np, recon_np, channel_axis=2, data_range=1.0))
+        psnrs[ci] = np.mean(ps)
+        ssims[ci] = np.mean(ss)
+
     peak_idx  = int(np.argmax(psnrs))
     peak_f    = float(cutoffs[peak_idx])
     peak_psnr = float(psnrs[peak_idx])
 
-    fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H))
-    fig.suptitle("Plot 07: How Much LF is Needed for Reconstruction?\n"
-                 "PSNR peaks at low cutoff — only LF is needed", fontsize=11)
-    ax.plot(cutoffs, psnrs, color=CB_BLUE, lw=1.8, marker="o", markevery=3,
-            label="PSNR (dB)")
-    ax.axvspan(0, peak_f, alpha=0.08, color=CB_GREEN,
+    fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H + 0.3))
+    fig.suptitle("LF Required for Scene Reconstruction\n"
+                 "Wiener recon of LP-filtered lensless vs original secret scene",
+                 "Wiener recon of LP-filtered lensless vs original secret scene",
+                 fontsize=11)
+    ax.plot(cutoffs, psnrs, color=CB_BLUE, lw=1.8,
+            marker="o", markevery=3, label="PSNR (dB)")
+    ax.axvspan(0, peak_f, alpha=0.09, color=CB_GREEN,
                label=f"Sufficient LF (f < {peak_f:.2f})")
     ax.axvline(peak_f, color=CB_GREEN, lw=1.2, ls="--")
     ax.scatter([peak_f], [peak_psnr], s=70, color=CB_GREEN, zorder=5)
-    ax.annotate(f"Peak: {peak_psnr:.1f} dB\nat f={peak_f:.2f}",
-                xy=(peak_f, peak_psnr), xytext=(peak_f+0.10, peak_psnr-0.20),
+    ax.annotate(f"Peak {peak_psnr:.1f} dB  at  f = {peak_f:.2f}",
+                xy=(peak_f, peak_psnr), xytext=(peak_f+0.12, peak_psnr-0.15),
                 fontsize=9, color=CB_GREEN,
                 arrowprops=dict(arrowstyle="->", color=CB_GREEN, lw=0.9),
                 bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_GREEN, lw=0.7))
@@ -703,8 +737,8 @@ def plot_07_lf_psnr(lensless_secrets, rev_secrets, out_dir, n_cutoffs=20):
                 arrowprops=dict(arrowstyle="->", color=CB_RED, lw=0.8),
                 bbox=dict(boxstyle="round,pad=0.25", fc="white", ec=CB_RED, lw=0.6))
     ax2 = ax.twinx()
-    ax2.plot(cutoffs, ssims, color=CB_ORANGE, lw=1.4, ls="--", marker="s",
-             markevery=3, label="SSIM")
+    ax2.plot(cutoffs, ssims, color=CB_ORANGE, lw=1.4, ls="--",
+             marker="s", markevery=3, label="SSIM")
     ax2.set_ylabel("SSIM", color=CB_ORANGE)
     ax2.tick_params(axis="y", colors=CB_ORANGE, direction="in")
     ax2.spines["right"].set_color(CB_ORANGE)
@@ -715,202 +749,92 @@ def plot_07_lf_psnr(lensless_secrets, rev_secrets, out_dir, n_cutoffs=20):
     ax.set_xlabel("LF cutoff (fraction of max radial frequency)")
     ax.set_ylabel("PSNR (dB)")
     fig.tight_layout()
-    _save(fig, "07_lf_reconstruction_psnr", out_dir)
+    _save(fig, "07_lf_required_for_recon", out_dir)
     return peak_f
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Plot 08 — Secret LF survival through lensless channel
-# ══════════════════════════════════════════════════════════════════════════════
-def plot_08_secret_lf_survival(secrets, lensless_secrets, rev_secrets,
-                                f_split, out_dir, n_bands=16):
-    print("-- Plot 08: Secret LF survival --")
+def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
+                                  f_split, out_dir, n_bands=16):
+    """
+    Plot 2: Does Rnet output preserve the required LF energy?
+    Compare cumulative energy of lensless(secret) vs Rnet output.
+    Simple two-signal comparison only.
+    """
+    print("-- Plot 08: LF energy preserved in Rnet output --")
+
     band_edges = np.linspace(0, 1, n_bands + 1)
     band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
-    n = len(secrets)
-    sec_e = np.zeros(n_bands); lens_e = np.zeros(n_bands); rev_e = np.zeros(n_bands)
+    n = len(lensless_secrets)
+
+    lens_e = np.zeros(n_bands)
+    rev_e  = np.zeros(n_bands)
     for i in range(n):
-        sec_e  += energy_profile(secrets[i],          band_mids, band_edges)
         lens_e += energy_profile(lensless_secrets[i], band_mids, band_edges)
         rev_e  += energy_profile(rev_secrets[i],      band_mids, band_edges)
-    sec_e /= n; lens_e /= n; rev_e /= n
+    lens_e /= n;  rev_e /= n
 
     def _n(e): return e / (e.sum() + 1e-20) * 100
-    sec_n  = _n(sec_e);  lens_n = _n(lens_e);  rev_n  = _n(rev_e)
-    sec_cum  = np.cumsum(sec_n)
+    lens_n = _n(lens_e)
+    rev_n  = _n(rev_e)
     lens_cum = np.cumsum(lens_n)
     rev_cum  = np.cumsum(rev_n)
 
-    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H),
+    lf_mask = band_mids <= f_split
+    lens_lf_pct = float(lens_n[lf_mask].sum())
+    rev_lf_pct  = float(rev_n[lf_mask].sum())
+
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.3),
                               gridspec_kw={"wspace": 0.38})
-    fig.suptitle("Plot 08: Secret LF Survival Through Lensless Channel\n"
-                 "PSF destroys HF — only LF survives and is recovered by Rnet",
+    fig.suptitle("LF Energy Preserved in Rnet Output\n"
+                 f"Lensless: {lens_lf_pct:.1f}%   Rnet: {rev_lf_pct:.1f}%",
                  fontsize=11)
+
     ax = axes[0]
-    ax.plot(band_mids, sec_n,  color=CB_BLUE,   lw=1.8, marker="o",
-            markevery=2, label="Secret (full BW)")
-    ax.plot(band_mids, lens_n, color=CB_GREEN,  lw=1.8, ls="--", marker="s",
-            markevery=2, label="Lensless(secret) — PSF filtered")
-    ax.plot(band_mids, rev_n,  color=CB_PURPLE, lw=1.8, ls=":", marker="^",
-            markevery=2, label="Revealed (Rnet)")
-    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--",
-               label=f"LF boundary (f={f_split:.2f})")
-    ax.axvspan(0, f_split, alpha=0.07, color=CB_GREEN)
+    ax.plot(band_mids, lens_n, color=CB_GREEN,  lw=1.8,
+            marker="o", markevery=2, label="Lensless(secret)")
+    ax.plot(band_mids, rev_n,  color=CB_PURPLE, lw=1.8, ls="--",
+            marker="s", markevery=2, label="Rnet output")
+    ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--",
+               label=f"Required LF boundary (f={f_split:.2f})")
+    ax.axvspan(0, f_split, alpha=0.08, color=CB_GREEN)
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Normalised band energy (%)")
-    ax.set_title("Per-band energy"); ax.legend(fontsize=8)
+    ax.set_title("Per-band energy")
+    ax.legend(fontsize=8.5)
 
     ax = axes[1]
-    ax.plot(band_mids, sec_cum,  color=CB_BLUE,   lw=1.8, marker="o",
-            markevery=2, label="Secret")
-    ax.plot(band_mids, lens_cum, color=CB_GREEN,  lw=1.8, ls="--", marker="s",
-            markevery=2, label="Lensless(secret)")
-    ax.plot(band_mids, rev_cum,  color=CB_PURPLE, lw=1.8, ls=":", marker="^",
-            markevery=2, label="Revealed (Rnet)")
-    ax.axhline(90, color=CB_RED, lw=0.8, ls=":", label="90% energy level")
-    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--")
-    ax.axvspan(0, f_split, alpha=0.07, color=CB_GREEN)
+    ax.plot(band_mids, lens_cum, color=CB_GREEN,  lw=1.8,
+            marker="o", markevery=2, label="Lensless(secret)")
+    ax.plot(band_mids, rev_cum,  color=CB_PURPLE, lw=1.8, ls="--",
+            marker="s", markevery=2, label="Rnet output")
+    ax.axhline(90, color=CB_BLACK, lw=0.7, ls=":", alpha=0.6, label="90% energy")
+    ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--", label=f"f = {f_split:.2f}")
+    ax.axvspan(0, f_split, alpha=0.08, color=CB_GREEN)
+    idx = int(np.argmin(np.abs(band_mids - f_split)))
+    ax.annotate(f"Lensless: {lens_cum[idx]:.1f}%",
+                xy=(band_mids[idx], lens_cum[idx]),
+                xytext=(f_split+0.08, lens_cum[idx]-10),
+                fontsize=8, color=CB_GREEN,
+                arrowprops=dict(arrowstyle="->", color=CB_GREEN, lw=0.7))
+    ax.annotate(f"Rnet: {rev_cum[idx]:.1f}%",
+                xy=(band_mids[idx], rev_cum[idx]),
+                xytext=(f_split+0.08, rev_cum[idx]-10),
+                fontsize=8, color=CB_PURPLE,
+                arrowprops=dict(arrowstyle="->", color=CB_PURPLE, lw=0.7))
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Cumulative energy (%)")
-    ax.set_title("Cumulative energy"); ax.set_ylim(0, 105); ax.legend(fontsize=8)
+    ax.set_title("Cumulative energy up to frequency f")
+    ax.set_ylim(0, 105)
+    ax.legend(fontsize=8.5)
     fig.tight_layout()
-    _save(fig, "08_secret_lf_survival", out_dir)
+    _save(fig, "08_lf_preserved_in_rnet", out_dir)
+
+    print(f"\n  LF energy at f < {f_split:.2f}:")
+    print(f"    Lensless(secret) : {lens_lf_pct:.1f}%")
+    print(f"    Rnet output      : {rev_lf_pct:.1f}%")
+    print(f"    Preservation     : {rev_lf_pct/max(lens_lf_pct,1e-6)*100:.1f}%")
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Plot 09 — HF energy change in cover after Hnet embedding
-# ══════════════════════════════════════════════════════════════════════════════
-def plot_09_cover_hf_change(covers, containers, f_split, out_dir, n_bands=16):
-    print("-- Plot 09: Cover HF energy change --")
-    band_edges = np.linspace(0, 1, n_bands + 1)
-    band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
-    n = len(covers)
-    cover_e = np.zeros(n_bands); cont_e = np.zeros(n_bands)
-    for i in range(n):
-        cover_e += energy_profile(covers[i],     band_mids, band_edges)
-        cont_e  += energy_profile(containers[i], band_mids, band_edges)
-    cover_e /= n; cont_e /= n
-    total_cover = cover_e.sum() + 1e-20
-    delta    = (cont_e - cover_e) / total_cover * 100
-    lf_mask  = band_mids <= f_split; hf_mask = ~lf_mask
-    lf_delta = float(delta[lf_mask].sum()); hf_delta = float(delta[hf_mask].sum())
-    bw       = (band_mids[1] - band_mids[0]) * 0.7
-
-    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H),
-                              gridspec_kw={"wspace": 0.38})
-    fig.suptitle("Plot 09: Energy Change in Cover After Hnet Embedding\n"
-                 "LF unchanged — HF gains the embedding signal", fontsize=11)
-    ax = axes[0]
-    ax.bar(band_mids, delta, width=bw,
-           color=[CB_ORANGE if bm > f_split else CB_BLUE for bm in band_mids],
-           linewidth=0, zorder=3)
-    ax.axhline(0, color=CB_BLACK, lw=0.8, alpha=0.5)
-    ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--",
-               label=f"LF/HF boundary (f={f_split:.2f})")
-    ax.axvspan(0,       f_split, alpha=0.07, color=CB_BLUE)
-    ax.axvspan(f_split, 1.0,     alpha=0.07, color=CB_ORANGE)
-    ax.text(0.03, 0.97, "LF region", transform=ax.transAxes,
-            fontsize=8.5, va="top", color=CB_BLUE, fontstyle="italic")
-    ax.text(0.55, 0.97, "HF region", transform=ax.transAxes,
-            fontsize=8.5, va="top", color=CB_ORANGE, fontstyle="italic")
-    ax.set_xlabel("Normalised radial frequency")
-    ax.set_ylabel("Delta energy (% of total cover energy)")
-    ax.set_title("Per-band delta: container - cover"); ax.legend(fontsize=8)
-
-    ax = axes[1]
-    labels = ["LF delta\n(should be ~0)", "HF delta\n(embedding added here)"]
-    vals   = [lf_delta, hf_delta]
-    bars   = ax.bar(labels, vals, color=[CB_BLUE, CB_ORANGE], width=0.5, linewidth=0)
-    ax.axhline(0, color=CB_BLACK, lw=0.8, alpha=0.5)
-    for bar, v in zip(bars, vals):
-        ax.text(bar.get_x() + bar.get_width()/2,
-                bar.get_height() + abs(max(vals, key=abs)) * 0.04,
-                f"{v:+.4f}%", ha="center", va="bottom", fontsize=9)
-    ax.set_ylabel("Total delta energy (%)")
-    ax.set_title("LF vs HF total energy change")
-    fig.tight_layout()
-    _save(fig, "09_cover_hf_change", out_dir)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Plot 10 — HF delta of cover ≈ LF energy of secret (core claim)
-# ══════════════════════════════════════════════════════════════════════════════
-def plot_10_hf_delta_vs_secret_lf(covers, containers, secrets,
-                                   lensless_secrets, f_split,
-                                   out_dir, n_bands=16):
-    print("-- Plot 10: HF delta vs Secret LF (core claim) --")
-    band_edges = np.linspace(0, 1, n_bands + 1)
-    band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
-    n = len(covers)
-    cover_e = np.zeros(n_bands); cont_e  = np.zeros(n_bands)
-    sec_e   = np.zeros(n_bands); lens_e  = np.zeros(n_bands)
-    for i in range(n):
-        cover_e += energy_profile(covers[i],          band_mids, band_edges)
-        cont_e  += energy_profile(containers[i],      band_mids, band_edges)
-        sec_e   += energy_profile(secrets[i],         band_mids, band_edges)
-        lens_e  += energy_profile(lensless_secrets[i], band_mids, band_edges)
-    cover_e /= n; cont_e /= n; sec_e /= n; lens_e /= n
-    total_cover = cover_e.sum() + 1e-20
-    delta     = (cont_e - cover_e) / total_cover * 100
-    sec_norm  = sec_e  / total_cover * 100
-    lens_norm = lens_e / total_cover * 100
-    lf_mask   = band_mids <= f_split; hf_mask = ~lf_mask
-    lf_delta  = float(delta[lf_mask].sum()); hf_delta = float(delta[hf_mask].sum())
-    sec_lf    = float(sec_norm[lf_mask].sum()); lens_lf = float(lens_norm[lf_mask].sum())
-    bw        = (band_mids[1] - band_mids[0]) * 0.7
-
-    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H),
-                              gridspec_kw={"wspace": 0.38})
-    fig.suptitle("Plot 10: HF Delta of Cover Matches Secret LF Energy\n"
-                 "Secret LF content is transferred into HF band of cover",
-                 fontsize=11)
-    ax = axes[0]
-    ax.plot(band_mids, delta,    color=CB_ORANGE, lw=1.8, marker="s",
-            markevery=2, label="Container - Cover (delta)")
-    ax.plot(band_mids, lens_norm, color=CB_GREEN, lw=1.8, ls="--", marker="^",
-            markevery=2, label="Lensless(secret) energy")
-    ax.plot(band_mids, sec_norm,  color=CB_BLUE,  lw=1.4, ls=":", marker="o",
-            markevery=2, label="Secret energy (ref)")
-    ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--",
-               label=f"LF/HF boundary (f={f_split:.2f})")
-    ax.axvspan(0,       f_split, alpha=0.06, color=CB_BLUE)
-    ax.axvspan(f_split, 1.0,     alpha=0.06, color=CB_ORANGE)
-    ax.axhline(0, color=CB_BLACK, lw=0.6, alpha=0.4)
-    ax.set_xlabel("Normalised radial frequency")
-    ax.set_ylabel("Energy (% of total cover energy)")
-    ax.set_title("Per-band: delta vs secret LF"); ax.legend(fontsize=7.5)
-
-    ax = axes[1]
-    bar_labels = ["Cover\nLF delta", "Cover\nHF delta",
-                  "Secret\nLF energy", "Lensless\nLF energy"]
-    bar_vals   = [lf_delta, hf_delta, sec_lf, lens_lf]
-    bar_colors = [CB_BLUE, CB_ORANGE, CB_GREEN, CB_PURPLE]
-    bars = ax.bar(bar_labels, bar_vals, color=bar_colors, width=0.55, linewidth=0)
-    ax.axhline(0, color=CB_BLACK, lw=0.8, alpha=0.5)
-    for bar, v in zip(bars, bar_vals):
-        ax.text(bar.get_x() + bar.get_width()/2,
-                bar.get_height() + abs(max(bar_vals, key=abs)) * 0.04,
-                f"{v:.3f}%", ha="center", va="bottom", fontsize=8.5)
-    ax.annotate("", xy=(1.5, hf_delta), xytext=(2.5, lens_lf),
-                arrowprops=dict(arrowstyle="<->", color=CB_RED, lw=1.5))
-    ax.text(2.05, (hf_delta + lens_lf)/2, "should\nmatch",
-            fontsize=8.5, color=CB_RED, fontstyle="italic", ha="center")
-    ax.set_ylabel("Energy (% of total cover energy)")
-    ax.set_title("Summary: HF delta matches\nsecret LF energy")
-    fig.tight_layout()
-    _save(fig, "10_hf_delta_vs_secret_lf", out_dir)
-
-    print(f"\n  Core claim summary:")
-    print(f"    LF delta  : {lf_delta:+.4f}%  (near 0 = LF preserved)")
-    print(f"    HF delta  : {hf_delta:+.4f}%  (positive = HF gained)")
-    print(f"    Secret LF : {sec_lf:.4f}%")
-    print(f"    Lensless LF:{lens_lf:.4f}%")
-    print(f"    HF delta / Lensless LF: {hf_delta/(lens_lf+1e-10):.3f}  (1.0 = perfect match)")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Main
-# ══════════════════════════════════════════════════════════════════════════════
 def main():
     opt = get_args()
     os.makedirs(opt.out_dir, exist_ok=True)
@@ -937,12 +861,9 @@ def main():
 
     print("\n-- Generating LF plots --")
     plot_06_cover_container(lf_covers, lf_conts, opt.out_dir)
-    f_split = plot_07_lf_psnr(lf_lens, lf_revs, opt.out_dir)
+    f_split = plot_07_lf_psnr(lf_secrets, lf_lens, opt.out_dir)
     print(f"  LF/HF boundary: f = {f_split:.3f}")
-    plot_08_secret_lf_survival(lf_secrets, lf_lens, lf_revs, f_split, opt.out_dir)
-    plot_09_cover_hf_change(lf_covers, lf_conts, f_split, opt.out_dir)
-    plot_10_hf_delta_vs_secret_lf(lf_covers, lf_conts, lf_secrets,
-                                   lf_lens, f_split, opt.out_dir)
+    plot_08_lf_preserved_in_rnet(lf_lens, lf_revs, f_split, opt.out_dir)
 
     print(f"\n[OK] All plots saved to {opt.out_dir}")
 
