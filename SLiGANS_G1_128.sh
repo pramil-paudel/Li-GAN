@@ -8,4 +8,5 @@
 #SBATCH -J LIGANS_128
 #SBATCH -o slurm-%j.out
 #python3 main_128.py
-python3 StegEval.py
+#python3 StegEval.py
+python3 StegoImageTest.py
