@@ -833,26 +833,26 @@ def plot_all(det_scores, covers, stegos, out_dir):
 # Three-layer security ablation (REAL networks)
 # ══════════════════════════════════════════════
 #
-# All 8 combinations of (PSF correct/wrong) is not applicable here —
-# the steg_eval pipeline does not use PSF. The three layers are:
+# Ground truth comparison: rev_partial vs rec_lensless
 #
-#   Layer 1 — Hnet  : embeds secret into cover → stego
-#   Layer 2 — Rnet  : extracts secret from stego → revealed
-#   Layer 3 — Correct stego input to Rnet (stego vs cover)
+#   rec_lensless = partial_reconstruct_tensor_rev_V7_128(lensless)
+#                  → scene-domain reconstruction from ground truth lensless
 #
-# Measurement: PSNR and SSIM of revealed vs original secret
-# Ground truth: original secret tensor
+#   rev_partial  = partial_reconstruct_tensor_rev_V7_128(rev_secret)
+#                  → scene-domain reconstruction from Rnet output
 #
-# 8 combinations:
-#   Hnet✗ Rnet✗ Input=cover   → Rnet(cover)         vs secret  [no embed, wrong net stub]
-#   Hnet✗ Rnet✓ Input=cover   → Rnet(cover)         vs secret  [no embed, real Rnet]
-#   Hnet✓ Rnet✗ Input=stego   → random noise        vs secret  [embed done, no Rnet]
-#   Hnet✓ Rnet✓ Input=stego   → Rnet(stego)         vs secret  [full pipeline ✓]
-#   + wrong-input variants:
-#   Hnet✗ Rnet✓ Input=noise   → Rnet(noise)         vs secret  [noise input]
-#   Hnet✓ Rnet✓ Input=cover   → Rnet(cover)         vs secret  [stego bypassed]
-#   Hnet✓ Rnet✓ Input=noise   → Rnet(noise)         vs secret  [noise instead of stego]
-#   Hnet✓ Rnet✓ Input=wrong_s → Rnet(wrong_stego)   vs secret  [wrong secret embedded]
+# Both are in scene domain [0,1] — correct apples-to-apples comparison.
+# This matches the actual task: recover a scene that was hidden via lensless.
+#
+# 8 combinations vary what Hnet and Rnet receive:
+#   full_pipeline  : Hnet(cover,secret) → container → Rnet → rev_partial
+#   rnet_on_cover  : Rnet(cover)        → rev_partial  [no embedding]
+#   rnet_on_noise  : Rnet(noise)        → rev_partial  [noise input]
+#   hnet_no_rnet   : random             → rev_partial  [no Rnet]
+#   wrong_secret   : Hnet(cover,s+1)   → Rnet → rev_partial
+#   rnet_on_cover_with_hnet: stego done but Rnet fed cover
+#   rnet_on_noise_with_hnet: stego done but Rnet fed noise
+#   random         : pure random output
 
 def compute_img_psnr(a: torch.Tensor, b: torch.Tensor) -> float:
     """PSNR between two (C,H,W) tensors in [0,1]."""
@@ -870,133 +870,126 @@ def compute_img_ssim(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(ssim_fn(a_np, b_np, channel_axis=2, data_range=1.0))
 
 
+def _partial_recon(rev_secret_batch: torch.Tensor, device) -> torch.Tensor:
+    """
+    Run partial_reconstruct_tensor_rev_V7_128 if lenslessConverter available,
+    otherwise return rev_secret clamped to [0,1] as fallback.
+    """
+    if _NETS_AVAILABLE:
+        try:
+            return lenslessConverter.partial_reconstruct_tensor_rev_V7_128(
+                rev_secret_batch).to(device)
+        except Exception as e:
+            print(f"  [warn] partial_reconstruct failed: {e} — using raw Rnet output")
+    return rev_secret_batch.clamp(0, 1)
+
+
 @torch.no_grad()
 def run_security_ablation(covers, secrets, stegos, reveals,
                            Hnet, Rnet, device, n_sample=50):
     """
-    Runs all 8 ablation combinations on the first n_sample image pairs.
-    Returns list of dicts with keys: label, description, psnr, ssim, n_keys.
+    Runs all 8 ablation combinations.
 
-    All measurements are: output vs original_secret
-    No simulation — every path uses the real Hnet / Rnet weights.
+    Ground truth: rec_lensless = partial_reconstruct(lensless_of_secret)
+    Prediction  : rev_partial  = partial_reconstruct(Rnet(input))
+
+    PSNR/SSIM measured as rev_partial vs rec_lensless — scene domain.
     """
     n = min(n_sample, len(covers), len(secrets))
     print(f"  Running security ablation on {n} image pairs...")
+    print(f"  Ground truth: rev_partial vs rec_lensless (scene domain)")
 
     combos = [
-        # (name, n_keys, description, input_fn)
-        # input_fn(cover, secret, stego) → tensor fed to Rnet (or None if Rnet skipped)
-        {
-            "label":       "H✗ R✗\nrandom",
-            "description": "No Hnet, no Rnet — pure random output",
-            "n_keys":      0,
-            "mode":        "random",
-        },
-        {
-            "label":       "H✗ R✓\ncover",
-            "description": "No embedding — Rnet sees clean cover",
-            "n_keys":      1,
-            "mode":        "rnet_on_cover",
-        },
-        {
-            "label":       "H✗ R✓\nnoise",
-            "description": "No embedding — Rnet sees pure noise",
-            "n_keys":      1,
-            "mode":        "rnet_on_noise",
-        },
-        {
-            "label":       "H✓ R✗\nstego",
-            "description": "Hnet embeds but Rnet replaced by noise",
-            "n_keys":      1,
-            "mode":        "hnet_no_rnet",
-        },
-        {
-            "label":       "H✓ R✓\ncover",
-            "description": "Full Rnet but fed cover instead of stego",
-            "n_keys":      2,
-            "mode":        "rnet_on_cover_with_hnet",
-        },
-        {
-            "label":       "H✓ R✓\nnoise",
-            "description": "Full Rnet but fed noise instead of stego",
-            "n_keys":      2,
-            "mode":        "rnet_on_noise_with_hnet",
-        },
-        {
-            "label":       "H✓ R✓\nwrong secret",
-            "description": "Hnet embeds wrong secret, Rnet extracts",
-            "n_keys":      2,
-            "mode":        "wrong_secret",
-        },
-        {
-            "label":       "H✓ R✓\nstego ✓",
-            "description": "Full pipeline — correct embedding and extraction",
-            "n_keys":      3,
-            "mode":        "full_pipeline",
-        },
+        {"label": "H✗ R✗\nrandom",       "n_keys": 0, "mode": "random"},
+        {"label": "H✗ R✓\ncover",         "n_keys": 1, "mode": "rnet_on_cover"},
+        {"label": "H✗ R✓\nnoise",         "n_keys": 1, "mode": "rnet_on_noise"},
+        {"label": "H✓ R✗\nstego",         "n_keys": 1, "mode": "hnet_no_rnet"},
+        {"label": "H✓ R✓\ncover",         "n_keys": 2, "mode": "rnet_on_cover_with_hnet"},
+        {"label": "H✓ R✓\nnoise",         "n_keys": 2, "mode": "rnet_on_noise_with_hnet"},
+        {"label": "H✓ R✓\nwrong secret",  "n_keys": 2, "mode": "wrong_secret"},
+        {"label": "H✓ R✓\nstego ✓",       "n_keys": 3, "mode": "full_pipeline"},
     ]
 
     torch.manual_seed(0)
 
+    # pre-compute rec_lensless (ground truth) for all n images
+    print("  Pre-computing rec_lensless ground truth...")
+    rec_lensless_list = []
+    for i in range(n):
+        secret = secrets[i].to(device)
+        # lensless forward of secret
+        if _NETS_AVAILABLE:
+            try:
+                lens = lenslessConverter.convert_into_lensless(
+                    secret.unsqueeze(0)).to(device)
+            except Exception:
+                lens = secret.unsqueeze(0)
+        else:
+            lens = secret.unsqueeze(0)
+        # partial reconstruct → scene domain ground truth
+        rec_gt = _partial_recon(lens, device).squeeze(0).clamp(0, 1).cpu()
+        rec_lensless_list.append(rec_gt)
+
     for combo in combos:
         psnrs, ssims = [], []
+        mode = combo["mode"]
 
         for i in range(n):
             cover  = covers[i].to(device)
             secret = secrets[i].to(device)
             stego  = stegos[i].to(device)
             noise  = torch.rand_like(cover)
+            gt     = rec_lensless_list[i]   # (C,H,W) cpu float [0,1]
 
-            mode = combo["mode"]
-
+            # ── compute rev_secret for this mode ──────────────────────────
             if mode == "random":
-                # no networks used — random output
-                output = torch.rand_like(secret)
+                # no networks — random tensor in scene domain
+                rev_partial = torch.rand_like(gt)
 
             elif mode == "rnet_on_cover":
-                # Rnet sees clean cover — no hidden signal inside
-                output = Rnet(cover.unsqueeze(0)).squeeze(0)
+                # Rnet sees clean cover (no hidden signal)
+                rev = Rnet(cover.unsqueeze(0))
+                rev_partial = _partial_recon(rev, device).squeeze(0).clamp(0,1).cpu()
 
             elif mode == "rnet_on_noise":
                 # Rnet sees pure noise
-                output = Rnet(noise.unsqueeze(0)).squeeze(0)
+                rev = Rnet(noise.unsqueeze(0))
+                rev_partial = _partial_recon(rev, device).squeeze(0).clamp(0,1).cpu()
 
             elif mode == "hnet_no_rnet":
-                # Hnet embeds correctly but Rnet is replaced by noise
-                # (attacker has stego but not Rnet)
-                output = torch.rand_like(secret)
+                # Hnet embeds but attacker has no Rnet — random output
+                rev_partial = torch.rand_like(gt)
 
             elif mode == "rnet_on_cover_with_hnet":
-                # Hnet ran (stego exists) but Rnet is fed cover by mistake
-                output = Rnet(cover.unsqueeze(0)).squeeze(0)
+                # Hnet ran (stego valid) but Rnet fed cover instead of stego
+                rev = Rnet(cover.unsqueeze(0))
+                rev_partial = _partial_recon(rev, device).squeeze(0).clamp(0,1).cpu()
 
             elif mode == "rnet_on_noise_with_hnet":
-                # Hnet ran but Rnet is fed noise
-                output = Rnet(noise.unsqueeze(0)).squeeze(0)
+                # Hnet ran but Rnet fed noise instead of stego
+                rev = Rnet(noise.unsqueeze(0))
+                rev_partial = _partial_recon(rev, device).squeeze(0).clamp(0,1).cpu()
 
             elif mode == "wrong_secret":
-                # embed a DIFFERENT secret (next image in list), then reveal
-                wrong_secret = secrets[(i + 1) % n].to(device)
-                wrong_stego  = Hnet(cover.unsqueeze(0),
-                                    wrong_secret.unsqueeze(0)).squeeze(0)
-                output = Rnet(wrong_stego.unsqueeze(0)).squeeze(0)
+                # embed wrong secret (next image), reveal, reconstruct
+                ws   = secrets[(i + 1) % n].to(device)
+                ws_stego = Hnet(cover.unsqueeze(0), ws.unsqueeze(0))
+                rev  = Rnet(ws_stego)
+                rev_partial = _partial_recon(rev, device).squeeze(0).clamp(0,1).cpu()
 
             elif mode == "full_pipeline":
-                # use the already-computed stego from run_inference
-                output = Rnet(stego.unsqueeze(0)).squeeze(0)
+                # correct stego → Rnet → partial_reconstruct
+                rev  = Rnet(stego.unsqueeze(0))
+                rev_partial = _partial_recon(rev, device).squeeze(0).clamp(0,1).cpu()
 
-            # clamp output and secret to [0,1]
-            output = output.clamp(0, 1).cpu()
-            secret_cpu = secret.clamp(0, 1).cpu()
+            psnrs.append(compute_img_psnr(rev_partial, gt))
+            ssims.append(compute_img_ssim(rev_partial, gt))
 
-            psnrs.append(compute_img_psnr(output, secret_cpu))
-            ssims.append(compute_img_ssim(output, secret_cpu))
-
-        combo["psnr"] = float(np.mean(psnrs))
-        combo["ssim"] = float(np.mean(ssims))
+        combo["psnr"]     = float(np.mean(psnrs))
+        combo["ssim"]     = float(np.mean(ssims))
         combo["psnr_std"] = float(np.std(psnrs))
         combo["ssim_std"] = float(np.std(ssims))
-        print(f"  {combo['mode']:<28} PSNR={combo['psnr']:6.2f} dB  "
+        print(f"  {mode:<30}  PSNR={combo['psnr']:6.2f} dB  "
               f"SSIM={combo['ssim']:.4f}")
 
     return combos
@@ -1026,15 +1019,15 @@ def plot_security_ablation(combos: list, out_dir: str):
 
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 1.0))
     fig.suptitle(
-        "Three-Layer Security Ablation — Secret Recovery Quality\n"
-        r"(measured as revealed $\hat{s}$ vs original secret $s$)",
+        "Three-Layer Security Ablation — Scene Recovery Quality\n"
+        r"(measured as rev\_partial vs rec\_lensless, both in scene domain)",
         fontsize=11)
 
     for ax, vals, stds, ylabel, title in [
         (axes[0], psnrs, p_stds, "PSNR (dB)",
-         "PSNR: revealed vs secret"),
+         "PSNR: rev_partial vs rec_lensless"),
         (axes[1], ssims, s_stds, "SSIM",
-         "SSIM: revealed vs secret"),
+         "SSIM: rev_partial vs rec_lensless"),
     ]:
         bars = ax.bar(x, vals, yerr=stds, capsize=3,
                       color=colours, width=0.6,
