@@ -62,7 +62,7 @@ def get_args():
                                             "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",    default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size",  type=int, default=4)
-    p.add_argument("--out_dir",     default="./eval_output_band_analysis_2")
+    p.add_argument("--out_dir",     default="./eval_output_band_analysis_3")
     p.add_argument("--device",      default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--max_batches", type=int, default=None)
     return p.parse_args()
@@ -633,6 +633,23 @@ def plot_06_cover_container(covers, containers, out_dir, n_bands=16):
     diff    = cont_n - cover_n
     bw      = (band_mids[1] - band_mids[0]) * 0.7
 
+    # ── statistics ────────────────────────────────────────────────────────
+    from scipy.stats import pearsonr
+    from scipy.stats import entropy as kl_entropy
+    r_val, r_p = pearsonr(cover_n, cont_n)
+    # KL divergence (bits) — cover || container
+    p = cover_n / (cover_n.sum() + 1e-20)
+    q = cont_n  / (cont_n.sum()  + 1e-20)
+    # add small epsilon to avoid log(0)
+    kl = float(np.sum(p * np.log((p + 1e-12) / (q + 1e-12))))
+    max_diff  = float(np.abs(diff).max())
+    mean_diff = float(np.abs(diff).mean())
+
+    print(f"  Pearson r (cover vs container energy) : {r_val:.6f}  (p={r_p:.2e})")
+    print(f"  KL divergence cover||container        : {kl:.6f} nats")
+    print(f"  Max |diff|                            : {max_diff:.4f}%")
+    print(f"  Mean |diff|                           : {mean_diff:.4f}%")
+
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H),
                               gridspec_kw={"wspace": 0.38})
     fig.suptitle("Plot 06: Cover vs Container Spectral Energy\n"
@@ -645,6 +662,10 @@ def plot_06_cover_container(covers, containers, out_dir, n_bands=16):
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Normalised band energy (%)")
     ax.set_title("Energy distribution"); ax.legend()
+    ax.text(0.97, 0.03,
+            f"Pearson r = {r_val:.4f}\nKL div = {kl:.4f} nats",
+            transform=ax.transAxes, fontsize=8.5, ha="right", va="bottom",
+            bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_BLUE, lw=0.7))
 
     ax = axes[1]
     ax.bar(band_mids, diff, width=bw,
@@ -655,8 +676,7 @@ def plot_06_cover_container(covers, containers, out_dir, n_bands=16):
     ax.set_ylabel("Container - Cover (%)")
     ax.set_title("Difference (near 0 = identical)")
     ax.text(0.97, 0.97,
-            f"Max |diff|: {np.abs(diff).max():.4f}%\n"
-            f"Mean |diff|: {np.abs(diff).mean():.4f}%",
+            f"Max |diff| : {max_diff:.4f}%\nMean |diff|: {mean_diff:.4f}%",
             transform=ax.transAxes, fontsize=8.5, ha="right", va="top",
             bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_BLUE, lw=0.7))
     fig.tight_layout()
@@ -715,10 +735,7 @@ def plot_07_lf_psnr(secrets, lensless_secrets, out_dir, n_cutoffs=20):
     peak_psnr = float(psnrs[peak_idx])
 
     fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H + 0.3))
-    fig.suptitle("LF Required for Scene Reconstruction\n"
-                 "Wiener recon of LP-filtered lensless vs original secret scene",
-                 "Wiener recon of LP-filtered lensless vs original secret scene",
-                 fontsize=11)
+    fig.suptitle("LF Required for Scene Reconstruction\nWiener recon of LP-filtered lensless vs original secret scene", fontsize=11)
     ax.plot(cutoffs, psnrs, color=CB_BLUE, lw=1.8,
             marker="o", markevery=3, label="PSNR (dB)")
     ax.axvspan(0, peak_f, alpha=0.09, color=CB_GREEN,
@@ -758,9 +775,10 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
     """
     Plot 2: Does Rnet output preserve the required LF energy?
     Compare cumulative energy of lensless(secret) vs Rnet output.
-    Simple two-signal comparison only.
+    Statistics: LF preservation ratio, HF attenuation, Pearson r.
     """
     print("-- Plot 08: LF energy preserved in Rnet output --")
+    from scipy.stats import pearsonr
 
     band_edges = np.linspace(0, 1, n_bands + 1)
     band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
@@ -780,13 +798,41 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
     rev_cum  = np.cumsum(rev_n)
 
     lf_mask = band_mids <= f_split
+    hf_mask = ~lf_mask
+
+    # ── statistics ────────────────────────────────────────────────────────
     lens_lf_pct = float(lens_n[lf_mask].sum())
     rev_lf_pct  = float(rev_n[lf_mask].sum())
+    lens_hf_pct = float(lens_n[hf_mask].sum())
+    rev_hf_pct  = float(rev_n[hf_mask].sum())
+
+    # LF preservation ratio: how much of lensless LF does Rnet keep?
+    lf_preservation = rev_lf_pct / max(lens_lf_pct, 1e-6)
+
+    # HF attenuation: lensless already attenuates HF vs secret
+    hf_attenuation  = lens_hf_pct / max(rev_hf_pct + lens_hf_pct, 1e-6)
+
+    # Pearson r between the two normalised energy profiles
+    r_val, r_p = pearsonr(lens_n, rev_n)
+
+    # RMSE between profiles
+    rmse = float(np.sqrt(np.mean((lens_n - rev_n)**2)))
+
+    print(f"  LF energy (f < {f_split:.2f}):")
+    print(f"    Lensless           : {lens_lf_pct:.2f}%")
+    print(f"    Rnet output        : {rev_lf_pct:.2f}%")
+    print(f"    LF preservation    : {lf_preservation*100:.1f}%")
+    print(f"  HF energy (f >= {f_split:.2f}):")
+    print(f"    Lensless           : {lens_hf_pct:.2f}%")
+    print(f"    Rnet output        : {rev_hf_pct:.2f}%")
+    print(f"  Pearson r (profiles) : {r_val:.4f}  (p={r_p:.2e})")
+    print(f"  RMSE (profiles)      : {rmse:.4f}%")
 
     fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.3),
                               gridspec_kw={"wspace": 0.38})
     fig.suptitle("LF Energy Preserved in Rnet Output\n"
-                 f"Lensless: {lens_lf_pct:.1f}%   Rnet: {rev_lf_pct:.1f}%",
+                 f"LF preservation: {lf_preservation*100:.1f}%  |  "
+                 f"Pearson r = {r_val:.4f}",
                  fontsize=11)
 
     ax = axes[0]
@@ -795,12 +841,20 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
     ax.plot(band_mids, rev_n,  color=CB_PURPLE, lw=1.8, ls="--",
             marker="s", markevery=2, label="Rnet output")
     ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--",
-               label=f"Required LF boundary (f={f_split:.2f})")
+               label=f"LF boundary (f={f_split:.2f})")
     ax.axvspan(0, f_split, alpha=0.08, color=CB_GREEN)
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Normalised band energy (%)")
     ax.set_title("Per-band energy")
     ax.legend(fontsize=8.5)
+    # stat box
+    ax.text(0.97, 0.97,
+            f"LF band (f<{f_split:.2f}):\n"
+            f"  Lensless : {lens_lf_pct:.1f}%\n"
+            f"  Rnet     : {rev_lf_pct:.1f}%\n"
+            f"Pearson r = {r_val:.4f}\nRMSE = {rmse:.4f}%",
+            transform=ax.transAxes, fontsize=7.5, ha="right", va="top",
+            bbox=dict(boxstyle="round,pad=0.35", fc="white", ec=CB_GREEN, lw=0.7))
 
     ax = axes[1]
     ax.plot(band_mids, lens_cum, color=CB_GREEN,  lw=1.8,
@@ -813,12 +867,12 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
     idx = int(np.argmin(np.abs(band_mids - f_split)))
     ax.annotate(f"Lensless: {lens_cum[idx]:.1f}%",
                 xy=(band_mids[idx], lens_cum[idx]),
-                xytext=(f_split+0.08, lens_cum[idx]-10),
+                xytext=(f_split + 0.08, lens_cum[idx] - 10),
                 fontsize=8, color=CB_GREEN,
                 arrowprops=dict(arrowstyle="->", color=CB_GREEN, lw=0.7))
     ax.annotate(f"Rnet: {rev_cum[idx]:.1f}%",
                 xy=(band_mids[idx], rev_cum[idx]),
-                xytext=(f_split+0.08, rev_cum[idx]-10),
+                xytext=(f_split + 0.08, rev_cum[idx] - 10),
                 fontsize=8, color=CB_PURPLE,
                 arrowprops=dict(arrowstyle="->", color=CB_PURPLE, lw=0.7))
     ax.set_xlabel("Normalised radial frequency")
@@ -828,11 +882,133 @@ def plot_08_lf_preserved_in_rnet(lensless_secrets, rev_secrets,
     ax.legend(fontsize=8.5)
     fig.tight_layout()
     _save(fig, "08_lf_preserved_in_rnet", out_dir)
+    return dict(lf_preservation=lf_preservation, pearson_r=r_val,
+                rmse=rmse, lens_lf_pct=lens_lf_pct, rev_lf_pct=rev_lf_pct)
 
-    print(f"\n  LF energy at f < {f_split:.2f}:")
-    print(f"    Lensless(secret) : {lens_lf_pct:.1f}%")
-    print(f"    Rnet output      : {rev_lf_pct:.1f}%")
-    print(f"    Preservation     : {rev_lf_pct/max(lens_lf_pct,1e-6)*100:.1f}%")
+
+def plot_09_hf_injection(covers, containers, lensless_secrets,
+                          f_split, out_dir, n_bands=16):
+    """
+    Plot 3 (bonus): Pearson correlation between HF delta of cover
+    and LF energy of lensless(secret) per frequency band.
+    Core claim: HF delta ~ secret LF  →  r should be high.
+    Also shows 5 key scalar statistics as a summary bar chart.
+    """
+    print("-- Plot 09: HF injection statistics (core claim) --")
+    from scipy.stats import pearsonr
+
+    band_edges = np.linspace(0, 1, n_bands + 1)
+    band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
+    n = len(covers)
+
+    cover_e = np.zeros(n_bands); cont_e  = np.zeros(n_bands)
+    lens_e  = np.zeros(n_bands)
+    for i in range(n):
+        cover_e += energy_profile(covers[i],          band_mids, band_edges)
+        cont_e  += energy_profile(containers[i],      band_mids, band_edges)
+        lens_e  += energy_profile(lensless_secrets[i], band_mids, band_edges)
+    cover_e /= n; cont_e /= n; lens_e /= n
+
+    total_cover = cover_e.sum() + 1e-20
+
+    # normalised profiles
+    def _n(e): return e / (e.sum() + 1e-20) * 100
+    cover_n = _n(cover_e); cont_n = _n(cont_e); lens_n = _n(lens_e)
+
+    # delta: container - cover (absolute, normalised by total cover)
+    delta = (cont_e - cover_e) / total_cover * 100
+
+    lf_mask = band_mids <= f_split
+    hf_mask = ~lf_mask
+
+    # ── statistics ────────────────────────────────────────────────────────
+    # 1. LF preservation ratio: cover_LF vs container_LF
+    lf_pres = float(cont_n[lf_mask].sum()) / max(float(cover_n[lf_mask].sum()), 1e-6)
+
+    # 2. HF injection ratio: HF delta / lensless LF
+    hf_delta  = float(delta[hf_mask].sum())
+    lens_lf   = float((lens_e / total_cover * 100)[lf_mask].sum())
+    hf_inject = hf_delta / max(lens_lf, 1e-6)
+
+    # 3. Pearson r: per-band delta vs per-band lensless energy
+    r_val, r_p = pearsonr(delta, lens_n / 100)
+
+    # 4. LF delta (should be ~0)
+    lf_delta = float(delta[lf_mask].sum())
+
+    # 5. HF attenuation by PSF: lensless HF / cover HF
+    psf_hf_att = float(lens_e[hf_mask].sum()) / max(float(cover_e[hf_mask].sum()), 1e-6)
+
+    print(f"  LF preservation ratio    : {lf_pres:.4f}  (1.0 = perfect)")
+    print(f"  HF injection ratio       : {hf_inject:.4f}  (1.0 = HF delta == secret LF)")
+    print(f"  Pearson r (delta, secret): {r_val:.4f}  (p={r_p:.2e})")
+    print(f"  LF delta (should be ~0)  : {lf_delta:+.4f}%")
+    print(f"  PSF HF attenuation       : {psf_hf_att:.4f}  (0 = HF fully destroyed)")
+
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.3),
+                              gridspec_kw={"wspace": 0.42})
+    fig.suptitle("HF Injection Claim — Statistical Verification\n"
+                 f"Pearson r(delta, secret LF) = {r_val:.4f}  |  "
+                 f"HF injection ratio = {hf_inject:.4f}",
+                 fontsize=11)
+
+    # Left: per-band delta vs lensless energy overlay
+    ax = axes[0]
+    ax.bar(band_mids, delta,
+           width=(band_mids[1]-band_mids[0])*0.45,
+           color=[CB_ORANGE if m else CB_BLUE for m in hf_mask],
+           linewidth=0, zorder=3, label="Container - Cover (delta)")
+    ax2 = ax.twinx()
+    ax2.plot(band_mids, lens_n, color=CB_GREEN, lw=1.6,
+             marker="o", markersize=4, ls="--", label="Lensless(secret) energy")
+    ax2.set_ylabel("Lensless normalised energy (%)", color=CB_GREEN)
+    ax2.tick_params(axis="y", colors=CB_GREEN, direction="in")
+    ax2.spines["right"].set_color(CB_GREEN)
+    ax.axhline(0, color=CB_BLACK, lw=0.6, alpha=0.4)
+    ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--", alpha=0.8)
+    ax.axvspan(0,       f_split, alpha=0.06, color=CB_BLUE)
+    ax.axvspan(f_split, 1.0,     alpha=0.06, color=CB_ORANGE)
+    ax.set_xlabel("Normalised radial frequency")
+    ax.set_ylabel("Delta energy (% of total cover)")
+    ax.set_title("Per-band: delta vs secret LF")
+    from matplotlib.patches import Patch
+    lines2, lbl2 = ax2.get_legend_handles_labels()
+    ax.legend(handles=[
+        Patch(fc=CB_BLUE,   label="LF bands"),
+        Patch(fc=CB_ORANGE, label="HF bands"),
+    ] + lines2, fontsize=7.5, loc="upper right")
+
+    # Right: 5-stat summary bar chart
+    ax = axes[1]
+    stat_labels = [
+        "LF\npreservation\n(~1.0)",
+        "HF\ninjection\n(~1.0)",
+        "Pearson r\n(delta,\nsecret)",
+        "LF delta\n(~0.0)",
+        "PSF HF\nattenuation\n(~0.0)",
+    ]
+    stat_vals   = [lf_pres, hf_inject, r_val, lf_delta, psf_hf_att]
+    stat_cols   = [CB_GREEN, CB_ORANGE, CB_BLUE, CB_RED, CB_PURPLE]
+    ideal_vals  = [1.0, 1.0, 1.0, 0.0, 0.0]
+
+    xpos = np.arange(len(stat_labels))
+    bars = ax.bar(xpos, stat_vals, color=stat_cols, width=0.55, linewidth=0)
+    # ideal reference markers
+    ax.scatter(xpos, ideal_vals, marker="_", s=200, color=CB_BLACK,
+               linewidth=1.5, zorder=5, label="Ideal value")
+    ax.axhline(0, color=CB_BLACK, lw=0.6, alpha=0.4)
+    for bar, v in zip(bars, stat_vals):
+        yoff = 0.03 if v >= 0 else -0.06
+        ax.text(bar.get_x() + bar.get_width()/2,
+                bar.get_height() + yoff,
+                f"{v:.3f}", ha="center", va="bottom", fontsize=8)
+    ax.set_xticks(xpos)
+    ax.set_xticklabels(stat_labels, fontsize=7.5)
+    ax.set_ylabel("Value")
+    ax.set_title("Key statistics summary\n(horizontal bar = ideal)")
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    _save(fig, "09_hf_injection_stats", out_dir)
 
 
 def main():
@@ -864,6 +1040,7 @@ def main():
     f_split = plot_07_lf_psnr(lf_secrets, lf_lens, opt.out_dir)
     print(f"  LF/HF boundary: f = {f_split:.3f}")
     plot_08_lf_preserved_in_rnet(lf_lens, lf_revs, f_split, opt.out_dir)
+    plot_09_hf_injection(lf_covers, lf_conts, lf_lens, f_split, opt.out_dir)
 
     print(f"\n[OK] All plots saved to {opt.out_dir}")
 
