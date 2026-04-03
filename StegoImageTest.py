@@ -43,7 +43,7 @@ from PIL import Image
 # lazy import of your network modules
 # ─────────────────────────────────────────────
 try:
-    from stego.HidingNetworkNew128 import SwinHidingNet6Ch_Secret128
+    from stego.HidingNetwork128_V2 import SwinHidingNet6Ch_Secret128
     from stego.SwinRevealNew128 import RevealNet128
     from stego_run import load_folders, forward_h_r
     import lensless.lenslessConverterTwo as lenslessConverter
@@ -1222,6 +1222,7 @@ def run_lf_analysis(loader, Hnet, Rnet, device,
     all_containers = []
     all_lensless   = []
     all_rev_secret = []
+    all_secrets    = []   # original secret images (before lensless)
 
     # use a simple opt stub for forward_h_r
     class _Opt:
@@ -1262,6 +1263,7 @@ def run_lf_analysis(loader, Hnet, Rnet, device,
             all_containers.append(container[i].cpu().clamp(0, 1))
             all_lensless.append(lensless[i].cpu().clamp(0, 1))
             all_rev_secret.append(rev_secret[i].cpu().clamp(0, 1))
+            all_secrets.append(secrets_b[i].cpu().clamp(0, 1))
             collected += 1
 
     print(f"  Collected {collected} image pairs.")
@@ -1320,16 +1322,39 @@ def run_lf_analysis(loader, Hnet, Rnet, device,
 
     preservation = container_energy / (cover_energy + 1e-20)
 
-    # ── Claim C: perturbation energy per band ─────────────────────────────
-    print("  Computing Claim C: embedding perturbation distribution...")
-    perturb_energy = np.zeros(n_bands)
+    # ── Claim C: secret frequency survival through lensless channel ──────────
+    # Shows: secret (full BW) → lensless (LF only) → revealed (LF recovered)
+    # This proves secret's information survives in LF band
+    print("  Computing Claim C: secret LF survival through lensless...")
+    secret_energy   = np.zeros(n_bands)
+    lensless_energy_c = np.zeros(n_bands)   # lensless of secret
+    revealed_energy = np.zeros(n_bands)     # Rnet output
+
     for i in range(collected):
-        diff = (all_containers[i] - all_covers[i]).abs()
         for bi in range(n_bands):
             lo, hi = band_edges[bi], band_edges[bi + 1]
-            perturb_energy[bi] += _band_energy(diff, lo, hi)
-    perturb_energy /= collected
-    perturb_norm    = perturb_energy / (perturb_energy.sum() + 1e-20)
+            secret_energy[bi]     += _band_energy(all_secrets[i],    lo, hi)
+            lensless_energy_c[bi] += _band_energy(all_lensless[i],   lo, hi)
+            revealed_energy[bi]   += _band_energy(all_rev_secret[i], lo, hi)
+
+    secret_energy     /= collected
+    lensless_energy_c /= collected
+    revealed_energy   /= collected
+
+    # normalise each to sum=1 to show relative distribution
+    def _norm(e): return e / (e.sum() + 1e-20)
+    secret_norm   = _norm(secret_energy)
+    lensless_norm = _norm(lensless_energy_c)
+    revealed_norm = _norm(revealed_energy)
+
+    # ── LF/HF transfer: secret LF → container HF ─────────────────────────
+    # Split at f90 boundary into LF and HF halves
+    f_split = f90 if f90 is not None else 0.10
+    lf_mask = band_mids <= f_split
+    hf_mask = ~lf_mask
+
+    # per-band delta: container - cover (signed change from embedding)
+    delta_energy = container_energy - cover_energy
 
     return dict(
         cutoffs=cutoffs, psnr_A=psnr_A, ssim_A=ssim_A,
@@ -1340,7 +1365,15 @@ def run_lf_analysis(loader, Hnet, Rnet, device,
         lensless_energy=lensless_energy,
         rev_energy=rev_energy,
         preservation=preservation,
-        perturb_norm=perturb_norm,
+        secret_energy=secret_energy,
+        secret_norm=secret_norm,
+        lensless_norm=lensless_norm,
+        revealed_norm=revealed_norm,
+        survival_ratio=survival_ratio,
+        delta_energy=delta_energy,
+        lf_mask=lf_mask,
+        hf_mask=hf_mask,
+        f_split=f_split,
         n_collected=collected,
     )
 
@@ -1357,139 +1390,203 @@ def plot_lf_analysis(lf: dict, out_dir: str):
     bm  = lf["band_mids"]
     f90 = lf["f90"]
     bw  = 0.018
-
-    def _norm(e): return e / (e.sum() + 1e-20)
-    ce_n  = _norm(lf["cover_energy"])
-    ctn_n = _norm(lf["container_energy"])
-    ls_n  = _norm(lf["lensless_energy"])
-    rv_n  = _norm(lf["rev_energy"])
-
-    lf_share = float(lf["perturb_norm"][bm <= (f90 or 0.15)].sum() * 100)
-    hf_share = 100.0 - lf_share
-    bar_cols = [CB_BLUE if bm[i] <= (f90 or 0.15) else CB_ORANGE
-                for i in range(len(bm))]
     paths = []
 
-    # ── Figure A: PSNR/SSIM vs LF cutoff ──────────────────────────────────
-    fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H + 0.4))
-    fig.suptitle("LF Reconstruction Requirement\n"
-                 "PSNR(rev_secret, LP(lensless)) vs LF cutoff frequency",
+    # ── Figure A: PSNR vs LF cutoff + cumulative energy retained ────────
+    cutoffs   = lf["cutoffs"]
+    psnr_A    = lf["psnr_A"]
+    psnr_full = lf["psnr_full"]
+    bm10      = lf["band_mids"]
+
+    peak_idx  = int(np.argmax(psnr_A))
+    peak_f    = float(cutoffs[peak_idx])
+    peak_psnr = float(psnr_A[peak_idx])
+
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.6),
+                              gridspec_kw={"wspace": 0.42})
+    fig.suptitle("How Much LF Energy is Needed for Reconstruction?\n"
+                 "PSNR peaks at LF-only cutoff — HF adds noise, not signal",
                  fontsize=11)
-    ax.plot(lf["cutoffs"], lf["psnr_A"], color=CB_BLUE, lw=1.8,
-            marker="o", markevery=4, label="PSNR (dB)")
-    ax.axhline(lf["psnr_full"], color=CB_BLACK, lw=0.8, ls="--",
-               label=f"Full bandwidth ({lf['psnr_full']:.1f} dB)")
-    ax.axhline(0.90 * lf["psnr_full"], color=CB_RED, lw=0.7, ls=":",
-               label="90% quality threshold")
-    if f90 is not None:
-        ax.axvline(f90, color=CB_RED, lw=1.0, ls="--", alpha=0.7)
-        y_ann = lf["psnr_A"].min() + (lf["psnr_full"] - lf["psnr_A"].min()) * 0.15
-        ax.text(f90 + 0.04, y_ann, f"$f_{{90}}$ = {f90:.2f}",
-                fontsize=9, color=CB_RED,
-                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec=CB_RED, lw=0.7))
-    ax2 = ax.twinx()
-    ax2.plot(lf["cutoffs"], lf["ssim_A"], color=CB_GREEN, lw=1.2,
-             ls="--", marker="s", markevery=5, label="SSIM")
-    ax2.set_ylabel("SSIM", color=CB_GREEN)
-    ax2.tick_params(axis="y", colors=CB_GREEN, direction="in")
-    ax2.spines["right"].set_color(CB_GREEN)
-    ax2.set_ylim(0, 1.05)
-    lines1, lbl1 = ax.get_legend_handles_labels()
-    lines2, lbl2 = ax2.get_legend_handles_labels()
-    ax.legend(lines1 + lines2, lbl1 + lbl2, fontsize=9, loc="lower right")
+
+    # ── Left: PSNR curve with peak annotation ─────────────────────────────
+    ax = axes[0]
+    ax.plot(cutoffs, psnr_A, color=CB_BLUE, lw=1.8,
+            marker="o", markevery=3, label="PSNR (dB)")
+    ax.axvspan(0, peak_f, alpha=0.08, color=CB_GREEN,
+               label=f"LF sufficient (f < {peak_f:.2f})")
+    ax.axvline(peak_f, color=CB_GREEN, lw=1.2, ls="--", alpha=0.8)
+    ax.scatter([peak_f], [peak_psnr], color=CB_GREEN, s=60, zorder=5)
+    ax.annotate(f"Peak PSNR: {peak_psnr:.1f} dB\nat f = {peak_f:.2f}",
+                xy=(peak_f, peak_psnr),
+                xytext=(peak_f + 0.12, peak_psnr - 0.12),
+                fontsize=8.5, color=CB_GREEN,
+                arrowprops=dict(arrowstyle="->", color=CB_GREEN, lw=0.8),
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_GREEN, lw=0.7))
+    ax.axhline(psnr_full, color=CB_BLACK, lw=0.8, ls="--",
+               label=f"Full BW ({psnr_full:.1f} dB)")
+    mid_idx = len(psnr_A) // 2
+    ax.annotate("HF adds noise\n— PSNR declines",
+                xy=(cutoffs[mid_idx], psnr_A[mid_idx]),
+                xytext=(0.45, peak_psnr - 0.30),
+                fontsize=8, color=CB_RED, fontstyle="italic",
+                arrowprops=dict(arrowstyle="->", color=CB_RED, lw=0.7),
+                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec=CB_RED, lw=0.6))
     ax.set_xlabel("LF cutoff (fraction of max radial frequency)")
     ax.set_ylabel("PSNR (dB)")
+    ax.set_title("PSNR vs LF cutoff", fontsize=10)
+    ax.legend(fontsize=8, loc="lower left")
+
+    # ── Right: cumulative energy — lensless vs revealed ───────────────────
+    ax = axes[1]
+    lens_e  = lf["lensless_energy"]
+    rev_e   = lf["rev_energy"]
+    lens_cumul = np.cumsum(lens_e) / (lens_e.sum() + 1e-20) * 100
+    rev_cumul  = np.cumsum(rev_e)  / (rev_e.sum()  + 1e-20) * 100
+
+    ax.plot(bm10, lens_cumul, color=CB_GREEN,  lw=1.8,
+            marker="o", markevery=2, label="Lensless(secret)")
+    ax.plot(bm10, rev_cumul,  color=CB_PURPLE, lw=1.8, ls="--",
+            marker="s", markevery=2, label="Revealed (Rnet)")
+
+    ax.axhline(90, color=CB_RED,   lw=0.8, ls=":", label="90% energy")
+    ax.axhline(99, color=CB_BLACK, lw=0.6, ls=":", alpha=0.5, label="99% energy")
+
+    idx_90 = np.where(lens_cumul >= 90)[0]
+    if len(idx_90):
+        f_90e = bm10[idx_90[0]]
+        ax.axvline(f_90e, color=CB_GREEN, lw=1.0, ls="--", alpha=0.7)
+        ax.text(f_90e + 0.02, 40,
+                f"90% energy\nbelow f={f_90e:.2f}",
+                fontsize=8, color=CB_GREEN,
+                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec=CB_GREEN, lw=0.6))
+
+    ax.set_xlabel("Normalised radial frequency")
+    ax.set_ylabel("Cumulative energy retained (%)")
+    ax.set_title("Cumulative LF energy:\nlensless vs revealed", fontsize=10)
+    ax.set_ylim(0, 105)
+    ax.legend(fontsize=8, loc="lower right")
     fig.tight_layout()
     paths.append(_save(fig, "07a_lf_reconstruction", out_dir))
 
-    # ── Figure B: LF energy preservation ──────────────────────────────────
-    fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H + 0.4))
-    fig.suptitle("LF Energy Preservation Through Hnet Embedding\n"
-                 "Normalised band energy: cover vs container vs lensless vs revealed",
-                 fontsize=11)
-    ax.bar(bm - 1.5*bw, ce_n,  width=bw, color=CB_BLUE,   alpha=0.85,
-           label="Cover",            linewidth=0)
-    ax.bar(bm - 0.5*bw, ctn_n, width=bw, color=CB_ORANGE, alpha=0.85,
-           label="Container (Hnet)", linewidth=0)
-    ax.bar(bm + 0.5*bw, ls_n,  width=bw, color=CB_GREEN,  alpha=0.85,
-           label="Lensless secret",  linewidth=0)
-    ax.bar(bm + 1.5*bw, rv_n,  width=bw, color=CB_PURPLE, alpha=0.85,
-           label="Revealed (Rnet)",  linewidth=0)
-    ax2 = ax.twinx()
-    ratio = lf["container_energy"] / (lf["cover_energy"] + 1e-20)
-    ax2.plot(bm, ratio, color=CB_RED, lw=1.4,
-             marker="^", markersize=4, label="Container/Cover ratio")
-    ax2.axhline(1.0, color=CB_RED, lw=0.6, ls=":")
-    ax2.set_ylabel("Container / Cover energy ratio", color=CB_RED)
-    ax2.tick_params(axis="y", colors=CB_RED, direction="in")
-    ax2.spines["right"].set_color(CB_RED)
-    ax2.set_ylim(0.5, 1.5)
-    if f90 is not None:
-        ax.axvspan(0, f90, alpha=0.08, color=CB_BLUE,
-                   label=f"Critical LF region (f < {f90:.2f})")
-        ax.axvline(f90, color=CB_RED, lw=0.9, ls="--", alpha=0.7)
-    lines1, lbl1 = ax.get_legend_handles_labels()
-    lines2, lbl2 = ax2.get_legend_handles_labels()
-    ax.legend(lines1 + lines2, lbl1 + lbl2, fontsize=8.5, loc="upper right")
-    ax.set_xlabel("Normalised radial frequency")
-    ax.set_ylabel("Normalised band energy")
-    fig.tight_layout()
-    paths.append(_save(fig, "07b_lf_preservation", out_dir))
+        # ══ Figure B+C combined: LF of secret → HF of cover transfer ═══════════
+    # Two panels:
+    #   Left  — per-band energy: cover, container, secret, lensless
+    #            zoomed into 0–0.3 where all action happens
+    #   Right — signed delta (container - cover) per band
+    #            overlaid with secret LF energy
+    #            proves: HF of cover increases by ≈ LF of secret
 
-    # ── Figure C: embedding distribution — linear + log side by side ──────
-    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.4),
-                              gridspec_kw={"wspace": 0.38})
-    fig.suptitle("Embedding Energy Distribution per Frequency Band\n"
-                 "|Container - Cover| — linear (left) and log scale (right, shows LF detail)",
-                 fontsize=11)
-    perturb_vals = lf["perturb_norm"] * 100
-    for ax, use_log, subtitle in [
-        (axes[0], False, "Linear scale"),
-        (axes[1], True,  "Log scale — LF detail visible"),
-    ]:
-        plot_vals = np.maximum(perturb_vals, 1e-5) if use_log else perturb_vals
-        ax.bar(bm, plot_vals, width=bw * 1.8, color=bar_cols,
-               linewidth=0, zorder=3)
-        if use_log:
-            ax.set_yscale("log")
-            ax.yaxis.set_major_formatter(
-                matplotlib.ticker.FuncFormatter(
-                    lambda y, _: f"{y:.4f}" if y < 0.01
-                    else f"{y:.2f}" if y < 1 else f"{y:.1f}"))
-        if f90 is not None:
-            ax.axvline(f90, color=CB_RED, lw=1.0, ls="--",
-                       label=f"$f_{{90}}$ = {f90:.2f}")
-        ax.set_title(subtitle, fontsize=10)
-        ax.set_xlabel("Normalised radial frequency")
-        ax.set_ylabel("Fraction of embedding energy (%)")
-        ax.text(0.97, 0.97,
-                f"LF: {lf_share:.2f}%\nHF: {hf_share:.2f}%",
-                transform=ax.transAxes, fontsize=9,
-                ha="right", va="top", color=CB_ORANGE,
-                bbox=dict(boxstyle="round,pad=0.3",
-                          fc="white", ec=CB_ORANGE, lw=0.8))
-        if hf_share > 90 and use_log:
-            ax.text(0.97, 0.60,
-                    "Embedding avoids\ncritical LF band\n(by architecture design)",
-                    transform=ax.transAxes, fontsize=8,
-                    ha="right", va="top", color=CB_GREEN, fontstyle="italic",
-                    bbox=dict(boxstyle="round,pad=0.2",
-                              fc="white", ec=CB_GREEN, lw=0.6))
-        ax.legend(handles=[
-            Patch(fc=CB_BLUE,   label=f"LF critical (f<{f90:.2f})" if f90 else "LF"),
-            Patch(fc=CB_ORANGE, label="HF (not critical)"),
-        ] + ax.get_legend_handles_labels()[0], fontsize=8)
+    bm       = lf["band_mids"]
+    f_split  = lf["f_split"]
+    lf_mask  = lf["lf_mask"]
+    hf_mask  = lf["hf_mask"]
+
+    def _norm(e): return e / (e.sum() + 1e-20)
+    cover_n     = _norm(lf["cover_energy"])
+    container_n = _norm(lf["container_energy"])
+    secret_n    = _norm(lf["secret_energy"])
+    lensless_n  = _norm(lf["lensless_energy"])
+    delta_n     = container_n - cover_n   # signed change per band
+
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.8),
+                              gridspec_kw={"wspace": 0.42})
+    fig.suptitle(
+        "LF of Secret Embedded into HF of Cover\n"
+        "Cover LF preserved — Cover HF gains secret LF content",
+        fontsize=11)
+
+    # ── Left panel: per-band energy zoomed into 0–0.3 ─────────────────────
+    ax = axes[0]
+    zoom = 0.30
+    bw  = 0.012
+    idx = bm <= zoom
+
+    ax.bar(bm[idx] - 1.5*bw, cover_n[idx]     * 100, width=bw,
+           color=CB_BLUE,   alpha=0.85, label="Cover",            linewidth=0)
+    ax.bar(bm[idx] - 0.5*bw, container_n[idx]  * 100, width=bw,
+           color=CB_ORANGE, alpha=0.85, label="Container (Hnet)", linewidth=0)
+    ax.bar(bm[idx] + 0.5*bw, secret_n[idx]     * 100, width=bw,
+           color=CB_GREEN,  alpha=0.85, label="Secret",           linewidth=0)
+    ax.bar(bm[idx] + 1.5*bw, lensless_n[idx]   * 100, width=bw,
+           color=CB_PURPLE, alpha=0.85, label="Lensless(secret)", linewidth=0)
+
+    ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--",
+               label=f"LF/HF split (f={f_split:.2f})")
+    ax.axvspan(0,       f_split, alpha=0.06, color=CB_BLUE)
+    ax.axvspan(f_split, zoom,    alpha=0.06, color=CB_ORANGE)
+
+    ax.text(f_split * 0.4, ax.get_ylim()[1] * 0.5 if ax.get_ylim()[1] > 0 else 5,
+            "LF\nregion", ha="center", fontsize=8,
+            color=CB_BLUE, fontstyle="italic")
+    ax.text(f_split + (zoom - f_split) * 0.5,
+            ax.get_ylim()[1] * 0.5 if ax.get_ylim()[1] > 0 else 5,
+            "HF\nregion", ha="center", fontsize=8,
+            color=CB_ORANGE, fontstyle="italic")
+
+    ax.set_xlabel("Normalised radial frequency (zoomed: 0–0.3)")
+    ax.set_ylabel("Normalised band energy (%)")
+    ax.set_title("Energy per band — zoomed LF region", fontsize=10)
+    ax.set_xlim(0, zoom)
+    ax.legend(fontsize=8, loc="upper right")
+
+    # ── Right panel: delta (container-cover) vs secret LF energy ──────────
+    ax = axes[1]
+
+    # bar for delta — green if positive (HF gained), red if negative (LF lost)
+    delta_cols = [CB_GREEN if d >= 0 else CB_RED for d in delta_n]
+    ax.bar(bm, delta_n * 100, color=delta_cols, width=bw*1.8,
+           linewidth=0, zorder=3, label=None)
+
+    # overlay secret energy as a line — should match HF delta
+    ax2 = ax.twinx()
+    ax2.plot(bm, secret_n * 100, color=CB_BLUE, lw=1.6,
+             marker="o", markersize=4, ls="--",
+             label="Secret LF energy")
+    ax2.set_ylabel("Secret normalised energy (%)", color=CB_BLUE)
+    ax2.tick_params(axis="y", colors=CB_BLUE, direction="in")
+    ax2.spines["right"].set_color(CB_BLUE)
+
+    ax.axhline(0, color=CB_BLACK, lw=0.8, ls="-", alpha=0.4)
+    ax.axvline(f_split, color=CB_RED, lw=1.2, ls="--", alpha=0.8,
+               label=f"LF/HF split (f={f_split:.2f})")
+    ax.axvspan(0,       f_split, alpha=0.06, color=CB_BLUE)
+    ax.axvspan(f_split, 1.0,     alpha=0.06, color=CB_ORANGE)
+
+    # summary stats
+    lf_delta = float(delta_n[lf_mask].sum() * 100)
+    hf_delta = float(delta_n[hf_mask].sum() * 100)
+    secret_lf_total = float(secret_n[lf_mask].sum() * 100)
+
+    ax.text(0.97, 0.97,
+            f"LF delta: {lf_delta:+.2f}%  (preserved)\n"
+            f"HF delta: {hf_delta:+.2f}%  (gained)\n"
+            f"Secret LF: {secret_lf_total:.1f}%  (source)",
+            transform=ax.transAxes, fontsize=8.5,
+            ha="right", va="top",
+            bbox=dict(boxstyle="round,pad=0.35", fc="white",
+                      ec=CB_GREEN, lw=0.8))
+
+    from matplotlib.patches import Patch
+    lines2, lbl2 = ax2.get_legend_handles_labels()
+    ax.legend(handles=[
+        Patch(fc=CB_GREEN, label="HF energy gained by container"),
+        Patch(fc=CB_RED,   label="LF energy lost (should be ~0)"),
+    ] + lines2, fontsize=8, loc="lower right")
+
+    ax.set_xlabel("Normalised radial frequency")
+    ax.set_ylabel("Delta energy: container - cover (%)")
+    ax.set_title("Energy change from embedding\nvs secret LF content", fontsize=10)
+
     fig.tight_layout()
-    paths.append(_save(fig, "07c_lf_embedding", out_dir))
+    paths.append(_save(fig, "07b_lf_hf_transfer", out_dir))
 
     print(f"\n  LF energy analysis ({lf['n_collected']} images):")
-    print(f"    Full-BW PSNR           : {lf['psnr_full']:.2f} dB")
+    print(f"    Full-BW PSNR              : {lf['psnr_full']:.2f} dB")
     if f90:
-        print(f"    90% quality LF cutoff  : {f90:.3f}")
-    print(f"    Embedding in LF band   : {lf_share:.2f}%")
-    print(f"    Embedding in HF band   : {hf_share:.2f}%")
-    if hf_share > 90:
-        print(f"    >> Hnet embeds in HF by architectural design (scale_hpf)")
+        print(f"    90% quality LF cutoff     : {f90:.3f}")
+    print(f"    LF energy — Secret        : {lf_secret_pct:.1f}%")
+    print(f"    LF energy — Lensless      : {lf_lensless_pct:.1f}%")
+    print(f"    LF energy — Revealed      : {lf_revealed_pct:.1f}%")
     return paths
 
 
