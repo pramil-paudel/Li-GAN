@@ -62,7 +62,7 @@ def get_args():
                                           "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",  default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size", type=int, default=4)
-    p.add_argument("--out_dir",   default="./eval_output_psf")
+    p.add_argument("--out_dir",   default="./eval_output_new")
     p.add_argument("--device",    default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--max_batches", type=int, default=None,
                    help="Cap the number of test batches (useful for quick smoke-tests)")
@@ -1017,20 +1017,22 @@ def plot_security_ablation(combos: list, out_dir: str):
 
     colours = [bar_col(c) for c in combos]
 
-    # clean x-axis labels — no unicode checkmarks, no newlines
-    # format: two lines — top=Hnet/Rnet state, bottom=input description
-    xlabels = [
-        "No nets\n(random)",
-        "H=off R=on\n(cover in)",
-        "H=off R=on\n(noise in)",
-        "H=on R=off\n(stego in)",
-        "H=on R=on\n(cover in)",
-        "H=on R=on\n(noise in)",
-        "H=on R=on\n(wrong secret)",
-        "H=on R=on\n(stego in) *",
+    # numbered bars — no text on x-axis at all
+    # description table goes below the figure
+    bar_numbers = [f"({i+1})" for i in range(len(combos))]
+
+    descriptions = [
+        ("(1)", "Random",       "No networks — random output"),
+        ("(2)", "R on",         "Rnet only, cover as input"),
+        ("(3)", "R on",         "Rnet only, noise as input"),
+        ("(4)", "H on",         "Hnet only, no Rnet"),
+        ("(5)", "H+R",          "Both nets, cover fed to Rnet"),
+        ("(6)", "H+R",          "Both nets, noise fed to Rnet"),
+        ("(7)", "H+R",          "Both nets, wrong secret embedded"),
+        ("(8)", "H+R (full) *", "Full pipeline — correct stego input"),
     ]
 
-    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 1.2))
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL * 1.1, _ROW_H + 2.2))
     fig.suptitle(
         "Three-Layer Security Ablation — Scene Recovery Quality\n"
         "(rev_partial vs rec_lensless, scene domain, V7 reconstruction)",
@@ -1047,8 +1049,11 @@ def plot_security_ablation(combos: list, out_dir: str):
                       edgecolor="white", linewidth=0.5,
                       error_kw=dict(elinewidth=0.8, ecolor="#555555"),
                       zorder=3)
+
+        # x-axis: just numbers, no rotation needed
         ax.set_xticks(x)
-        ax.set_xticklabels(xlabels, fontsize=7.5, ha="center")
+        ax.set_xticklabels(bar_numbers, fontsize=9)
+        ax.set_xlabel("Combination (see table below)", fontsize=9)
         ax.set_ylabel(ylabel)
         ax.set_title(title)
 
@@ -1058,32 +1063,65 @@ def plot_security_ablation(combos: list, out_dir: str):
                     bar.get_height() + sd + y_range * 0.02,
                     f"{v:.1f}", ha="center", va="bottom", fontsize=7.5)
 
-        # noise floor and full-pipeline ceiling
         ax.axhline(min(vals), color=CB_RED,   lw=0.8, ls=":",
                    alpha=0.7, label=f"Noise floor ({min(vals):.2f})")
         ax.axhline(max(vals), color=CB_GREEN, lw=0.8, ls="--",
                    alpha=0.7, label=f"Full pipeline ({max(vals):.2f})")
 
-        # vertical separators between key groups
         for xb in [0.5, 3.5, 6.5]:
             ax.axvline(xb, color="#AAAAAA", lw=0.5, ls="--", zorder=1)
 
-        # group header annotations above bars
-        y_top = max(vals) + y_range * 0.35
-        for gx, glabel in [
-            (0,   "0 keys"),
-            (2,   "1 key"),
-            (4.5, "2 keys"),
-            (7,   "All 3"),
-        ]:
+        y_top = max(vals) + y_range * 0.30
+        for gx, glabel in [(0, "0 keys"), (2, "1 key"), (4.5, "2 keys"), (7, "All 3")]:
             ax.text(gx, y_top, glabel, ha="center", va="bottom",
-                    fontsize=7.5, color="#555555",
-                    fontstyle="italic",
+                    fontsize=7.5, color="#555555", fontstyle="italic",
                     bbox=dict(boxstyle="round,pad=0.2",
                               fc="white", ec="#CCCCCC", lw=0.5))
 
         ax.set_ylim(0, y_top + y_range * 0.15)
         ax.legend(fontsize=8)
+
+    # ── description table below both axes ─────────────────────────────────
+    from matplotlib.patches import Patch
+    col_labels = ["#", "Config", "Description", "Keys"]
+    key_counts = ["0", "1", "1", "1", "2", "2", "2", "3"]
+    table_data = [
+        [d[0], d[1], d[2], key_counts[i]]
+        for i, d in enumerate(descriptions)
+    ]
+    row_colors = [[
+        "#FFECEC" if key_counts[i] == "0" else
+        "#FFF3CD" if key_counts[i] in ("1","2") else
+        "#D4EDDA"
+    ] * 4 for i in range(len(descriptions))]
+
+    # add table in figure coordinates below the axes
+    fig.subplots_adjust(bottom=0.32)
+    tbl_ax = fig.add_axes([0.05, 0.01, 0.90, 0.28])
+    tbl_ax.axis("off")
+    tbl = tbl_ax.table(
+        cellText=table_data,
+        colLabels=col_labels,
+        cellColours=row_colors,
+        colWidths=[0.06, 0.12, 0.70, 0.08],
+        loc="center",
+        cellLoc="left",
+    )
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(8)
+    tbl.scale(1, 1.35)
+
+    # header row styling
+    for j in range(4):
+        tbl[0, j].set_facecolor("#343A40")
+        tbl[0, j].set_text_props(color="white", fontweight="bold")
+
+    # colour legend
+    axes[1].legend(handles=[
+        Patch(fc=CB_GREEN,  label="All 3 correct — full recovery"),
+        Patch(fc=CB_ORANGE, label="Partial knowledge — degraded"),
+        Patch(fc=CB_RED,    label="0 correct — noise floor"),
+    ], fontsize=8, loc="upper left")
 
     # colour legend
     axes[1].legend(handles=[
@@ -1309,45 +1347,46 @@ def run_lf_analysis(loader, Hnet, Rnet, device,
 
 def plot_lf_analysis(lf: dict, out_dir: str):
     """
-    Three-panel conference figure:
-      A — PSNR between rev_secret and LP-filtered lensless vs cutoff
-          → minimum LF needed for Rnet to recover the secret
-      B — Band energy: cover vs container vs lensless vs revealed
-          → LF preservation through Hnet embedding
-      C — Embedding perturbation energy per band (|container - cover|)
-          → where Hnet places the embedding
+    Three individual conference figures saved separately:
+      07a_lf_reconstruction.png  — PSNR/SSIM vs LF cutoff
+      07b_lf_preservation.png    — normalised band energy per signal
+      07c_lf_embedding.png       — embedding energy (linear + log side by side)
     """
     from matplotlib.patches import Patch
 
-    fig, axes = plt.subplots(1, 3, figsize=(_DOUBLE_COL * 1.4, _ROW_H + 0.8))
-    fig.suptitle(
-        "LF Energy Analysis: Reconstruction Requirement, "
-        "Preservation, and Embedding Distribution\n"
-        "(using real Hnet/Rnet checkpoint outputs)",
-        fontsize=11)
+    bm  = lf["band_mids"]
+    f90 = lf["f90"]
+    bw  = 0.018
 
-    # ── Panel A ───────────────────────────────────────────────────────────
-    ax   = axes[0]
-    ax.set_title("A: How much LF is needed?\n"
-                 r"PSNR(rev\_secret, LP(lensless)) vs cutoff")
+    def _norm(e): return e / (e.sum() + 1e-20)
+    ce_n  = _norm(lf["cover_energy"])
+    ctn_n = _norm(lf["container_energy"])
+    ls_n  = _norm(lf["lensless_energy"])
+    rv_n  = _norm(lf["rev_energy"])
 
+    lf_share = float(lf["perturb_norm"][bm <= (f90 or 0.15)].sum() * 100)
+    hf_share = 100.0 - lf_share
+    bar_cols = [CB_BLUE if bm[i] <= (f90 or 0.15) else CB_ORANGE
+                for i in range(len(bm))]
+    paths = []
+
+    # ── Figure A: PSNR/SSIM vs LF cutoff ──────────────────────────────────
+    fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H + 0.4))
+    fig.suptitle("LF Reconstruction Requirement\n"
+                 "PSNR(rev_secret, LP(lensless)) vs LF cutoff frequency",
+                 fontsize=11)
     ax.plot(lf["cutoffs"], lf["psnr_A"], color=CB_BLUE, lw=1.8,
             marker="o", markevery=4, label="PSNR (dB)")
     ax.axhline(lf["psnr_full"], color=CB_BLACK, lw=0.8, ls="--",
-               label=f"Full BW ({lf['psnr_full']:.1f} dB)")
+               label=f"Full bandwidth ({lf['psnr_full']:.1f} dB)")
     ax.axhline(0.90 * lf["psnr_full"], color=CB_RED, lw=0.7, ls=":",
-               label="90% quality")
-
-    if lf["f90"] is not None:
-        ax.axvline(lf["f90"], color=CB_RED, lw=1.0, ls="--", alpha=0.7)
-        ax.annotate(
-            f"$f_{{90}}$={lf['f90']:.2f}",
-            xy=(lf["f90"], lf["psnr_A"].min() + 0.5),
-            xytext=(lf["f90"] + 0.07, lf["psnr_A"].min() + 1.5),
-            fontsize=8, color=CB_RED,
-            arrowprops=dict(arrowstyle="->", color=CB_RED, lw=0.7))
-
-    # SSIM on right axis
+               label="90% quality threshold")
+    if f90 is not None:
+        ax.axvline(f90, color=CB_RED, lw=1.0, ls="--", alpha=0.7)
+        y_ann = lf["psnr_A"].min() + (lf["psnr_full"] - lf["psnr_A"].min()) * 0.15
+        ax.text(f90 + 0.04, y_ann, f"$f_{{90}}$ = {f90:.2f}",
+                fontsize=9, color=CB_RED,
+                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec=CB_RED, lw=0.7))
     ax2 = ax.twinx()
     ax2.plot(lf["cutoffs"], lf["ssim_A"], color=CB_GREEN, lw=1.2,
              ls="--", marker="s", markevery=5, label="SSIM")
@@ -1355,92 +1394,105 @@ def plot_lf_analysis(lf: dict, out_dir: str):
     ax2.tick_params(axis="y", colors=CB_GREEN, direction="in")
     ax2.spines["right"].set_color(CB_GREEN)
     ax2.set_ylim(0, 1.05)
-
     lines1, lbl1 = ax.get_legend_handles_labels()
     lines2, lbl2 = ax2.get_legend_handles_labels()
-    ax.legend(lines1 + lines2, lbl1 + lbl2, fontsize=7.5, loc="lower right")
-    ax.set_xlabel("LF cutoff (fraction of max radial freq.)")
+    ax.legend(lines1 + lines2, lbl1 + lbl2, fontsize=9, loc="lower right")
+    ax.set_xlabel("LF cutoff (fraction of max radial frequency)")
     ax.set_ylabel("PSNR (dB)")
+    fig.tight_layout()
+    paths.append(_save(fig, "07a_lf_reconstruction", out_dir))
 
-    # ── Panel B ───────────────────────────────────────────────────────────
-    ax  = axes[1]
-    ax.set_title("B: LF Energy Preservation\nCover vs Container vs Lensless vs Revealed")
-
-    bm  = lf["band_mids"]
-    bw  = 0.02
-    ax.bar(bm - 1.5*bw, lf["cover_energy"],     width=bw, color=CB_BLUE,
-           alpha=0.85, label="Cover",     linewidth=0)
-    ax.bar(bm - 0.5*bw, lf["container_energy"], width=bw, color=CB_ORANGE,
-           alpha=0.85, label="Container (Hnet)", linewidth=0)
-    ax.bar(bm + 0.5*bw, lf["lensless_energy"],  width=bw, color=CB_GREEN,
-           alpha=0.85, label="Lensless secret",  linewidth=0)
-    ax.bar(bm + 1.5*bw, lf["rev_energy"],       width=bw, color=CB_PURPLE,
-           alpha=0.85, label="Revealed (Rnet)",  linewidth=0)
-
-    # preservation ratio on right axis
+    # ── Figure B: LF energy preservation ──────────────────────────────────
+    fig, ax = plt.subplots(figsize=(_DOUBLE_COL, _ROW_H + 0.4))
+    fig.suptitle("LF Energy Preservation Through Hnet Embedding\n"
+                 "Normalised band energy: cover vs container vs lensless vs revealed",
+                 fontsize=11)
+    ax.bar(bm - 1.5*bw, ce_n,  width=bw, color=CB_BLUE,   alpha=0.85,
+           label="Cover",            linewidth=0)
+    ax.bar(bm - 0.5*bw, ctn_n, width=bw, color=CB_ORANGE, alpha=0.85,
+           label="Container (Hnet)", linewidth=0)
+    ax.bar(bm + 0.5*bw, ls_n,  width=bw, color=CB_GREEN,  alpha=0.85,
+           label="Lensless secret",  linewidth=0)
+    ax.bar(bm + 1.5*bw, rv_n,  width=bw, color=CB_PURPLE, alpha=0.85,
+           label="Revealed (Rnet)",  linewidth=0)
     ax2 = ax.twinx()
-    ax2.plot(bm, lf["preservation"], color=CB_RED, lw=1.2,
+    ratio = lf["container_energy"] / (lf["cover_energy"] + 1e-20)
+    ax2.plot(bm, ratio, color=CB_RED, lw=1.4,
              marker="^", markersize=4, label="Container/Cover ratio")
-    ax2.axhline(1.0, color=CB_RED, lw=0.5, ls=":")
+    ax2.axhline(1.0, color=CB_RED, lw=0.6, ls=":")
     ax2.set_ylabel("Container / Cover energy ratio", color=CB_RED)
     ax2.tick_params(axis="y", colors=CB_RED, direction="in")
     ax2.spines["right"].set_color(CB_RED)
-    ax2.set_ylim(0, 2.5)
-
-    # shade critical LF region
-    if lf["f90"] is not None:
-        ax.axvspan(0, lf["f90"], alpha=0.07, color=CB_BLUE,
-                   label=f"Critical LF (f<{lf['f90']:.2f})")
-
+    ax2.set_ylim(0.5, 1.5)
+    if f90 is not None:
+        ax.axvspan(0, f90, alpha=0.08, color=CB_BLUE,
+                   label=f"Critical LF region (f < {f90:.2f})")
+        ax.axvline(f90, color=CB_RED, lw=0.9, ls="--", alpha=0.7)
     lines1, lbl1 = ax.get_legend_handles_labels()
     lines2, lbl2 = ax2.get_legend_handles_labels()
-    ax.legend(lines1 + lines2, lbl1 + lbl2, fontsize=7, loc="upper right")
-    ax.set_xlabel("Normalised radial frequency band")
-    ax.set_ylabel("Mean band energy")
-
-    # ── Panel C ───────────────────────────────────────────────────────────
-    ax = axes[2]
-    ax.set_title("C: Embedding Energy Distribution\n"
-                 r"$|$Container $-$ Cover$|$ per frequency band")
-
-    bar_cols = [CB_BLUE if bm[i] <= (lf["f90"] or 0.15)
-                else CB_ORANGE
-                for i in range(len(bm))]
-    ax.bar(bm, lf["perturb_norm"] * 100, width=bw * 1.8,
-           color=bar_cols, linewidth=0, zorder=3)
-
-    if lf["f90"] is not None:
-        ax.axvline(lf["f90"], color=CB_RED, lw=1.0, ls="--",
-                   label=f"$f_{{90}}$ = {lf['f90']:.2f}")
-
-    lf_share = lf["perturb_norm"][bm <= (lf["f90"] or 0.15)].sum() * 100
-    hf_share = 100 - lf_share
-    ax.text(0.05, 0.93,
-            f"LF share: {lf_share:.1f}%\nHF share: {hf_share:.1f}%",
-            transform=ax.transAxes, fontsize=8.5, color=CB_BLUE,
-            bbox=dict(boxstyle="round,pad=0.3", fc="white",
-                      ec=CB_BLUE, lw=0.8))
-
-    ax.legend(handles=[
-        Patch(fc=CB_BLUE,   label=f"LF (critical, f<{lf['f90']:.2f})") if lf["f90"] else
-        Patch(fc=CB_BLUE,   label="LF band"),
-        Patch(fc=CB_ORANGE, label="HF band (not critical)"),
-    ] + ax.get_legend_handles_labels()[0], fontsize=7.5)
-
-    ax.set_xlabel("Normalised radial frequency band")
-    ax.set_ylabel("Fraction of total embedding energy (%)")
-
+    ax.legend(lines1 + lines2, lbl1 + lbl2, fontsize=8.5, loc="upper right")
+    ax.set_xlabel("Normalised radial frequency")
+    ax.set_ylabel("Normalised band energy")
     fig.tight_layout()
-    path = _save(fig, "07_lf_energy_analysis", out_dir)
+    paths.append(_save(fig, "07b_lf_preservation", out_dir))
 
-    # stdout summary
+    # ── Figure C: embedding distribution — linear + log side by side ──────
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.4),
+                              gridspec_kw={"wspace": 0.38})
+    fig.suptitle("Embedding Energy Distribution per Frequency Band\n"
+                 "|Container - Cover| — linear (left) and log scale (right, shows LF detail)",
+                 fontsize=11)
+    perturb_vals = lf["perturb_norm"] * 100
+    for ax, use_log, subtitle in [
+        (axes[0], False, "Linear scale"),
+        (axes[1], True,  "Log scale — LF detail visible"),
+    ]:
+        plot_vals = np.maximum(perturb_vals, 1e-5) if use_log else perturb_vals
+        ax.bar(bm, plot_vals, width=bw * 1.8, color=bar_cols,
+               linewidth=0, zorder=3)
+        if use_log:
+            ax.set_yscale("log")
+            ax.yaxis.set_major_formatter(
+                matplotlib.ticker.FuncFormatter(
+                    lambda y, _: f"{y:.4f}" if y < 0.01
+                    else f"{y:.2f}" if y < 1 else f"{y:.1f}"))
+        if f90 is not None:
+            ax.axvline(f90, color=CB_RED, lw=1.0, ls="--",
+                       label=f"$f_{{90}}$ = {f90:.2f}")
+        ax.set_title(subtitle, fontsize=10)
+        ax.set_xlabel("Normalised radial frequency")
+        ax.set_ylabel("Fraction of embedding energy (%)")
+        ax.text(0.97, 0.97,
+                f"LF: {lf_share:.2f}%\nHF: {hf_share:.2f}%",
+                transform=ax.transAxes, fontsize=9,
+                ha="right", va="top", color=CB_ORANGE,
+                bbox=dict(boxstyle="round,pad=0.3",
+                          fc="white", ec=CB_ORANGE, lw=0.8))
+        if hf_share > 90 and use_log:
+            ax.text(0.97, 0.60,
+                    "Embedding avoids\ncritical LF band\n(by architecture design)",
+                    transform=ax.transAxes, fontsize=8,
+                    ha="right", va="top", color=CB_GREEN, fontstyle="italic",
+                    bbox=dict(boxstyle="round,pad=0.2",
+                              fc="white", ec=CB_GREEN, lw=0.6))
+        ax.legend(handles=[
+            Patch(fc=CB_BLUE,   label=f"LF critical (f<{f90:.2f})" if f90 else "LF"),
+            Patch(fc=CB_ORANGE, label="HF (not critical)"),
+        ] + ax.get_legend_handles_labels()[0], fontsize=8)
+    fig.tight_layout()
+    paths.append(_save(fig, "07c_lf_embedding", out_dir))
+
     print(f"\n  LF energy analysis ({lf['n_collected']} images):")
     print(f"    Full-BW PSNR           : {lf['psnr_full']:.2f} dB")
-    if lf["f90"]:
-        print(f"    90% quality LF cutoff  : {lf['f90']:.3f}")
-    print(f"    Embedding in LF band   : {lf_share:.1f}%")
-    print(f"    Embedding in HF band   : {hf_share:.1f}%")
-    return path
+    if f90:
+        print(f"    90% quality LF cutoff  : {f90:.3f}")
+    print(f"    Embedding in LF band   : {lf_share:.2f}%")
+    print(f"    Embedding in HF band   : {hf_share:.2f}%")
+    if hf_share > 90:
+        print(f"    >> Hnet embeds in HF by architectural design (scale_hpf)")
+    return paths
+
+
 def main():
     opt = get_args()
     os.makedirs(opt.out_dir, exist_ok=True)
