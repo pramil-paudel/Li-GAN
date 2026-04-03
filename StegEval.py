@@ -25,7 +25,6 @@ import socket
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
 import numpy as np
 import torch
 import torch.nn as nn
@@ -408,164 +407,319 @@ def build_divergence_table(covers, stegos_swin):
 
 
 # ══════════════════════════════════════════════
-# Plotting
+# Conference-grade plot style (IEEE / CVPR / ICCV)
 # ══════════════════════════════════════════════
-PALETTE = {
-    "cover":      "#4C72B0",
-    "stego":      "#DD8452",
-    "lsb":        "#55A868",
-    "dct":        "#C44E52",
-    "swin":       "#8172B2",
-    "fft_cover":  "#2C7BB6",
-    "fft_stego":  "#D7191C",
-    "dct_cover":  "#1A9641",
-    "dct_stego":  "#FDAE61",
-}
+#
+# Rules applied:
+#   • Times New Roman (or DejaVu Serif fallback) — matches paper body font
+#   • All font sizes ≥ 9 pt after figure scaling (axis labels 10, ticks 9)
+#   • White background, no coloured axes fill
+#   • Thin black spines on all four sides (box frame)
+#   • Light gray major grid, no minor grid
+#   • Colourblind-safe palette (Wong 2011, 8-colour)
+#   • Line widths: data=1.6 pt, reference=1.0 pt dashed
+#   • Markers on line plots for B&W printability
+#   • Figures sized for a single column (3.5 in) or double column (7.0 in)
+#   • 300 dpi PNG + PDF twin saves (journals accept PDF vectors)
+#   • Legend inside axes, no fancy box shadow
 
+# Wong (2011) colourblind-safe palette
+CB_BLUE   = "#0072B2"
+CB_ORANGE = "#E69F00"
+CB_GREEN  = "#009E73"
+CB_RED    = "#D55E00"
+CB_PURPLE = "#CC79A7"
+CB_SKY    = "#56B4E9"
+CB_YELLOW = "#F0E442"
+CB_BLACK  = "#000000"
+
+# semantic aliases
+C_COVER  = CB_BLUE
+C_STEGO  = CB_ORANGE
+C_RANDOM = "#888888"
+C_DCT_C  = CB_GREEN
+C_DCT_S  = CB_RED
+C_FFT_C  = CB_BLUE
+C_FFT_S  = CB_ORANGE
+C_DIFF   = CB_PURPLE
+
+# global rcParams — applied once, affect all figures in this run
+plt.rcParams.update({
+    # font
+    "font.family":        "serif",
+    "font.serif":         ["Times New Roman", "DejaVu Serif", "serif"],
+    "mathtext.fontset":   "stix",
+    # sizes  (9 pt minimum after 0.8× scale-down in paper)
+    "font.size":          11,
+    "axes.titlesize":     12,
+    "axes.labelsize":     11,
+    "xtick.labelsize":    9,
+    "ytick.labelsize":    9,
+    "legend.fontsize":    9,
+    "legend.title_fontsize": 9,
+    # lines
+    "lines.linewidth":    1.6,
+    "lines.markersize":   4,
+    "patch.linewidth":    0.6,
+    # axes
+    "axes.linewidth":     0.8,
+    "axes.edgecolor":     "black",
+    "axes.facecolor":     "white",
+    "axes.grid":          True,
+    "axes.axisbelow":     True,
+    # grid
+    "grid.color":         "#CCCCCC",
+    "grid.linewidth":     0.5,
+    "grid.linestyle":     "--",
+    # ticks — inward, all four sides
+    "xtick.direction":    "in",
+    "ytick.direction":    "in",
+    "xtick.top":          True,
+    "ytick.right":        True,
+    "xtick.major.width":  0.8,
+    "ytick.major.width":  0.8,
+    "xtick.major.size":   3.5,
+    "ytick.major.size":   3.5,
+    # legend
+    "legend.framealpha":  0.9,
+    "legend.edgecolor":   "0.8",
+    "legend.handlelength": 2.0,
+    # saving
+    "figure.dpi":         150,
+    "savefig.dpi":        300,
+    "savefig.bbox":       "tight",
+    "savefig.facecolor":  "white",
+    "pdf.fonttype":       42,    # embed fonts in PDF
+    "ps.fonttype":        42,
+})
+
+# column widths in inches
+_SINGLE_COL = 3.5    # one-column figure
+_DOUBLE_COL = 7.0    # two-column / full-width figure
+_ROW_H      = 2.625  # golden-ratio height for single col
+
+
+def _make_fig(ncols=1, double=False, h=None):
+    w = _DOUBLE_COL if double else _SINGLE_COL
+    h = h or _ROW_H
+    fig, ax = plt.subplots(figsize=(w, h))
+    return fig, ax
+
+
+def _label_ax(ax, xlabel, ylabel):
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+
+
+def _save(fig, stem, out_dir):
+    """Save both PNG (300 dpi) and PDF (vector) for submission."""
+    for ext in ("png", "pdf"):
+        p = os.path.join(out_dir, f"{stem}.{ext}")
+        fig.savefig(p)
+        print(f"  [✓] {os.path.basename(p)}")
+    plt.close(fig)
+    return os.path.join(out_dir, f"{stem}.png")
+
+
+# ── 1. ROC / AUC ──────────────────────────────────────────────────────────────
+def plot_roc(fpr, tpr, roc_auc, out_dir):
+    fig, ax = _make_fig()
+    ax.set_title("ROC Curve — Blind SRM Steganalyzer")
+
+    ax.fill_between(fpr, tpr, alpha=0.08, color=C_COVER)
+    ax.plot(fpr, tpr, color=C_COVER, lw=1.6,
+            label=fr"Swin-H  (AUC $=$ {roc_auc:.4f})")
+    ax.plot([0, 1], [0, 1], color=C_RANDOM, lw=1.0, ls="--",
+            label="Chance level (AUC $=$ 0.5)")
+
+    ax.text(0.57, 0.07,
+            fr"AUC $=$ {roc_auc:.4f}",
+            transform=ax.transAxes, fontsize=9,
+            color=C_COVER,
+            bbox=dict(boxstyle="square,pad=0.3", fc="white", ec=C_COVER, lw=0.8))
+
+    ax.set_xlim(0, 1);  ax.set_ylim(0, 1.02)
+    _label_ax(ax, "False Positive Rate", "True Positive Rate")
+    ax.legend(loc="lower right")
+    fig.tight_layout()
+    return _save(fig, "01_roc_auc", out_dir)
+
+
+# ── 2. Detection score — KDE + rug ────────────────────────────────────────────
+def plot_score_hist(sc_c, sc_s, out_dir):
+    from scipy.stats import gaussian_kde
+
+    fig, ax = _make_fig()
+    ax.set_title("Blind Detection Score Distribution")
+
+    lo = min(sc_c.min(), sc_s.min())
+    hi = max(sc_c.max(), sc_s.max())
+    xs = np.linspace(lo, hi, 500)
+
+    for sc, col, ls_style, marker, label in [
+        (sc_c, C_COVER,  "-",  "o", f"Cover  ($\\mu$={sc_c.mean():.4f})"),
+        (sc_s, C_STEGO,  "--", "s", f"Stego  ($\\mu$={sc_s.mean():.4f})"),
+    ]:
+        if len(sc) > 1:
+            kde = gaussian_kde(sc, bw_method="scott")
+            ys  = kde(xs)
+            ax.plot(xs, ys, color=col, ls=ls_style,
+                    marker=marker, markevery=40, label=label)
+            ax.fill_between(xs, ys, alpha=0.08, color=col)
+            # mean tick
+            ax.axvline(sc.mean(), color=col, lw=0.8, ls=":")
+
+    _label_ax(ax, "SRM Score", "Density")
+    ax.legend()
+    fig.tight_layout()
+    return _save(fig, "02_detection_score_dist", out_dir)
+
+
+# ── 3. DCT coefficient comparison ─────────────────────────────────────────────
+def plot_dct(dct_cover_mean, dct_stego_mean, out_dir):
+    fig, ax = _make_fig(double=True, h=_ROW_H)
+    ax.set_title("DCT Coefficient Magnitude Distribution")
+
+    x  = np.arange(64)
+    bw = 0.38
+    ax.bar(x - bw/2, dct_cover_mean, width=bw, color=C_DCT_C,
+           alpha=0.85, label="Cover", linewidth=0, zorder=3)
+    ax.bar(x + bw/2, dct_stego_mean, width=bw, color=C_DCT_S,
+           alpha=0.85, label="Stego (Swin-H)", linewidth=0, zorder=3)
+
+    # residual on right axis
+    ax2 = ax.twinx()
+    diff = dct_stego_mean - dct_cover_mean
+    ax2.plot(x, diff, color=C_DIFF, lw=1.0, ls="--",
+             marker="^", markevery=8, markersize=3,
+             label=r"$\Delta$ (stego$-$cover)", zorder=5)
+    ax2.axhline(0, color=C_DIFF, lw=0.5, ls=":")
+    ax2.set_ylabel(r"$\Delta$ Normalised Frequency")
+    ax2.tick_params(which="both", direction="in")
+    ax2.spines["right"].set_linewidth(0.8)
+
+    lines1, lbl1 = ax.get_legend_handles_labels()
+    lines2, lbl2 = ax2.get_legend_handles_labels()
+    ax.legend(lines1 + lines2, lbl1 + lbl2, loc="upper right")
+
+    _label_ax(ax, "DCT Magnitude Bin (log-spaced)", "Normalised Frequency")
+    fig.tight_layout()
+    return _save(fig, "03_dct_coefficients", out_dir)
+
+
+# ── 4. FFT radial energy spectrum ─────────────────────────────────────────────
+def plot_fft(fft_cover_mean, fft_stego_mean, out_dir):
+    fig, ax = _make_fig()
+    ax.set_title("FFT Radial Energy Spectrum")
+
+    x  = np.arange(64)
+    lc = np.log1p(fft_cover_mean)
+    ls_fft = np.log1p(fft_stego_mean)
+
+    ax.fill_between(x, lc, ls_fft, where=(ls_fft >= lc),
+                    alpha=0.12, color=C_STEGO)
+    ax.fill_between(x, lc, ls_fft, where=(ls_fft < lc),
+                    alpha=0.12, color=C_COVER)
+    ax.plot(x, lc,     color=C_FFT_C, ls="-",  marker="o",
+            markevery=10, label="Cover")
+    ax.plot(x, ls_fft, color=C_FFT_S, ls="--", marker="s",
+            markevery=10, label="Stego (Swin-H)")
+
+    _label_ax(ax, "Radial Frequency Bin", r"$\log(1 + \text{Mean Power})$")
+    ax.legend()
+    fig.tight_layout()
+    return _save(fig, "04_fft_energy", out_dir)
+
+
+# ── 5. KL / JS divergence bar chart ───────────────────────────────────────────
+def plot_divergence_table(div_table, out_dir):
+    methods = list(div_table.keys())
+    kl_vals = [v["KL (cover→stego)"] for v in div_table.values()]
+    js_vals = [v["JS divergence"]    for v in div_table.values()]
+
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H))
+    fig.suptitle("Statistical Divergence: Cover vs. Stego Pixel Histograms",
+                 fontsize=11)
+
+    bar_cols = [CB_BLUE, CB_GREEN, CB_ORANGE]
+    x = np.arange(len(methods))
+    bw = 0.5
+
+    for ax, vals, title, ylabel in [
+        (axes[0], kl_vals, "KL Divergence (cover $\\to$ stego)", "KL Divergence"),
+        (axes[1], js_vals, "Jensen–Shannon Divergence",           "JS Divergence"),
+    ]:
+        ax.set_title(title)
+        bars = ax.bar(x, vals, width=bw,
+                      color=bar_cols[:len(methods)], linewidth=0, zorder=3)
+        ax.set_xticks(x);  ax.set_xticklabels(methods, rotation=15, ha="right")
+        ax.set_ylabel(ylabel)
+        ax.set_ylim(0, max(vals) * 1.28)
+        # value annotations
+        for bar, v in zip(bars, vals):
+            ax.text(bar.get_x() + bar.get_width() / 2,
+                    bar.get_height() + max(vals) * 0.03,
+                    f"{v:.2e}", ha="center", va="bottom", fontsize=8)
+
+    fig.tight_layout()
+    return _save(fig, "05_kl_js_divergence", out_dir)
+
+
+# ══════════════════════════════════════════════
+# Master orchestrator
+# ══════════════════════════════════════════════
 def plot_all(det_scores, covers, stegos, out_dir):
     os.makedirs(out_dir, exist_ok=True)
+    print("\n── Saving individual plots ──")
 
-    # ── synthetic ROC labels: cover=0, stego=1 ────────────────────────────
-    y_true  = np.array([0] * len(det_scores["cover"]) + [1] * len(det_scores["stego"]))
+    # shared pre-computation
+    y_true  = np.array([0]*len(det_scores["cover"]) + [1]*len(det_scores["stego"]))
     y_score = np.array(det_scores["cover"] + det_scores["stego"])
     fpr, tpr, _ = roc_curve(y_true, y_score)
-    roc_auc = auc(fpr, tpr)
+    roc_auc     = auc(fpr, tpr)
 
-    # ── frequency domain ──────────────────────────────────────────────────
     n_sample = min(64, len(covers))
-    dct_cover_mean = np.zeros(64)
-    dct_stego_mean = np.zeros(64)
-    fft_cover_mean = np.zeros(64)
-    fft_stego_mean = np.zeros(64)
+    dct_cover_mean = np.zeros(64);  dct_stego_mean = np.zeros(64)
+    fft_cover_mean = np.zeros(64);  fft_stego_mean = np.zeros(64)
 
     for c, s in zip(covers[:n_sample], stegos[:n_sample]):
         gc, gs = _to_gray_np(c), _to_gray_np(s)
         dc = np.abs(dct2(gc)).flatten()
         ds = np.abs(dct2(gs)).flatten()
-        # bin DCT magnitudes (log scale)
         bins = np.logspace(0, np.log10(dc.size), 65)
         dc_h, _ = np.histogram(dc, bins=bins);  dc_h = dc_h / dc_h.sum()
         ds_h, _ = np.histogram(ds, bins=bins);  ds_h = ds_h / ds_h.sum()
-        dct_cover_mean += dc_h
-        dct_stego_mean += ds_h
+        dct_cover_mean += dc_h;  dct_stego_mean += ds_h
         fft_cover_mean += fft_energy(gc)
         fft_stego_mean += fft_energy(gs)
 
     dct_cover_mean /= n_sample;  dct_stego_mean /= n_sample
     fft_cover_mean /= n_sample;  fft_stego_mean /= n_sample
 
-    # ── KL / JS table ─────────────────────────────────────────────────────
     div_table = build_divergence_table(covers[:n_sample], stegos[:n_sample])
-
-    # ══════════════ Figure ════════════════════════════════════════════════
-    fig = plt.figure(figsize=(18, 14), facecolor="white")
-    gs_outer = gridspec.GridSpec(2, 2, figure=fig,
-                                 hspace=0.42, wspace=0.35,
-                                 left=0.07, right=0.97,
-                                 top=0.93, bottom=0.08)
-
-    # ── 1. ROC / AUC ──────────────────────────────────────────────────────
-    ax1 = fig.add_subplot(gs_outer[0, 0])
-    ax1.plot(fpr, tpr, color=PALETTE["swin"], lw=2.5,
-             label=f"Swin stego  (AUC = {roc_auc:.4f})")
-    ax1.plot([0, 1], [0, 1], "k--", lw=1, alpha=0.5, label="Random guess")
-    ax1.fill_between(fpr, tpr, alpha=0.12, color=PALETTE["swin"])
-    ax1.set_xlim([-0.01, 1.01]);  ax1.set_ylim([-0.01, 1.05])
-    ax1.set_xlabel("False positive rate", fontsize=11)
-    ax1.set_ylabel("True positive rate",  fontsize=11)
-    ax1.set_title("ROC curve – steganalyzer", fontsize=13, fontweight="bold")
-    ax1.legend(fontsize=10);  ax1.grid(True, alpha=0.3)
-    ax1.text(0.62, 0.12, f"AUC = {roc_auc:.4f}",
-             transform=ax1.transAxes, fontsize=14, color=PALETTE["swin"],
-             bbox=dict(boxstyle="round,pad=0.3", facecolor="#F0EFFF", edgecolor=PALETTE["swin"]))
-
-    # ── 2. Detection-score histogram ───────────────────────────────────────
-    ax2 = fig.add_subplot(gs_outer[0, 1])
     sc_c = np.array(det_scores["cover"])
     sc_s = np.array(det_scores["stego"])
-    bins = np.linspace(min(sc_c.min(), sc_s.min()),
-                       max(sc_c.max(), sc_s.max()), 40)
-    ax2.hist(sc_c, bins=bins, alpha=0.65, color=PALETTE["cover"],
-             label=f"Cover  (μ={sc_c.mean():.4f})", density=True)
-    ax2.hist(sc_s, bins=bins, alpha=0.65, color=PALETTE["stego"],
-             label=f"Stego  (μ={sc_s.mean():.4f})", density=True)
-    ax2.set_xlabel("Detection score", fontsize=11)
-    ax2.set_ylabel("Density",         fontsize=11)
-    ax2.set_title("Detection score distribution", fontsize=13, fontweight="bold")
-    ax2.legend(fontsize=10);  ax2.grid(True, alpha=0.3)
 
-    # ── 3a. DCT coefficient comparison ─────────────────────────────────────
-    ax3a = fig.add_subplot(gs_outer[1, 0])
-    x_dct = np.arange(64)
-    ax3a.bar(x_dct - 0.2, dct_cover_mean, width=0.4,
-             color=PALETTE["dct_cover"], alpha=0.8, label="Cover")
-    ax3a.bar(x_dct + 0.2, dct_stego_mean, width=0.4,
-             color=PALETTE["dct_stego"], alpha=0.8, label="Stego")
-    ax3a.set_xlabel("DCT magnitude bin (log-spaced)", fontsize=11)
-    ax3a.set_ylabel("Normalised frequency", fontsize=11)
-    ax3a.set_title("DCT coefficient distribution", fontsize=13, fontweight="bold")
-    ax3a.legend(fontsize=10);  ax3a.grid(True, alpha=0.3, axis="y")
+    # save each plot
+    p1 = plot_roc(fpr, tpr, roc_auc, out_dir)
+    p2 = plot_score_hist(sc_c, sc_s, out_dir)
+    p3 = plot_dct(dct_cover_mean, dct_stego_mean, out_dir)
+    p4 = plot_fft(fft_cover_mean, fft_stego_mean, out_dir)
+    p5 = plot_divergence_table(div_table, out_dir)
 
-    # ── 3b. FFT radial energy ───────────────────────────────────────────────
-    ax3b = fig.add_subplot(gs_outer[1, 1])
-    freq_bins = np.arange(64)
-    ax3b.plot(freq_bins, np.log1p(fft_cover_mean),
-              color=PALETTE["fft_cover"], lw=2.0, label="Cover")
-    ax3b.plot(freq_bins, np.log1p(fft_stego_mean),
-              color=PALETTE["fft_stego"], lw=2.0, ls="--", label="Stego")
-    ax3b.fill_between(freq_bins,
-                      np.log1p(fft_cover_mean), np.log1p(fft_stego_mean),
-                      alpha=0.15, color="gray")
-    ax3b.set_xlabel("Radial frequency bin", fontsize=11)
-    ax3b.set_ylabel("log(1 + mean power)", fontsize=11)
-    ax3b.set_title("FFT radial energy spectrum", fontsize=13, fontweight="bold")
-    ax3b.legend(fontsize=10);  ax3b.grid(True, alpha=0.3)
-
-    fig.suptitle("Steganalysis evaluation – test set (cover / container pairs)",
-                 fontsize=15, fontweight="bold", y=0.985)
-
-    plot_path = os.path.join(out_dir, "steg_eval_plots.png")
-    fig.savefig(plot_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    print(f"[✓] Main figure saved → {plot_path}")
-
-    # ── 4. KL / JS divergence table (separate figure) ─────────────────────
-    fig2, ax_t = plt.subplots(figsize=(8, 2.8), facecolor="white")
-    ax_t.axis("off")
-
-    col_labels = ["Method", "KL (cover→stego)", "JS divergence"]
-    rows_data  = [[m, f"{v['KL (cover→stego)']:.6f}", f"{v['JS divergence']:.6f}"]
-                  for m, v in div_table.items()]
-    colors_row = [["#EEF2FF", "#EEF2FF", "#EEF2FF"],
-                  ["#FFF3E0", "#FFF3E0", "#FFF3E0"],
-                  ["#E8F5E9", "#E8F5E9", "#E8F5E9"]]
-
-    tbl = ax_t.table(cellText=rows_data, colLabels=col_labels,
-                     cellColours=colors_row,
-                     loc="center", cellLoc="center")
-    tbl.auto_set_font_size(False);  tbl.set_fontsize(12)
-    tbl.scale(1.6, 2.0)
-    ax_t.set_title("KL / JS divergence – cover vs stego histograms",
-                   fontsize=13, fontweight="bold", pad=12)
-
-    tbl_path = os.path.join(out_dir, "kl_js_divergence_table.png")
-    fig2.savefig(tbl_path, dpi=150, bbox_inches="tight")
-    plt.close(fig2)
-    print(f"[✓] Divergence table saved → {tbl_path}")
-
-    # ── print summary to stdout ────────────────────────────────────────────
+    # stdout summary
     print("\n" + "="*54)
-    print(f"  AUC (steganalyzer)        : {roc_auc:.4f}")
-    print(f"  Cover score  μ ± σ        : {sc_c.mean():.5f} ± {sc_c.std():.5f}")
-    print(f"  Stego score  μ ± σ        : {sc_s.mean():.5f} ± {sc_s.std():.5f}")
-    print(f"  N images evaluated        : {len(covers)}")
+    print(f"  AUC (blind SRM steganalyzer) : {roc_auc:.4f}")
+    print(f"  Cover score  μ ± σ           : {sc_c.mean():.5f} ± {sc_c.std():.5f}")
+    print(f"  Stego score  μ ± σ           : {sc_s.mean():.5f} ± {sc_s.std():.5f}")
+    print(f"  N images evaluated           : {len(covers)}")
     print("-"*54)
     print(f"  {'Method':<20} {'KL':>12}  {'JS':>12}")
     for m, v in div_table.items():
         print(f"  {m:<20} {v['KL (cover→stego)']:>12.6f}  {v['JS divergence']:>12.6f}")
     print("="*54 + "\n")
 
-    return plot_path, tbl_path
+    return p1, p2, p3, p4, p5
 
 
 # ══════════════════════════════════════════════
