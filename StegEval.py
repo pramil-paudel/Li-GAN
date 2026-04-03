@@ -44,7 +44,7 @@ from PIL import Image
 # lazy import of your network modules
 # ─────────────────────────────────────────────
 try:
-    from stego.HidingNetwork128_V2 import SwinHidingNet6Ch_Secret128
+    from stego.HidingNetworkNew128 import SwinHidingNet6Ch_Secret128
     from stego.SwinRevealNew128 import RevealNet128
     from stego_run import load_folders
     _NETS_AVAILABLE = True
