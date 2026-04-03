@@ -62,7 +62,7 @@ def get_args():
                                             "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",    default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size",  type=int, default=4)
-    p.add_argument("--out_dir",     default="./eval_output_band_analysis_3")
+    p.add_argument("--out_dir",     default="./eval_output_band_analysis_4")
     p.add_argument("--device",      default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--max_batches", type=int, default=None)
     return p.parse_args()
@@ -978,40 +978,194 @@ def plot_09_hf_injection(covers, containers, lensless_secrets,
         Patch(fc=CB_ORANGE, label="HF bands"),
     ] + lines2, fontsize=7.5, loc="upper right")
 
-    # Right: 5-stat summary bar chart
+    # Right: 5-stat summary — horizontal bar chart avoids label overlap
     ax = axes[1]
     stat_labels = [
-        "LF\npreservation\n(~1.0)",
-        "HF\ninjection\n(~1.0)",
-        "Pearson r\n(delta,\nsecret)",
-        "LF delta\n(~0.0)",
-        "PSF HF\nattenuation\n(~0.0)",
+        "LF preservation",
+        "HF injection ratio",
+        "Pearson r (delta, secret)",
+        "LF delta (~0)",
+        "PSF HF attenuation (~0)",
     ]
     stat_vals   = [lf_pres, hf_inject, r_val, lf_delta, psf_hf_att]
     stat_cols   = [CB_GREEN, CB_ORANGE, CB_BLUE, CB_RED, CB_PURPLE]
     ideal_vals  = [1.0, 1.0, 1.0, 0.0, 0.0]
 
-    xpos = np.arange(len(stat_labels))
-    bars = ax.bar(xpos, stat_vals, color=stat_cols, width=0.55, linewidth=0)
+    ypos = np.arange(len(stat_labels))
+    ax.barh(ypos, stat_vals, color=stat_cols, height=0.55, linewidth=0)
     # ideal reference markers
-    ax.scatter(xpos, ideal_vals, marker="_", s=200, color=CB_BLACK,
-               linewidth=1.5, zorder=5, label="Ideal value")
-    ax.axhline(0, color=CB_BLACK, lw=0.6, alpha=0.4)
-    for bar, v in zip(bars, stat_vals):
-        yoff = 0.03 if v >= 0 else -0.06
-        ax.text(bar.get_x() + bar.get_width()/2,
-                bar.get_height() + yoff,
-                f"{v:.3f}", ha="center", va="bottom", fontsize=8)
-    ax.set_xticks(xpos)
-    ax.set_xticklabels(stat_labels, fontsize=7.5)
-    ax.set_ylabel("Value")
-    ax.set_title("Key statistics summary\n(horizontal bar = ideal)")
-    ax.legend(fontsize=8)
+    ax.scatter(ideal_vals, ypos, marker="|", s=300, color=CB_BLACK,
+               linewidth=2.0, zorder=5, label="Ideal")
+    ax.axvline(0, color=CB_BLACK, lw=0.6, alpha=0.4)
+
+    # value labels to the right of each bar — no overlap with y-axis labels
+    for i, v in enumerate(stat_vals):
+        xoff = 0.03 if v >= 0 else -0.03
+        ha   = "left" if v >= 0 else "right"
+        ax.text(v + xoff, ypos[i], f"{v:.3f}",
+                va="center", ha=ha, fontsize=8.5)
+
+    ax.set_yticks(ypos)
+    ax.set_yticklabels(stat_labels, fontsize=8.5)
+    ax.set_xlabel("Value")
+    ax.set_title("Key statistics\n(vertical bar = ideal)")
+    ax.legend(fontsize=8, loc="lower right")
     fig.tight_layout()
     _save(fig, "09_hf_injection_stats", out_dir)
 
 
-def main():
+def plot_10_information_flow(covers, containers, secrets,
+                              lensless_secrets, rev_secrets,
+                              f_split, out_dir, n_bands=16):
+    """
+    Plot 4: What fraction of the original secret's energy survives each stage?
+
+    Pipeline:
+      Secret  →[PSF]→  Lensless  →[Hnet]→  Container HF delta  →[Rnet]→  Rev secret
+
+    Measures absolute energy at each stage relative to secret total.
+    Shows both LF and HF fractions separately.
+    """
+    print("-- Plot 10: Information flow fractions through pipeline --")
+    from scipy.stats import pearsonr
+
+    band_edges = np.linspace(0, 1, n_bands + 1)
+    band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
+    n = len(secrets)
+
+    sec_e   = np.zeros(n_bands)
+    lens_e  = np.zeros(n_bands)
+    cover_e = np.zeros(n_bands)
+    cont_e  = np.zeros(n_bands)
+    rev_e   = np.zeros(n_bands)
+
+    for i in range(n):
+        sec_e   += energy_profile(secrets[i],          band_mids, band_edges)
+        lens_e  += energy_profile(lensless_secrets[i], band_mids, band_edges)
+        cover_e += energy_profile(covers[i],           band_mids, band_edges)
+        cont_e  += energy_profile(containers[i],       band_mids, band_edges)
+        rev_e   += energy_profile(rev_secrets[i],      band_mids, band_edges)
+
+    sec_e /= n; lens_e /= n; cover_e /= n; cont_e /= n; rev_e /= n
+
+    lf_mask = band_mids <= f_split
+    hf_mask = ~lf_mask
+
+    # reference: total secret energy
+    sec_total = sec_e.sum() + 1e-20
+
+    # ── per-stage energy fractions (relative to secret total) ─────────────
+    # Stage 1 — PSF: what fraction of secret survives in lensless?
+    psf_lf_ret  = float(lens_e[lf_mask].sum()) / sec_total  # LF retained by PSF
+    psf_hf_ret  = float(lens_e[hf_mask].sum()) / sec_total  # HF retained (should be ~0)
+    psf_total   = float(lens_e.sum())           / sec_total  # total retained
+
+    # Stage 2 — Hnet: what fraction appears as HF delta in cover?
+    delta_e     = cont_e - cover_e
+    hf_injected = float(np.maximum(delta_e[hf_mask], 0).sum()) / sec_total
+    lf_changed  = float(np.abs(delta_e[lf_mask]).sum())        / sec_total
+
+    # Stage 3 — Rnet: what fraction of secret energy is in rev_secret?
+    rev_lf_ret  = float(rev_e[lf_mask].sum()) / sec_total
+    rev_hf_ret  = float(rev_e[hf_mask].sum()) / sec_total
+    rev_total   = float(rev_e.sum())           / sec_total
+
+    # Overall efficiency: rev_secret LF / secret LF
+    sec_lf_total = float(sec_e[lf_mask].sum()) / sec_total
+    overall_lf_eff = rev_lf_ret / max(sec_lf_total, 1e-6)
+
+    print(f"\n  Information flow (all values as fraction of secret total energy):")
+    print(f"  Secret total energy (ref)       : 1.000")
+    print(f"  After PSF (lensless):")
+    print(f"    LF retained                   : {psf_lf_ret:.4f}  ({psf_lf_ret*100:.1f}%)")
+    print(f"    HF retained                   : {psf_hf_ret:.4f}  ({psf_hf_ret*100:.1f}%)")
+    print(f"    Total retained                : {psf_total:.4f}  ({psf_total*100:.1f}%)")
+    print(f"  After Hnet (container HF delta):")
+    print(f"    HF injected into cover        : {hf_injected:.4f}  ({hf_injected*100:.1f}%)")
+    print(f"    LF disturbed (should be ~0)   : {lf_changed:.4f}  ({lf_changed*100:.1f}%)")
+    print(f"  After Rnet (rev_secret):")
+    print(f"    LF recovered                  : {rev_lf_ret:.4f}  ({rev_lf_ret*100:.1f}%)")
+    print(f"    HF in output                  : {rev_hf_ret:.4f}  ({rev_hf_ret*100:.1f}%)")
+    print(f"    Total                         : {rev_total:.4f}  ({rev_total*100:.1f}%)")
+    print(f"  Overall LF efficiency           : {overall_lf_eff:.4f}  ({overall_lf_eff*100:.1f}%)")
+
+    # ── Figure ────────────────────────────────────────────────────────────
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 0.5),
+                              gridspec_kw={"wspace": 0.45})
+    fig.suptitle("Information Flow: Fraction of Secret Energy at Each Stage\n"
+                 f"Overall LF recovery efficiency: {overall_lf_eff*100:.1f}%",
+                 fontsize=11)
+
+    # Left: Sankey-style bar chart — each stage as a stacked bar
+    ax = axes[0]
+    stages     = ["Secret\n(input)", "Lensless\n(after PSF)", "HF delta\n(in cover)", "Rev secret\n(Rnet out)"]
+    lf_vals    = [sec_lf_total,  psf_lf_ret,  hf_injected, rev_lf_ret]
+    hf_vals    = [1-sec_lf_total, psf_hf_ret, 0.0,         rev_hf_ret]
+    lost_vals  = [0.0,
+                  max(0, 1.0 - psf_total),
+                  max(0, psf_total - hf_injected),
+                  0.0]
+
+    x = np.arange(len(stages))
+    bw = 0.5
+    b1 = ax.bar(x, lf_vals, width=bw, color=CB_GREEN,  label="LF energy", linewidth=0)
+    b2 = ax.bar(x, hf_vals, width=bw, color=CB_ORANGE, label="HF energy",
+                bottom=lf_vals, linewidth=0)
+    b3 = ax.bar(x, lost_vals, width=bw, color="#CCCCCC", label="Lost / not embedded",
+                bottom=[l+h for l,h in zip(lf_vals, hf_vals)], linewidth=0)
+
+    # value labels inside bars
+    for i, (lf, hf) in enumerate(zip(lf_vals, hf_vals)):
+        if lf > 0.01:
+            ax.text(i, lf/2, f"{lf*100:.1f}%", ha="center", va="center",
+                    fontsize=8, color="white", fontweight="bold")
+        if hf > 0.01:
+            ax.text(i, lf + hf/2, f"{hf*100:.1f}%", ha="center", va="center",
+                    fontsize=8, color="white", fontweight="bold")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(stages, fontsize=9)
+    ax.set_ylabel("Fraction of secret total energy")
+    ax.set_title("Energy fraction at each stage")
+    ax.set_ylim(0, 1.15)
+    ax.legend(fontsize=8, loc="upper right")
+
+    # Right: waterfall — cumulative loss at each stage
+    ax = axes[1]
+    stage_labels = [
+        "Secret\n(ref)",
+        "PSF\nretention",
+        "Hnet\ninjection",
+        "Rnet\nrecovery",
+    ]
+    # show LF fraction only — this is what matters for reconstruction
+    lf_fracs = [sec_lf_total, psf_lf_ret, hf_injected, rev_lf_ret]
+    cols = [CB_BLUE, CB_GREEN, CB_ORANGE, CB_PURPLE]
+
+    bars = ax.bar(np.arange(4), [v*100 for v in lf_fracs],
+                  color=cols, width=0.55, linewidth=0)
+    # connect bars with arrows showing flow
+    for i in range(len(lf_fracs)-1):
+        ax.annotate("",
+                    xy=(i+1 - 0.28, lf_fracs[i+1]*100),
+                    xytext=(i + 0.28, lf_fracs[i]*100),
+                    arrowprops=dict(arrowstyle="->", color="#888888",
+                                    lw=1.0, connectionstyle="arc3,rad=0"))
+
+    for bar, v in zip(bars, lf_fracs):
+        ax.text(bar.get_x() + bar.get_width()/2,
+                bar.get_height() + 0.5,
+                f"{v*100:.1f}%", ha="center", va="bottom", fontsize=9,
+                fontweight="bold")
+
+    ax.set_xticks(np.arange(4))
+    ax.set_xticklabels(stage_labels, fontsize=9)
+    ax.set_ylabel("LF energy (% of secret total)")
+    ax.set_title("LF energy through pipeline\n(what matters for reconstruction)")
+    ax.set_ylim(0, max(lf_fracs)*130)
+
+    fig.tight_layout()
+    _save(fig, "10_information_flow", out_dir)
     opt = get_args()
     os.makedirs(opt.out_dir, exist_ok=True)
     device = torch.device(opt.device)
@@ -1041,6 +1195,8 @@ def main():
     print(f"  LF/HF boundary: f = {f_split:.3f}")
     plot_08_lf_preserved_in_rnet(lf_lens, lf_revs, f_split, opt.out_dir)
     plot_09_hf_injection(lf_covers, lf_conts, lf_lens, f_split, opt.out_dir)
+    plot_10_information_flow(lf_covers, lf_conts, lf_secrets,
+                              lf_lens, lf_revs, f_split, opt.out_dir)
 
     print(f"\n[OK] All plots saved to {opt.out_dir}")
 
