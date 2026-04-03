@@ -58,7 +58,7 @@ except ImportError:
 def get_args():
     p = argparse.ArgumentParser(description="Steganalysis evaluation suite")
     p.add_argument("--ckpt_dir",  default="/home/p522p287/scratch/CODE/Li-GAN/training/"
-                                          "g018_Apr_02_2026_12-15-54_AM_test/checkPoints")
+                                          "g017_Mar_31_2026_03-05-32_PM_test/checkPoints")
     p.add_argument("--data_dir",  default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--out_dir",   default="./eval_output")
