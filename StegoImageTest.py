@@ -62,7 +62,7 @@ def get_args():
                                           "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",  default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--batch_size", type=int, default=4)
-    p.add_argument("--out_dir",   default="./eval_output")
+    p.add_argument("--out_dir",   default="./eval_output_psf")
     p.add_argument("--device",    default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--max_batches", type=int, default=None,
                    help="Cap the number of test batches (useful for quick smoke-tests)")
@@ -1017,10 +1017,23 @@ def plot_security_ablation(combos: list, out_dir: str):
 
     colours = [bar_col(c) for c in combos]
 
-    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 1.0))
+    # clean x-axis labels — no unicode checkmarks, no newlines
+    # format: two lines — top=Hnet/Rnet state, bottom=input description
+    xlabels = [
+        "No nets\n(random)",
+        "H=off R=on\n(cover in)",
+        "H=off R=on\n(noise in)",
+        "H=on R=off\n(stego in)",
+        "H=on R=on\n(cover in)",
+        "H=on R=on\n(noise in)",
+        "H=on R=on\n(wrong secret)",
+        "H=on R=on\n(stego in) *",
+    ]
+
+    fig, axes = plt.subplots(1, 2, figsize=(_DOUBLE_COL, _ROW_H + 1.2))
     fig.suptitle(
         "Three-Layer Security Ablation — Scene Recovery Quality\n"
-        r"(measured as rev\_partial vs rec\_lensless, both in scene domain)",
+        "(rev_partial vs rec_lensless, scene domain, V7 reconstruction)",
         fontsize=11)
 
     for ax, vals, stds, ylabel, title in [
@@ -1035,7 +1048,7 @@ def plot_security_ablation(combos: list, out_dir: str):
                       error_kw=dict(elinewidth=0.8, ecolor="#555555"),
                       zorder=3)
         ax.set_xticks(x)
-        ax.set_xticklabels(labels, fontsize=7.5)
+        ax.set_xticklabels(xlabels, fontsize=7.5, ha="center")
         ax.set_ylabel(ylabel)
         ax.set_title(title)
 
@@ -1052,10 +1065,24 @@ def plot_security_ablation(combos: list, out_dir: str):
                    alpha=0.7, label=f"Full pipeline ({max(vals):.2f})")
 
         # vertical separators between key groups
-        for xb in [1.5, 4.5, 7.5]:
-            if xb < len(combos):
-                ax.axvline(xb, color="#AAAAAA", lw=0.5, ls="--", zorder=1)
+        for xb in [0.5, 3.5, 6.5]:
+            ax.axvline(xb, color="#AAAAAA", lw=0.5, ls="--", zorder=1)
 
+        # group header annotations above bars
+        y_top = max(vals) + y_range * 0.35
+        for gx, glabel in [
+            (0,   "0 keys"),
+            (2,   "1 key"),
+            (4.5, "2 keys"),
+            (7,   "All 3"),
+        ]:
+            ax.text(gx, y_top, glabel, ha="center", va="bottom",
+                    fontsize=7.5, color="#555555",
+                    fontstyle="italic",
+                    bbox=dict(boxstyle="round,pad=0.2",
+                              fc="white", ec="#CCCCCC", lw=0.5))
+
+        ax.set_ylim(0, y_top + y_range * 0.15)
         ax.legend(fontsize=8)
 
     # colour legend
