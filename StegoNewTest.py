@@ -49,7 +49,7 @@ def get_args():
     p.add_argument("--ckpt_dir",   default="/home/p522p287/scratch/CODE/Li-GAN/training/"
                                            "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",   default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
-    p.add_argument("--out_dir",    default="./eval_output")
+    p.add_argument("--out_dir",    default="./eval_output_paired")
     p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--n_sample",   type=int, default=50)
     p.add_argument("--device",     default="cuda" if torch.cuda.is_available() else "cpu")
