@@ -541,33 +541,36 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=16):
     cov_e  = mean_profiles(covers,     band_mids, band_edges)
     cont_e = mean_profiles(containers, band_mids, band_edges)
 
+    # normalised shapes for profile comparison
     def _n(e): return e / (e.sum() + 1e-20) * 100
     cov_n  = _n(cov_e)
     cont_n = _n(cont_e)
-    diff   = cont_n - cov_n
+
+    # absolute delta — raw energy difference, normalised by cover total
+    # this avoids the sum-to-1 artefact where LF and HF deltas cancel
+    cover_total = cov_e.sum() + 1e-20
+    delta_abs   = (cont_e - cov_e) / cover_total * 100   # % of cover total energy
 
     lf_mask = band_mids <= f_split
     hf_mask = ~lf_mask
     bw      = (band_mids[1] - band_mids[0]) * 0.7
 
-    # statistics
+    # statistics on normalised profiles
     r_val, r_p   = pearsonr(cov_n, cont_n)
     p = cov_n  / (cov_n.sum()  + 1e-20)
     q = cont_n / (cont_n.sum() + 1e-20)
     kl = float(np.sum(p * np.log((p + 1e-12) / (q + 1e-12))))
-    max_diff  = float(np.abs(diff).max())
-    mean_diff = float(np.abs(diff).mean())
 
-    # LF vs HF delta
-    lf_delta  = float(diff[lf_mask].sum())
-    hf_delta  = float(diff[hf_mask].sum())
+    # LF/HF split on absolute delta
+    lf_delta = float(delta_abs[lf_mask].sum())
+    hf_delta = float(delta_abs[hf_mask].sum())
 
-    print(f"  Pearson r         : {r_val:.6f}  (p={r_p:.1e})")
-    print(f"  KL divergence     : {kl:.6f} nats")
-    print(f"  LF delta          : {lf_delta:+.4f}%  (near 0 = preserved)")
-    print(f"  HF delta          : {hf_delta:+.4f}%  (positive = embedding added)")
+    print(f"  Pearson r           : {r_val:.6f}  (p={r_p:.1e})")
+    print(f"  KL divergence       : {kl:.6f} nats")
+    print(f"  LF delta (absolute) : {lf_delta:+.6f}%  (near 0 = preserved)")
+    print(f"  HF delta (absolute) : {hf_delta:+.6f}%  (positive = embedding added)")
 
-    # ── Plot 2A: energy profiles ──────────────────────────────────────────
+    # ── Plot 2A: normalised energy profiles ──────────────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.6, _H))
     fig.suptitle("Cover vs Container — Frequency Energy Profile", fontsize=10)
 
@@ -575,7 +578,7 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=16):
             label="Cover")
     ax.plot(band_mids, cont_n, color=CB_ORANGE, lw=1.6, marker="s", markevery=2,
             ls="--", label="Container (Hnet)")
-    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--", label=f"f_split={f_split:.2f}")
+    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--", label=f"f_split = {f_split:.2f}")
     ax.axvspan(0, f_split, alpha=0.06, color=CB_GREEN)
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Normalised band energy (%)")
@@ -587,47 +590,55 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=16):
     fig.tight_layout()
     _save(fig, "2A_energy_profiles", subdir)
 
-    # ── Plot 2B: per-band difference ──────────────────────────────────────
+    # ── Plot 2B: absolute delta per band + LF/HF summary ─────────────────
     fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
-                              gridspec_kw={"wspace": 0.38})
-    fig.suptitle("Container - Cover Energy Change", fontsize=10)
+                              gridspec_kw={"wspace": 0.42})
+    fig.suptitle("Container - Cover: Absolute Energy Change", fontsize=10)
 
     ax = axes[0]
-    ax.bar(band_mids, diff, width=bw,
-           color=[CB_GREEN if d >= 0 else CB_RED for d in diff],
-           linewidth=0, zorder=3)
+    bar_cols = [CB_BLUE if bm <= f_split else CB_ORANGE for bm in band_mids]
+    ax.bar(band_mids, delta_abs, width=bw, color=bar_cols, linewidth=0, zorder=3)
     ax.axhline(0, color=CB_BLACK, lw=0.7, alpha=0.5)
-    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--", label=f"f_split={f_split:.2f}")
+    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--", label=f"f_split = {f_split:.2f}")
     ax.axvspan(0,       f_split, alpha=0.06, color=CB_BLUE)
     ax.axvspan(f_split, 1.0,     alpha=0.06, color=CB_ORANGE)
-    ax.text(0.04, 0.94, "LF", transform=ax.transAxes, fontsize=9,
-            color=CB_BLUE, fontweight="bold", va="top")
-    ax.text(0.60, 0.94, "HF", transform=ax.transAxes, fontsize=9,
-            color=CB_ORANGE, fontweight="bold", va="top")
+    ax.text(0.04, 0.94, "LF", transform=ax.transAxes,
+            fontsize=9, color=CB_BLUE, fontweight="bold", va="top")
+    ax.text(0.60, 0.94, "HF", transform=ax.transAxes,
+            fontsize=9, color=CB_ORANGE, fontweight="bold", va="top")
     ax.set_xlabel("Normalised radial frequency")
-    ax.set_ylabel("Delta energy (%)")
-    ax.set_title("Per-band difference")
+    ax.set_ylabel("Absolute delta (% of cover total energy)")
+    ax.set_title("Per-band absolute difference")
     ax.legend()
+    ax.yaxis.set_major_formatter(
+        matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:.4f}%"))
 
     ax = axes[1]
-    labels = ["LF delta\n(≈0 = preserved)", "HF delta\n(>0 = embedding)"]
+    labels = ["LF delta\n(near 0 = preserved)", "HF delta\n(sign shows direction)"]
     vals   = [lf_delta, hf_delta]
-    colors = [CB_BLUE, CB_ORANGE]
-    bars   = ax.bar(labels, vals, color=colors, width=0.45, linewidth=0)
+    cols   = [CB_BLUE, CB_ORANGE]
+    bars   = ax.bar(labels, vals, color=cols, width=0.45, linewidth=0)
     ax.axhline(0, color=CB_BLACK, lw=0.7, alpha=0.5)
+    yrange = max(abs(lf_delta), abs(hf_delta))
     for bar, v in zip(bars, vals):
-        yoff = abs(max(vals, key=abs)) * 0.05
+        yoff = yrange * 0.08
         ax.text(bar.get_x() + bar.get_width()/2,
-                bar.get_height() + (yoff if v >= 0 else -yoff*3),
-                f"{v:+.4f}%", ha="center", va="bottom", fontsize=9)
-    ax.set_ylabel("Total delta (%)")
+                v + (yoff if v >= 0 else -yoff),
+                f"{v:+.5f}%",
+                ha="center",
+                va="bottom" if v >= 0 else "top",
+                fontsize=9, fontweight="bold")
+    ax.set_ylabel("Total absolute delta (% of cover total)")
     ax.set_title("LF vs HF total change")
+    ax.yaxis.set_major_formatter(
+        matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:.4f}%"))
     fig.tight_layout()
     _save(fig, "2B_lf_hf_delta", subdir)
 
     print(f"\n  Section 2 summary:")
-    print(f"    LF preserved (delta≈0): confirmed r={r_val:.4f}")
-    print(f"    HF delta (embedding)  : {hf_delta:+.4f}%")
+    print(f"    Pearson r (cover vs container): {r_val:.4f}  — near 1.0 = invisible")
+    print(f"    LF delta: {lf_delta:+.6f}%  — near 0 = LF preserved")
+    print(f"    HF delta: {hf_delta:+.6f}%  — direction shows embedding location")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -643,13 +654,183 @@ def section3_secret_restoration(secrets, lensless_list, rev_list, rec_lens_list,
     """
     Section 3: Secret Restoration Analysis
 
-    Compares in scene domain (both passed through V7 reconstruction):
-      rec_lensless  = V7(lensless(secret))   — ground truth scene reconstruction
-      rev_partial   = V7(Rnet(container))    — steganographic recovery
+    Two separate same-domain comparisons:
 
-    Shows how much of the lensless signal energy is recovered through
-    the full steganographic pipeline.
+    A) Lensless domain — what the PSF captures vs what Rnet outputs
+       Compare: lensless(secret)  vs  rev_secret (result[3], Rnet lensless output)
+       BUT we only have rev_partial (scene domain) so we compare in scene domain:
+
+    B) Scene domain — V7 reconstruction quality
+       Compare: V7(lensless)  vs  V7(Rnet)
+       Both passed through same V7 reconstruction → fair comparison
+
+    NOTE: We never compare energy across domains (pixel vs lensless vs scene).
     """
+    print("\n=== Section 3: Secret Restoration Analysis ===")
+    from scipy.stats import pearsonr
+    from skimage.metrics import peak_signal_noise_ratio as psnr_fn
+    from skimage.metrics import structural_similarity  as ssim_fn
+
+    subdir = os.path.join(out_dir, "03_secret_restoration")
+    os.makedirs(subdir, exist_ok=True)
+
+    band_edges = np.linspace(0, 1, n_bands + 1)
+    band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
+
+    # ── Domain A: lensless domain ─────────────────────────────────────────
+    # lensless(secret) vs lensless(secret passed through stego pipeline)
+    # Both in lensless domain → fair energy comparison
+    lens_e = mean_profiles(lensless_list, band_mids, band_edges)
+
+    # ── Domain B: scene domain ────────────────────────────────────────────
+    # rec_lensless = V7(lensless) — ground truth
+    # rev_partial  = V7(Rnet)     — steganographic recovery
+    # Both produced by same V7 function → fair energy comparison
+    rec_e = mean_profiles(rec_lens_list, band_mids, band_edges)
+    rev_e = mean_profiles(rev_list,      band_mids, band_edges)
+
+    def _n(e): return e / (e.sum() + 1e-20) * 100
+    lens_n = _n(lens_e)
+    rec_n  = _n(rec_e)   # GT scene
+    rev_n  = _n(rev_e)   # recovered scene
+
+    rec_cum = np.cumsum(rec_n)
+    rev_cum = np.cumsum(rev_n)
+
+    lf_mask = band_mids <= f_split
+
+    # statistics — scene domain comparison only
+    r_val, _ = pearsonr(rec_n, rev_n)
+    rec_lf   = float(rec_n[lf_mask].sum())   # GT scene LF %
+    rev_lf   = float(rev_n[lf_mask].sum())   # recovered scene LF %
+    lf_pres  = rev_lf / max(rec_lf, 1e-6)    # how much GT LF was recovered
+
+    # PSNR between GT and recovered (scene domain)
+    psnrs = [psnr_fn(rec_lens_list[i].numpy().transpose(1,2,0),
+                     rev_list[i].numpy().transpose(1,2,0),
+                     data_range=1.0)
+             for i in range(len(rev_list))]
+    ssims = [ssim_fn(rec_lens_list[i].numpy().transpose(1,2,0),
+                     rev_list[i].numpy().transpose(1,2,0),
+                     channel_axis=2, data_range=1.0)
+             for i in range(len(rev_list))]
+    mean_psnr = float(np.mean(psnrs))
+    mean_ssim = float(np.mean(ssims))
+
+    # lensless domain: what % of lensless energy is in LF band
+    lens_lf_pct = float(lens_n[lf_mask].sum())
+
+    print(f"  [Scene domain comparison: V7(lensless) vs V7(Rnet)]")
+    print(f"  PSNR (GT vs recovered)  : {mean_psnr:.2f} dB")
+    print(f"  SSIM (GT vs recovered)  : {mean_ssim:.4f}")
+    print(f"  GT LF energy            : {rec_lf:.1f}%")
+    print(f"  Recovered LF energy     : {rev_lf:.1f}%")
+    print(f"  LF preservation         : {lf_pres*100:.1f}%")
+    print(f"  Pearson r               : {r_val:.4f}")
+    print(f"  [Lensless domain]")
+    print(f"  Lensless LF energy      : {lens_lf_pct:.1f}% of lensless total")
+
+    # ── Plot 3A: scene domain energy profiles ─────────────────────────────
+    fig, ax = plt.subplots(figsize=(_W * 0.6, _H))
+    fig.suptitle("Scene Domain Recovery — V7(lensless) vs V7(Rnet)", fontsize=10)
+
+    ax.plot(band_mids, rec_n, color=CB_GREEN,  lw=1.6, marker="o", markevery=2,
+            label="V7(lensless) — ground truth")
+    ax.plot(band_mids, rev_n, color=CB_PURPLE, lw=1.6, marker="s", markevery=2,
+            ls="--", label="V7(Rnet) — recovered")
+    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--",
+               label=f"f_split = {f_split:.2f}")
+    ax.axvspan(0, f_split, alpha=0.07, color=CB_GREEN)
+    ax.text(0.98, 0.96,
+            f"PSNR = {mean_psnr:.1f} dB\n"
+            f"SSIM = {mean_ssim:.3f}\n"
+            f"Pearson r = {r_val:.4f}",
+            transform=ax.transAxes, fontsize=8, ha="right", va="top",
+            bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_GREEN, lw=0.7))
+    ax.set_xlabel("Normalised radial frequency")
+    ax.set_ylabel("Normalised band energy (%)")
+    ax.legend()
+    fig.tight_layout()
+    _save(fig, "3A_scene_domain_energy", subdir)
+
+    # ── Plot 3B: cumulative energy (scene domain) ─────────────────────────
+    fig, ax = plt.subplots(figsize=(_W * 0.6, _H))
+    fig.suptitle("Cumulative Energy — Scene Domain", fontsize=10)
+
+    ax.plot(band_mids, rec_cum, color=CB_GREEN,  lw=1.6, marker="o", markevery=2,
+            label="V7(lensless) — GT")
+    ax.plot(band_mids, rev_cum, color=CB_PURPLE, lw=1.6, marker="s", markevery=2,
+            ls="--", label="V7(Rnet) — recovered")
+    ax.axhline(90, color=CB_BLACK, lw=0.7, ls=":", alpha=0.5, label="90% level")
+    ax.axvline(f_split, color=CB_RED, lw=1.0, ls="--",
+               label=f"f_split = {f_split:.2f}")
+    ax.axvspan(0, f_split, alpha=0.07, color=CB_GREEN)
+
+    idx = int(np.argmin(np.abs(band_mids - f_split)))
+    ax.annotate(f"GT: {rec_cum[idx]:.1f}%",
+                xy=(band_mids[idx], rec_cum[idx]),
+                xytext=(f_split + 0.07, rec_cum[idx] - 12),
+                fontsize=8, color=CB_GREEN,
+                arrowprops=dict(arrowstyle="->", color=CB_GREEN, lw=0.7))
+    ax.annotate(f"Recovered: {rev_cum[idx]:.1f}%",
+                xy=(band_mids[idx], rev_cum[idx]),
+                xytext=(f_split + 0.07, rev_cum[idx] - 12),
+                fontsize=8, color=CB_PURPLE,
+                arrowprops=dict(arrowstyle="->", color=CB_PURPLE, lw=0.7))
+    ax.set_xlabel("Normalised radial frequency")
+    ax.set_ylabel("Cumulative energy (%)")
+    ax.set_ylim(0, 108)
+    ax.legend()
+    fig.tight_layout()
+    _save(fig, "3B_cumulative_energy", subdir)
+
+    # ── Plot 3C: within-domain summary bars ───────────────────────────────
+    # Two separate comparisons, never crossing domains
+    fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
+                              gridspec_kw={"wspace": 0.42})
+    fig.suptitle("Recovery Quality Summary", fontsize=10)
+
+    # Left: scene domain LF energy comparison (same domain)
+    ax = axes[0]
+    ax.bar(["V7(lensless)\nGT", "V7(Rnet)\nRecovered"],
+           [rec_lf, rev_lf],
+           color=[CB_GREEN, CB_PURPLE], width=0.45, linewidth=0)
+    for x, v in enumerate([rec_lf, rev_lf]):
+        ax.text(x, v + 1, f"{v:.1f}%", ha="center", va="bottom",
+                fontsize=10, fontweight="bold")
+    ax.set_ylabel("LF band energy (% of signal total)")
+    ax.set_title(f"LF energy: scene domain\npreservation = {lf_pres*100:.1f}%")
+    ax.set_ylim(0, max(rec_lf, rev_lf) * 1.25)
+
+    # Right: PSNR and SSIM
+    ax = axes[1]
+    ax.axis("off")
+    metrics = [
+        ("PSNR (GT vs Recovered)", f"{mean_psnr:.2f} dB"),
+        ("SSIM", f"{mean_ssim:.4f}"),
+        ("LF preservation", f"{lf_pres*100:.1f}%"),
+        ("Pearson r", f"{r_val:.4f}"),
+        ("Lensless LF energy", f"{lens_lf_pct:.1f}%"),
+    ]
+    for i, (label, val) in enumerate(metrics):
+        y = 0.85 - i * 0.18
+        ax.text(0.05, y, label, transform=ax.transAxes,
+                fontsize=9, va="center", color="#444444")
+        ax.text(0.95, y, val, transform=ax.transAxes,
+                fontsize=10, va="center", ha="right",
+                fontweight="bold", color=CB_BLUE)
+        ax.axhline(y - 0.08, xmin=0.02, xmax=0.98,
+                   color="#EEEEEE", lw=0.8,
+                   transform=ax.transAxes)
+    ax.set_title("Key metrics (scene domain)", fontsize=9)
+
+    fig.tight_layout()
+    _save(fig, "3C_recovery_summary", subdir)
+
+    print(f"\n  Section 3 summary (same-domain comparisons only):")
+    print(f"    Scene PSNR (GT vs recovered): {mean_psnr:.2f} dB")
+    print(f"    Scene SSIM                  : {mean_ssim:.4f}")
+    print(f"    LF preservation (scene)     : {lf_pres*100:.1f}%")
     print("\n=== Section 3: Secret Restoration Analysis ===")
     from scipy.stats import pearsonr
     subdir = os.path.join(out_dir, "03_secret_restoration")
