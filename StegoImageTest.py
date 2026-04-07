@@ -167,23 +167,29 @@ def collect_data(data_dir, batch_size, Hnet, Rnet, device, n_sample=50):
             result = forward_h_r(Hnet, Rnet, cov_b, sec_b,
                                  device, stage_train=False)
             # forward_h_r returns:
-            # [0] container   — Hnet output (stego cover)
-            # [3] rev_secret  — Rnet output, lensless domain  ← lensless comparison
-            # [4] rev_partial — V7 partial reconstruction, scene domain
-            # [6] lensless    — lenslessConverter output of secret
-            cont     = result[0]   # container        — Hnet
-            rev_lens = result[3]   # Rnet lensless domain output
-            rev      = result[4]   # Rnet + V7 scene domain
-            lens     = result[6]   # ground truth lensless
+            # container, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
+            # [0] container    — Hnet output (stego cover)
+            # [1] int_cont     — not needed
+            # [2] loss_H       — not needed
+            # [3] rev_secret   — Rnet output in lensless domain (not used)
+            # [4] rev_partial  — V7(Rnet) recovered scene domain ← use this
+            # [5] loss_R       — not needed
+            # [6] rec_lensless — V7(lensless) direct reconstruction (scene domain GT)
+            cont     = result[0]   # container — Hnet checkpoint
+            rev      = result[4]   # rev_partial — V7(Rnet) scene domain recovery
+            rec_lens = result[6]   # rec_lensless — V7(lensless) scene domain GT
+
+            # raw lensless needed for Section 1 MTF and Section 3 lensless-domain analysis
+            # re-run lensless conversion directly from the module
+            lens = lenslessConverter.convert_into_lensless(sec_b)
+            # Rnet output in lensless domain for Section 3 comparison
+            rev_lens = result[3]   # rev_secret — Rnet lensless domain output
         else:
             cont     = Hnet(cov_b, sec_b)
             rev_lens = Rnet(cont)
             rev      = rev_lens
             lens     = sec_b
             rec_lens = sec_b
-
-        if _NETS_AVAILABLE:
-            rec_lens = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lens)
 
         for i in range(cov_b.size(0)):
             if collected >= n_sample: break
