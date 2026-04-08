@@ -49,7 +49,7 @@ def get_args():
     p.add_argument("--ckpt_dir",   default="/home/p522p287/scratch/CODE/Li-GAN/training/"
                                            "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
     p.add_argument("--data_dir",   default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
-    p.add_argument("--out_dir",    default="./eval_output_april_07")
+    p.add_argument("--out_dir",    default="./eval_output_april_08")
     p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--n_sample",   type=int, default=50)
     p.add_argument("--device",     default="cuda" if torch.cuda.is_available() else "cpu")
@@ -210,6 +210,23 @@ def collect_data(data_dir, batch_size, Hnet, Rnet, device, n_sample=50):
     if collected == 0:
         raise RuntimeError("No data — check data_dir.")
 
+    # ── verify shapes of all signals ──────────────────────────────────────
+    print(f"\n  [verify] Signal shapes (first sample):")
+    print(f"    secret       : {secrets[0].shape}")
+    print(f"    lensless     : {lensless_list[0].shape}")
+    print(f"    cover        : {covers[0].shape}")
+    print(f"    container    : {containers[0].shape}")
+    print(f"    rev_partial  : {rev_list[0].shape}")
+    print(f"    rev_secret   : {rev_lens_list[0].shape}")
+    print(f"    rec_lensless : {rec_lens_list[0].shape}")
+
+    # PSNR is only valid between same-shape tensors
+    for name, sig in [("rev_partial", rev_list[0]),
+                      ("rec_lensless", rec_lens_list[0])]:
+        if sig.shape != secrets[0].shape:
+            print(f"  [WARN] {name} shape {sig.shape} != secret shape {secrets[0].shape}")
+            print(f"         PSNR vs secret will be WRONG — resize needed")
+
     # verify embedding happened
     mse_vals = [float(((covers[i].float()-containers[i].float())**2).mean())
                 for i in range(min(10, collected))]
@@ -287,6 +304,34 @@ def mean_profiles(img_list, band_mids, band_edges):
     return acc / max(len(img_list), 1)
 
 
+def safe_psnr(ref: torch.Tensor, pred: torch.Tensor) -> float:
+    """
+    PSNR between ref and pred tensors.
+    Both must be [C,H,W] float in [0,1].
+    If shapes differ, pred is resized to match ref — logged once.
+    data_range is always 1.0 (tensors are clamped to [0,1] at collection).
+    """
+    from skimage.metrics import peak_signal_noise_ratio as _psnr
+    r = ref.numpy().transpose(1,2,0)
+    p = pred.numpy().transpose(1,2,0)
+    if r.shape != p.shape:
+        pil = Image.fromarray((p*255).clip(0,255).astype(np.uint8))
+        pil = pil.resize((r.shape[1], r.shape[0]), Image.BILINEAR)
+        p   = np.array(pil).astype(np.float32) / 255.0
+    return float(_psnr(r, p, data_range=1.0))
+
+
+def safe_ssim(ref: torch.Tensor, pred: torch.Tensor) -> float:
+    from skimage.metrics import structural_similarity as _ssim
+    r = ref.numpy().transpose(1,2,0)
+    p = pred.numpy().transpose(1,2,0)
+    if r.shape != p.shape:
+        pil = Image.fromarray((p*255).clip(0,255).astype(np.uint8))
+        pil = pil.resize((r.shape[1], r.shape[0]), Image.BILINEAR)
+        p   = np.array(pil).astype(np.float32) / 255.0
+    return float(_ssim(r, p, channel_axis=2, data_range=1.0))
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Plot style
 # ══════════════════════════════════════════════════════════════════════════════
@@ -339,7 +384,7 @@ def _save(fig, stem, out_dir):
 #  Plot B — Energy loss: how much energy is lost per band
 #  Plot C — Max PSNR: best achievable reconstruction vs LF cutoff
 # ══════════════════════════════════════════════════════════════════════════════
-def section1_lensless_analysis(secrets, lensless_list, out_dir, n_bands=N_BANDS):
+def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n_bands=N_BANDS):
     print("\n=== Section 1: Lensless Conversion Analysis ===")
     subdir = os.path.join(out_dir, "01_lensless_analysis")
     os.makedirs(subdir, exist_ok=True)
@@ -453,97 +498,71 @@ def section1_lensless_analysis(secrets, lensless_list, out_dir, n_bands=N_BANDS)
     fig.tight_layout(rect=[0,0,1,0.92])
     _save(fig, "1B_energy_loss", subdir)
 
-    # ── Plot 1C: Max PSNR from lensless reconstruction vs LF cutoff ──────
-    print("  Computing max reconstruction PSNR vs LF cutoff...")
-    from skimage.metrics import peak_signal_noise_ratio as psnr_fn
-    from skimage.metrics import structural_similarity  as ssim_fn
+    # ── Plot 1C: Direct reconstruction PSNR from forward_h_r result[6] ──
+    # rec_lensless = result[6] from the SAME forward_h_r call used everywhere.
+    # This is the true V7 reconstruction of lensless(secret) — no separate
+    # sweep or module call needed.
+    print("  Computing direct reconstruction PSNR from rec_lensless...")
 
-    _has_recon = False
-    if _NETS_AVAILABLE:
-        try:
-            from lensless.lenslessConverterTwo import reconstruct_an_image
-            from PIL import Image as _PIL
-            _has_recon = True
-        except Exception as e:
-            print(f"  [warn] reconstruct_an_image not available: {e}")
+    psnrs_direct = [safe_psnr(secrets[i], rec_lens_list[i]) for i in range(len(secrets))]
+    ssims_direct = [safe_ssim(secrets[i], rec_lens_list[i]) for i in range(len(secrets))]
 
-    n_cutoffs = 20
-    cutoffs   = np.linspace(0.02, 1.0, n_cutoffs)
-    psnrs     = np.zeros(n_cutoffs)
-    ssims     = np.zeros(n_cutoffs)
+    peak_psnr = float(np.mean(psnrs_direct))
+    peak_ssim = float(np.mean(ssims_direct))
+    peak_f    = f_split_mtf   # best available f_split from MTF at this stage
 
-    for ci, fc in enumerate(cutoffs):
-        ps, ss = [], []
-        for sec, lens in zip(secrets, lensless_list):
-            lp = radial_lp_filter(lens, fc)
-            if _has_recon:
-                lp_u8 = (lp.numpy().transpose(1,2,0)*255).clip(0,255).astype(np.uint8)
-                recon  = reconstruct_an_image(_PIL.fromarray(lp_u8, "RGB"))
-                r_np   = recon.astype(np.float32) / 255.0
-            else:
-                r_np = lp.numpy().transpose(1,2,0)
-            s_np = sec.numpy().transpose(1,2,0)
-            if s_np.shape != r_np.shape:
-                rp = Image.fromarray((r_np*255).clip(0,255).astype(np.uint8))
-                rp = rp.resize((s_np.shape[1], s_np.shape[0]))
-                r_np = np.array(rp).astype(np.float32)/255.0
-            ps.append(psnr_fn(s_np, r_np, data_range=1.0))
-            ss.append(ssim_fn(s_np, r_np, channel_axis=2, data_range=1.0))
-        psnrs[ci] = np.mean(ps)
-        ssims[ci] = np.mean(ss)
+    print(f"  Direct recon PSNR (rec_lensless vs secret) : {peak_psnr:.2f} dB")
+    print(f"  Direct recon SSIM                          : {peak_ssim:.4f}")
 
-    peak_idx   = int(np.argmax(psnrs))
-    peak_f     = float(cutoffs[peak_idx])
-    peak_psnr  = float(psnrs[peak_idx])
-    full_psnr  = float(psnrs[-1])
+    fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
+                              gridspec_kw={"wspace": 0.42})
+    fig.suptitle(f"Direct Lensless Reconstruction Baseline  "
+                 f"(rec_lensless vs secret)", fontsize=10)
 
-    print(f"  Peak PSNR = {peak_psnr:.2f} dB at f = {peak_f:.2f}")
-    print(f"  Full-BW PSNR = {full_psnr:.2f} dB")
+    # Left: PSNR histogram
+    ax = axes[0]
+    ax.hist(psnrs_direct, bins=12, color=CB_GREEN, alpha=0.85,
+            edgecolor="white", lw=0.5)
+    ax.axvline(peak_psnr, color=CB_RED, lw=1.2, ls="--",
+               label=f"Mean = {peak_psnr:.1f} dB")
+    ax.set_xlabel("PSNR vs original secret (dB)")
+    ax.set_ylabel("Count")
+    ax.set_title("rec_lensless vs secret")
+    ax.legend()
 
-    fig, ax = plt.subplots(figsize=(_W * 0.65, _H))
-    fig.suptitle("Max Achievable PSNR from Lensless Reconstruction", fontsize=10)
-
-    ax.plot(cutoffs, psnrs, color=CB_BLUE, lw=1.8, marker="o", markevery=3,
-            label="PSNR (dB)")
-    ax.axvline(peak_f, color=CB_GREEN, lw=1.2, ls="--", alpha=0.9)
-    ax.scatter([peak_f], [peak_psnr], s=60, color=CB_GREEN, zorder=5)
-    ax.annotate(f"Peak {peak_psnr:.1f} dB\nf = {peak_f:.2f}",
-                xy=(peak_f, peak_psnr),
-                xytext=(peak_f + 0.12, peak_psnr - 0.15),
-                fontsize=8, color=CB_GREEN,
-                arrowprops=dict(arrowstyle="->", color=CB_GREEN, lw=0.8),
-                bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=CB_GREEN, lw=0.7))
-    ax.axvspan(0, peak_f, alpha=0.07, color=CB_GREEN,
-               label=f"Sufficient LF (f < {peak_f:.2f})")
-
-    ax2 = ax.twinx()
-    ax2.plot(cutoffs, ssims, color=CB_ORANGE, lw=1.4, ls="--",
-             marker="s", markevery=3, label="SSIM")
-    ax2.set_ylabel("SSIM", color=CB_ORANGE)
-    ax2.tick_params(axis="y", colors=CB_ORANGE, direction="in")
-    ax2.spines["right"].set_color(CB_ORANGE)
-    ax2.set_ylim(0, 1.05)
-
-    lines1, lbl1 = ax.get_legend_handles_labels()
-    lines2, lbl2 = ax2.get_legend_handles_labels()
-    ax.legend(lines1 + lines2, lbl1 + lbl2, loc="lower left")
-    ax.set_xlabel("LF cutoff (fraction of max radial frequency)")
-    ax.set_ylabel("PSNR (dB)")
+    # Right: summary table
+    ax = axes[1]
+    ax.axis("off")
+    rows = [
+        ("Signal",          "rec_lensless  (result[6])"),
+        ("Reference",       "original secret"),
+        ("PSNR (mean)",     f"{peak_psnr:.2f} dB"),
+        ("SSIM (mean)",     f"{peak_ssim:.4f}"),
+        ("N images",        f"{len(secrets)}"),
+        ("Note", "Upper bound for direct lensless path"),
+    ]
+    for i, (label, val) in enumerate(rows):
+        y = 0.90 - i * 0.16
+        ax.text(0.04, y, label, transform=ax.transAxes,
+                fontsize=8.5, va="center", color="#444444")
+        ax.text(0.96, y, val, transform=ax.transAxes,
+                fontsize=8.5, va="center", ha="right",
+                fontweight="bold", color=CB_BLUE)
+        if i < len(rows)-1:
+            ax.plot([0.02, 0.98], [y-0.07, y-0.07],
+                    transform=ax.transAxes, color="#EEEEEE", lw=0.8)
+    ax.set_title("Measurement details", fontsize=9)
     fig.tight_layout(rect=[0,0,1,0.92])
     _save(fig, "1C_max_psnr", subdir)
 
     print(f"\n  Section 1 summary:")
-    print(f"    PSF f50             : {f50:.3f}")
-    print(f"    PSF f_split (MTF5%) : {f_split_mtf:.3f}")
-    print(f"    PSNR peak f         : {peak_f:.3f}  ← authoritative f_split")
-    print(f"    LF energy retained  : {lf_energy_pct:.1f}%")
-    print(f"    Total energy loss   : {total_loss_pct:.1f}%")
-    print(f"    Max recon PSNR      : {peak_psnr:.2f} dB  at f={peak_f:.2f}")
-
-    # PSNR peak is the authoritative f_split — MTF proxy can be unreliable
-    print(f"  [f_split] Using PSNR peak f={peak_f:.3f} as authoritative LF/HF boundary")
+    print(f"    PSF f50                    : {f50:.3f}")
+    print(f"    PSF f_split (MTF 5%)       : {f_split_mtf:.3f}")
+    print(f"    LF energy retained         : {lf_energy_pct:.1f}%")
+    print(f"    Total energy loss          : {total_loss_pct:.1f}%")
+    print(f"    Direct recon PSNR baseline : {peak_psnr:.2f} dB  (rec_lensless vs secret)")
+    print(f"    Direct recon SSIM baseline : {peak_ssim:.4f}")
     return peak_f, f_split_mtf
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # SECTION 2 — Cover / Container Pair Analysis
@@ -705,9 +724,6 @@ def section3_secret_restoration(secrets, lensless_list, rev_list,
     """
     print("\n=== Section 3: Secret Restoration Analysis ===")
     from scipy.stats import pearsonr
-    from skimage.metrics import peak_signal_noise_ratio as psnr_fn
-    from skimage.metrics import structural_similarity  as ssim_fn
-
     subdir = os.path.join(out_dir, "03_secret_restoration")
     os.makedirs(subdir, exist_ok=True)
 
@@ -742,17 +758,12 @@ def section3_secret_restoration(secrets, lensless_list, rev_list,
     #  Stego    : secret vs rev_partial  — full steganographic pipeline output
     #  Gap      : how much stego improves over direct reconstruction
     n = len(rev_list)
-    def _np(t): return t.numpy().transpose(1,2,0)
 
-    psnrs_baseline = [psnr_fn(_np(secrets[i]), _np(rec_lens_list[i]),
-                               data_range=1.0) for i in range(n)]
-    ssims_baseline = [ssim_fn(_np(secrets[i]), _np(rec_lens_list[i]),
-                               channel_axis=2, data_range=1.0) for i in range(n)]
+    psnrs_baseline = [safe_psnr(secrets[i], rec_lens_list[i]) for i in range(n)]
+    ssims_baseline = [safe_ssim(secrets[i], rec_lens_list[i]) for i in range(n)]
 
-    psnrs_stego    = [psnr_fn(_np(secrets[i]), _np(rev_list[i]),
-                               data_range=1.0) for i in range(n)]
-    ssims_stego    = [ssim_fn(_np(secrets[i]), _np(rev_list[i]),
-                               channel_axis=2, data_range=1.0) for i in range(n)]
+    psnrs_stego    = [safe_psnr(secrets[i], rev_list[i]) for i in range(n)]
+    ssims_stego    = [safe_ssim(secrets[i], rev_list[i]) for i in range(n)]
 
     mean_psnr_base = float(np.mean(psnrs_baseline))
     mean_ssim_base = float(np.mean(ssims_baseline))
@@ -1046,7 +1057,7 @@ def main():
     #   peak_f      — PSNR-peak f_split (authoritative — used by all downstream plots)
     #   f_split_mtf — MTF-derived split (shown in 1A for reference only)
     f_split, f_split_mtf = section1_lensless_analysis(
-        secrets, lensless_list, opt.out_dir)
+        secrets, lensless_list, rec_lens_list, opt.out_dir)
     print(f"  Authoritative f_split (PSNR peak) : {f_split:.3f}")
     print(f"  MTF-derived f_split               : {f_split_mtf:.3f}")
 
