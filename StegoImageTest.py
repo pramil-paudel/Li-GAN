@@ -1247,6 +1247,239 @@ def section4_detectability(covers, containers, out_dir):
     print(f"    RS container p_hat : {cont_phat.mean():.5f}")
 
 
+def section5_system_performance(covers, containers, secrets,
+                                  rev_list, rec_lens_list, out_dir):
+    """
+    Section 5: System Performance Summary
+
+    Q1: How good is the cover/container pair?
+        PSNR and SSIM between cover and container.
+        High = embedding invisible.
+
+    Q2: How good is the secret/restored secret pair?
+        PSNR(secret, rev_partial)   — steganographic recovery
+        PSNR(secret, rec_lensless)  — theoretical upper bound (direct reconstruction)
+        Gap = cost of steganographic channel.
+    """
+    print("\n=== Section 5: System Performance Summary ===")
+    from scipy.stats import pearsonr
+    subdir = os.path.join(out_dir, "05_system_performance")
+    os.makedirs(subdir, exist_ok=True)
+
+    n = len(secrets)
+
+    # ── Q1: cover vs container ─────────────────────────────────────────────
+    psnrs_cc   = [safe_psnr(covers[i], containers[i]) for i in range(n)]
+    ssims_cc   = [safe_ssim(covers[i], containers[i]) for i in range(n)]
+    mean_psnr_cc = float(np.mean(psnrs_cc))
+    mean_ssim_cc = float(np.mean(ssims_cc))
+
+    # ── Q2: secret vs restored + upper bound ──────────────────────────────
+    psnrs_stego  = [safe_psnr(secrets[i], rev_list[i])      for i in range(n)]
+    ssims_stego  = [safe_ssim(secrets[i], rev_list[i])      for i in range(n)]
+    psnrs_direct = [safe_psnr(secrets[i], rec_lens_list[i]) for i in range(n)]
+    ssims_direct = [safe_ssim(secrets[i], rec_lens_list[i]) for i in range(n)]
+
+    mean_psnr_stego  = float(np.mean(psnrs_stego))
+    mean_ssim_stego  = float(np.mean(ssims_stego))
+    mean_psnr_direct = float(np.mean(psnrs_direct))
+    mean_ssim_direct = float(np.mean(ssims_direct))
+    psnr_gap         = mean_psnr_direct - mean_psnr_stego
+
+    print(f"\n  Q1 — Cover vs Container (invisibility):")
+    print(f"    PSNR : {mean_psnr_cc:.2f} dB   (higher = more invisible)")
+    print(f"    SSIM : {mean_ssim_cc:.4f}       (higher = more invisible)")
+    print(f"\n  Q2 — Secret recovery quality:")
+    print(f"    Direct Reconstruction (upper bound) : {mean_psnr_direct:.2f} dB  SSIM={mean_ssim_direct:.4f}")
+    print(f"    Steganographic Recovery             : {mean_psnr_stego:.2f} dB  SSIM={mean_ssim_stego:.4f}")
+    print(f"    Gap (cost of stego channel)         : {psnr_gap:.2f} dB")
+
+    # ── Figure: two panels ─────────────────────────────────────────────────
+    fig, axes = plt.subplots(1, 2, figsize=(_W, _H + 0.4),
+                              gridspec_kw={"wspace": 0.42})
+
+    # Left: PSNR distributions — all three comparisons
+    ax = axes[0]
+    ax.hist(psnrs_cc,     bins=12, color=CB_BLUE,   alpha=0.75,
+            edgecolor="white", lw=0.4,
+            label=f"Cover vs Container  μ={mean_psnr_cc:.1f} dB")
+    ax.hist(psnrs_direct, bins=12, color=CB_GREEN,  alpha=0.75,
+            edgecolor="white", lw=0.4,
+            label=f"Direct Recon vs Secret  μ={mean_psnr_direct:.1f} dB")
+    ax.hist(psnrs_stego,  bins=12, color=CB_PURPLE, alpha=0.75,
+            edgecolor="white", lw=0.4,
+            label=f"Stego Recovery vs Secret  μ={mean_psnr_stego:.1f} dB")
+    ax.axvline(mean_psnr_cc,     color=CB_BLUE,   lw=1.5, ls="--")
+    ax.axvline(mean_psnr_direct, color=CB_GREEN,  lw=1.5, ls="--")
+    ax.axvline(mean_psnr_stego,  color=CB_PURPLE, lw=1.5, ls="--")
+    ax.set_xlabel("PSNR (dB)")
+    ax.set_ylabel("Count")
+    ax.set_title("PSNR Distributions — All Pairs", fontsize=9, pad=6)
+    ax.legend(fontsize=7.5)
+
+    # Right: summary bar chart with PSNR and SSIM
+    ax = axes[1]
+    metrics = [
+        ("Cover vs\nContainer",      mean_psnr_cc,     mean_ssim_cc,     CB_BLUE),
+        ("Direct Recon\nvs Secret",   mean_psnr_direct, mean_ssim_direct, CB_GREEN),
+        ("Stego Recovery\nvs Secret", mean_psnr_stego,  mean_ssim_stego,  CB_PURPLE),
+    ]
+    x      = np.arange(len(metrics))
+    width  = 0.35
+    psnr_vals = [m[1] for m in metrics]
+    ssim_vals = [m[2] * 50 for m in metrics]   # scale SSIM to PSNR range for dual axis
+    cols      = [m[3] for m in metrics]
+
+    bars1 = ax.bar(x - width/2, psnr_vals, width=width,
+                   color=cols, alpha=0.85, linewidth=0, label="PSNR (dB)")
+    for bar, v in zip(bars1, psnr_vals):
+        ax.text(bar.get_x() + bar.get_width()/2,
+                bar.get_height() + 0.3,
+                f"{v:.1f}", ha="center", va="bottom",
+                fontsize=8.5, fontweight="bold")
+
+    ax2 = ax.twinx()
+    bars2 = ax2.bar(x + width/2, [m[2] for m in metrics], width=width,
+                    color=cols, alpha=0.45, linewidth=0, label="SSIM")
+    for bar, v in zip(bars2, [m[2] for m in metrics]):
+        ax2.text(bar.get_x() + bar.get_width()/2,
+                 bar.get_height() + 0.01,
+                 f"{v:.3f}", ha="center", va="bottom",
+                 fontsize=8.5, fontweight="bold")
+    ax2.set_ylabel("SSIM", color="#666666")
+    ax2.tick_params(axis="y", colors="#666666", direction="in")
+    ax2.set_ylim(0, 1.2)
+
+    # annotate the gap
+    y_gap = max(psnr_vals) * 1.05
+    ax.annotate("",
+                xy=(x[2] - width/2, mean_psnr_stego),
+                xytext=(x[1] - width/2, mean_psnr_direct),
+                arrowprops=dict(arrowstyle="<->", color=CB_RED, lw=1.5))
+    ax.text(x[1] + 0.05, (mean_psnr_stego + mean_psnr_direct)/2,
+            f"Gap\n{psnr_gap:.1f} dB",
+            fontsize=8, color=CB_RED, va="center", fontweight="bold")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels([m[0] for m in metrics], fontsize=8.5)
+    ax.set_ylabel("PSNR (dB)")
+    ax.set_title("System Performance Summary", fontsize=9, pad=6)
+    ax.set_ylim(0, max(psnr_vals) * 1.25)
+
+    lines1, lbl1 = ax.get_legend_handles_labels()
+    lines2, lbl2 = ax2.get_legend_handles_labels()
+    ax.legend(lines1 + lines2, lbl1 + lbl2, fontsize=8, loc="upper left")
+
+    fig.tight_layout()
+    _save(fig, "5A_system_performance", subdir)
+
+
+def compile_report_pdf(out_dir):
+    """
+    Collects all generated PNG plots in section order and compiles
+    them into a single PDF report: eval_report.pdf
+    """
+    print("\n=== Compiling PDF Report ===")
+    try:
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.platypus import (SimpleDocTemplate, Image as RLImage,
+                                        Paragraph, Spacer, PageBreak)
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib.units import cm
+        from reportlab.lib import colors
+    except ImportError:
+        print("  [warn] reportlab not installed — skipping PDF")
+        print("         pip install reportlab --break-system-packages")
+        return
+
+    # ── collect PNGs in section order ─────────────────────────────────────
+    section_order = [
+        ("00_frequency_basis",   "Section 0 — Frequency Analysis Foundation"),
+        ("01_lensless_analysis", "Section 1 — Lensless Conversion Analysis"),
+        ("02_cover_container",   "Section 2 — Cover / Container Pair"),
+        ("03_secret_restoration","Section 3 — Secret Restoration"),
+        ("04_detectability",     "Section 4 — Detectability Analysis"),
+        ("05_system_performance","Section 5 — System Performance Summary"),
+    ]
+
+    # ── build story ────────────────────────────────────────────────────────
+    pdf_path = os.path.join(out_dir, "eval_report.pdf")
+    doc  = SimpleDocTemplate(pdf_path, pagesize=landscape(A4),
+                              leftMargin=1.5*cm, rightMargin=1.5*cm,
+                              topMargin=1.5*cm,  bottomMargin=1.5*cm)
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("SectionTitle",
+                                  parent=styles["Heading1"],
+                                  fontSize=13, spaceAfter=8,
+                                  textColor=colors.HexColor("#0072B2"))
+    caption_style = ParagraphStyle("Caption",
+                                    parent=styles["Normal"],
+                                    fontSize=7.5, textColor=colors.grey,
+                                    spaceAfter=6)
+
+    story = []
+
+    # Cover page
+    story.append(Spacer(1, 3*cm))
+    story.append(Paragraph("Lensless Steganography — Evaluation Report",
+                            ParagraphStyle("Cover", parent=styles["Title"],
+                                           fontSize=22, spaceAfter=16,
+                                           textColor=colors.HexColor("#0072B2"))))
+    story.append(Paragraph("Frequency-domain analysis of the full pipeline:",
+                            styles["Normal"]))
+    story.append(Spacer(1, 0.4*cm))
+    for _, label in section_order:
+        story.append(Paragraph(f"• {label}", styles["Normal"]))
+    story.append(PageBreak())
+
+    # Page width available for images
+    page_w = landscape(A4)[0] - 3*cm   # total - margins
+
+    for subdir_name, section_label in section_order:
+        subdir_path = os.path.join(out_dir, subdir_name)
+        if not os.path.isdir(subdir_path):
+            print(f"  [skip] {subdir_name} — folder not found")
+            continue
+
+        # collect PNGs sorted by filename
+        pngs = sorted([f for f in os.listdir(subdir_path)
+                        if f.endswith(".png")])
+        if not pngs:
+            continue
+
+        # section heading
+        story.append(Paragraph(section_label, title_style))
+
+        for png in pngs:
+            png_path = os.path.join(subdir_path, png)
+            try:
+                from PIL import Image as PILImage
+                with PILImage.open(png_path) as im:
+                    iw, ih = im.size
+                # scale to fit page width, maintain aspect ratio
+                scale  = page_w / iw
+                img_h  = ih * scale
+                # if too tall, scale down further
+                max_h  = landscape(A4)[1] - 5*cm
+                if img_h > max_h:
+                    scale  = max_h / ih
+                    img_h  = max_h
+                img_w  = iw * scale
+
+                story.append(RLImage(png_path, width=img_w, height=img_h))
+                story.append(Paragraph(png.replace(".png","").replace("_"," "),
+                                        caption_style))
+                story.append(Spacer(1, 0.3*cm))
+            except Exception as e:
+                print(f"  [warn] could not add {png}: {e}")
+
+        story.append(PageBreak())
+
+    doc.build(story)
+    print(f"  [OK] PDF saved: {pdf_path}")
+    return pdf_path
+
+
 def main():
     opt = get_args()
     os.makedirs(opt.out_dir, exist_ok=True)
@@ -1283,10 +1516,21 @@ def main():
     # Section 4 — Detectability
     section4_detectability(covers, containers, opt.out_dir)
 
+    # Section 5 — System performance summary
+    section5_system_performance(
+        covers, containers, secrets,
+        rev_list, rec_lens_list, opt.out_dir)
+
     print(f"\n[OK] All plots saved to {opt.out_dir}")
-    print(f"     01_lensless_analysis/  — PSF MTF, energy loss, max PSNR")
-    print(f"     02_cover_container/    — embedding invisibility")
-    print(f"     03_secret_restoration/ — recovery through pipeline")
+    print(f"     00_frequency_basis/   — LF/HF foundation")
+    print(f"     01_lensless_analysis/ — PSF MTF, energy loss, baseline PSNR")
+    print(f"     02_cover_container/   — embedding invisibility")
+    print(f"     03_secret_restoration/— recovery quality")
+    print(f"     04_detectability/     — steganalysis")
+    print(f"     05_system_performance/— Q1/Q2 summary")
+
+    # Compile all plots into a single PDF report
+    compile_report_pdf(opt.out_dir)
 
 
 if __name__ == "__main__":
