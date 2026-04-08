@@ -216,13 +216,13 @@ def collect_data(data_dir, batch_size, Hnet, Rnet, device, n_sample=50):
     print(f"    lensless     : {lensless_list[0].shape}")
     print(f"    cover        : {covers[0].shape}")
     print(f"    container    : {containers[0].shape}")
-    print(f"    rev_partial  : {rev_list[0].shape}")
-    print(f"    rev_secret   : {rev_lens_list[0].shape}")
-    print(f"    rec_lensless : {rec_lens_list[0].shape}")
+    print(f"    Partial Reconstruction         : {rev_list[0].shape}")
+    print(f"    Secret Lensless (Rnet domain)  : {rev_lens_list[0].shape}")
+    print(f"    Direct Lensless Reconstruction : {rec_lens_list[0].shape}")
 
     # PSNR is only valid between same-shape tensors
-    for name, sig in [("rev_partial", rev_list[0]),
-                      ("rec_lensless", rec_lens_list[0])]:
+    for name, sig in [("Partial Reconstruction", rev_list[0]),
+                      ("Direct Lensless Reconstruction", rec_lens_list[0])]:
         if sig.shape != secrets[0].shape:
             print(f"  [WARN] {name} shape {sig.shape} != secret shape {secrets[0].shape}")
             print(f"         PSNR vs secret will be WRONG — resize needed")
@@ -249,7 +249,7 @@ def collect_data(data_dir, batch_size, Hnet, Rnet, device, n_sample=50):
           f"({'OK — embedding present' if 25 < cov_cont_psnr < 50 else 'WARN'})")
     print(f"    Secret vs Lensless  : {sec_lens_psnr:.1f} dB  "
           f"({'OK — PSF conversion happened' if sec_lens_psnr < 35 else 'WARN — lensless may be raw secret'})")
-    print(f"    lensless vs rev_secret (lensless domain): {lens_rev_psnr:.1f} dB  "
+    print(f"    Secret Lensless vs Partially Reconstructed Lensless : {lens_rev_psnr:.1f} dB  "
           f"({'OK — Rnet recovery active' if lens_rev_psnr > 8 else 'WARN'})")
 
     if sec_lens_psnr > 40:
@@ -366,7 +366,7 @@ plt.rcParams.update({
 })
 
 _W = 7.0   # double column
-_H = 2.8   # row height
+_H = 3.2   # row height
 
 def _save(fig, stem, out_dir):
     os.makedirs(out_dir, exist_ok=True)
@@ -374,6 +374,190 @@ def _save(fig, stem, out_dir):
         fig.savefig(os.path.join(out_dir, f"{stem}.{ext}"))
         print(f"  [OK] {stem}.{ext}")
     plt.close(fig)
+
+
+def section0_frequency_basis(secrets, covers, f_split, out_dir, n_bands=N_BANDS):
+    """
+    Section 0: Frequency Analysis Foundation
+    Shows what LF and HF mean before any analysis begins.
+
+    Plot A — Radial frequency bands visualised spatially on a spectrum mask
+             Shows exactly which pixels in 2D FFT space belong to each band
+    Plot B — Natural image power spectrum + 16 band boundaries
+             Shows why images are LF-dominant (1/f² power law)
+    Plot C — Cumulative energy: how many bands contain 90% of energy
+             Justifies using only LF bands for meaningful analysis
+    """
+    print("\n=== Section 0: Frequency Analysis Foundation ===")
+    subdir = os.path.join(out_dir, "00_frequency_basis")
+    os.makedirs(subdir, exist_ok=True)
+
+    band_edges = np.linspace(0, 1, n_bands + 1)
+    band_mids  = 0.5 * (band_edges[:-1] + band_edges[1:])
+    lf_mask    = band_mids <= f_split
+    split_band = int(np.argmin(np.abs(band_mids - f_split)))
+
+    # ── Plot 0A: Radial frequency band mask visualisation ─────────────────
+    # Show the actual 2D FFT ring structure for a sample image
+    H, W = 128, 128
+    cy, cx = H//2, W//2
+    r_max  = min(cy, cx)
+    Y, X   = np.ogrid[:H, :W]
+    R_norm = np.sqrt((X-cx)**2 + (Y-cy)**2) / r_max
+
+    # Create coloured band map — each band gets a distinct colour
+    cmap_bands = plt.cm.get_cmap("tab20", n_bands)
+    band_map   = np.zeros((H, W, 3))
+    for bi in range(n_bands):
+        mask = (R_norm >= band_edges[bi]) & (R_norm < band_edges[bi+1])
+        col  = cmap_bands(bi)[:3]
+        band_map[mask] = col
+
+    # Take a real image FFT for overlay
+    sample_img = secrets[0].cpu().float().numpy()
+    gray = 0.299*sample_img[0] + 0.587*sample_img[1] + 0.114*sample_img[2]
+    F_mag = np.log1p(np.abs(np.fft.fftshift(np.fft.fft2(gray))))
+    F_mag = (F_mag - F_mag.min()) / (F_mag.max() - F_mag.min() + 1e-10)
+
+    fig, axes = plt.subplots(1, 3, figsize=(_W * 1.1, _H + 0.4),
+                              gridspec_kw={"wspace": 0.35})
+
+    # Left: band ring diagram
+    ax = axes[0]
+    ax.imshow(band_map, origin="upper")
+    # draw LF/HF boundary circle
+    theta = np.linspace(0, 2*np.pi, 200)
+    r_px  = f_split * r_max
+    ax.plot(cx + r_px*np.cos(theta), cy + r_px*np.sin(theta),
+            color="white", lw=2.0, ls="--", label=f"LF/HF boundary (f={f_split:.2f})")
+    ax.text(cx, cy - r_px*0.5, "LF", ha="center", va="center",
+            fontsize=11, color="white", fontweight="bold")
+    ax.text(cx + r_px*1.3, cy, "HF", ha="center", va="center",
+            fontsize=11, color="white", fontweight="bold")
+    ax.set_title(f"16 Radial Frequency Bands\n(LF = inner {split_band} bands, HF = outer {n_bands-split_band})",
+                 fontsize=9, pad=6)
+    ax.set_xlabel("Frequency x (cycles/image)")
+    ax.set_ylabel("Frequency y (cycles/image)")
+    ax.legend(fontsize=7.5, loc="lower right")
+
+    # labels: DC at centre
+    ax.text(cx, cy, "DC\n(f=0)", ha="center", va="center",
+            fontsize=7, color="white", alpha=0.8)
+
+    # Middle: actual FFT magnitude of sample image with band rings
+    ax = axes[1]
+    ax.imshow(F_mag, cmap="inferno", origin="upper")
+    # draw band boundary rings every 4 bands
+    for bi in range(0, n_bands+1, 4):
+        r = band_edges[bi] * r_max
+        ax.plot(cx + r*np.cos(theta), cy + r*np.sin(theta),
+                color="white", lw=0.7, alpha=0.5)
+    # draw LF/HF boundary
+    ax.plot(cx + r_px*np.cos(theta), cy + r_px*np.sin(theta),
+            color=CB_GREEN, lw=2.0, ls="--")
+    ax.set_title("FFT Magnitude of a Natural Image\n(brighter = more energy)",
+                 fontsize=9, pad=6)
+    ax.set_xlabel("Frequency x")
+    ax.set_ylabel("Frequency y")
+    ax.text(cx, cy + r_px*0.5, "LF", ha="center", va="center",
+            fontsize=10, color=CB_GREEN, fontweight="bold")
+
+    # Right: original image for reference
+    ax = axes[2]
+    img_np = secrets[0].cpu().numpy().transpose(1,2,0)
+    ax.imshow(np.clip(img_np, 0, 1))
+    ax.set_title("Original Secret Image\n(pixel domain)", fontsize=9, pad=6)
+    ax.set_xlabel("x (pixels)")
+    ax.set_ylabel("y (pixels)")
+    ax.axis("on")
+
+    fig.tight_layout()
+    _save(fig, "0A_band_structure", subdir)
+
+    # ── Plot 0B: Power spectrum + 16 band boundaries ──────────────────────
+    # Average over all secret images to show the 1/f² power law
+    print("  Computing mean power spectrum across all images...")
+    mean_power = np.zeros(n_bands)
+    for img in secrets:
+        arr  = img.cpu().float().numpy()
+        gray = 0.299*arr[0] + 0.587*arr[1] + 0.114*arr[2]
+        F    = np.abs(np.fft.fftshift(np.fft.fft2(gray)))**2
+        for bi in range(n_bands):
+            mask = (R_norm >= band_edges[bi]) & (R_norm < band_edges[bi+1])
+            mean_power[bi] += float(F[mask].mean()) if mask.any() else 0.0
+    mean_power /= len(secrets)
+
+    fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
+                              gridspec_kw={"wspace": 0.42})
+
+    # Left: power per band with LF/HF split
+    ax = axes[0]
+    x   = np.arange(n_bands)
+    bw  = 0.7
+    bar_cols = [CB_GREEN if i < split_band else CB_ORANGE for i in range(n_bands)]
+    ax.bar(x, mean_power, color=bar_cols, linewidth=0, width=bw)
+    ax.axvline(split_band - 0.5, color=CB_RED, lw=1.5, ls="--",
+               label=f"LF/HF boundary  f={f_split:.2f}")
+    ax.set_xticks(x[::2])
+    ax.set_xticklabels([f"{band_mids[i]:.2f}" for i in range(0, n_bands, 2)],
+                       fontsize=7, rotation=30, ha="right")
+    ax.set_xlabel("Normalised radial frequency (band centre)")
+    ax.set_ylabel("Mean FFT power")
+    ax.set_title("Natural Image Power per Band\n(shows LF dominance)",
+                 fontsize=9, pad=6)
+    from matplotlib.patches import Patch
+    ax.legend(handles=[
+        Patch(fc=CB_GREEN,  label=f"LF bands (0 to {split_band-1})"),
+        Patch(fc=CB_ORANGE, label=f"HF bands ({split_band} to {n_bands-1})"),
+    ] + ax.get_legend_handles_labels()[0], fontsize=8)
+
+    # Right: cumulative energy showing 90% is in first few bands
+    cum_pct = np.cumsum(mean_power) / (mean_power.sum() + 1e-20) * 100
+    ax = axes[1]
+    ax.plot(x, cum_pct, color=CB_BLUE, lw=2.0, marker="o", markersize=4)
+    ax.axhline(90, color=CB_BLACK, lw=0.8, ls=":", alpha=0.6)
+    ax.axhline(99, color=CB_BLACK, lw=0.8, ls=":", alpha=0.4)
+    ax.axvline(split_band - 0.5, color=CB_RED, lw=1.5, ls="--",
+               label=f"LF/HF boundary")
+    ax.axvspan(0, split_band - 0.5, alpha=0.07, color=CB_GREEN)
+    ax.axvspan(split_band - 0.5, n_bands, alpha=0.05, color=CB_ORANGE)
+
+    # annotate 90% crossing
+    idx_90 = int(np.argmax(cum_pct >= 90))
+    ax.scatter([idx_90], [cum_pct[idx_90]], s=60, color=CB_GREEN, zorder=5)
+    ax.annotate(f"90% energy\nby band {idx_90}\n(f={band_mids[idx_90]:.2f})",
+                xy=(idx_90, cum_pct[idx_90]),
+                xytext=(idx_90 + 2, cum_pct[idx_90] - 15),
+                fontsize=8, color=CB_GREEN,
+                arrowprops=dict(arrowstyle="->", color=CB_GREEN, lw=0.8))
+
+    # annotate split band
+    ax.annotate(f"LF/HF split\nband {split_band}\n({cum_pct[split_band]:.1f}% cumulative)",
+                xy=(split_band, cum_pct[split_band]),
+                xytext=(split_band + 2, cum_pct[split_band] - 20),
+                fontsize=8, color=CB_RED,
+                arrowprops=dict(arrowstyle="->", color=CB_RED, lw=0.8))
+
+    ax.set_xticks(x[::2])
+    ax.set_xticklabels([f"{band_mids[i]:.2f}" for i in range(0, n_bands, 2)],
+                       fontsize=7, rotation=30, ha="right")
+    ax.set_xlabel("Normalised radial frequency (band centre)")
+    ax.set_ylabel("Cumulative energy (%)")
+    ax.set_title("Cumulative Energy Distribution\n(why LF bands matter most)",
+                 fontsize=9, pad=6)
+    ax.set_ylim(0, 108)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    _save(fig, "0B_power_spectrum", subdir)
+
+    # ── Print summary ──────────────────────────────────────────────────────
+    lf_pct = float(cum_pct[split_band - 1]) if split_band > 0 else 0.0
+    print(f"\n  Section 0 summary:")
+    print(f"    N bands             : {n_bands}")
+    print(f"    Band width          : {band_edges[1]-band_edges[0]:.4f}  (normalised freq)")
+    print(f"    LF/HF boundary      : f = {f_split:.3f}  (band {split_band} of {n_bands})")
+    print(f"    Cumulative energy at LF/HF boundary : {lf_pct:.1f}%")
+    print(f"    90% energy reached at band          : {idx_90}  (f={band_mids[idx_90]:.2f})")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -413,7 +597,7 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
 
     # ── Plot 1A: MTF curve ────────────────────────────────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.55, _H))
-    fig.suptitle("PSF Modulation Transfer Function", fontsize=10)
+    # title set via ax.set_title below
 
     ax.plot(band_mids, mtf * 100, color=CB_BLUE, lw=2.0,
             label="MTF — lensless/secret energy ratio")
@@ -422,15 +606,16 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
     ax.axvline(f50,         color=CB_BLACK, lw=0.8, ls=":", alpha=0.5)
     ax.axvline(f_split_mtf, color=CB_RED,   lw=1.0, ls="--", alpha=0.8)
     ax.axvspan(0, f_split_mtf, alpha=0.07, color=CB_GREEN)
-    ax.text(f_split_mtf * 0.45, 92, "LF", ha="center", fontsize=9,
-            color=CB_GREEN, fontweight="bold")
-    ax.text(f_split_mtf + (1-f_split_mtf)*0.3, 92, "HF", ha="center", fontsize=9,
-            color=CB_ORANGE, fontweight="bold")
+    ax.text(0.15, 0.88, "LF", transform=ax.transAxes, ha="center",
+            fontsize=9, color=CB_GREEN, fontweight="bold")
+    ax.text(0.75, 0.88, "HF", transform=ax.transAxes, ha="center",
+            fontsize=9, color=CB_ORANGE, fontweight="bold")
+    ax.set_title("PSF Modulation Transfer Function", fontsize=10, pad=8)
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("MTF (%)")
     ax.set_ylim(0, 105)
     ax.legend(loc="upper right")
-    fig.tight_layout(rect=[0,0,1,0.92])
+    fig.tight_layout()
     _save(fig, "1A_psf_mtf", subdir)
 
     # ── Plot 1B: Energy per band — secret vs lensless ─────────────────────
@@ -447,10 +632,7 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
 
     fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
                               gridspec_kw={"wspace": 0.38})
-    fig.suptitle(
-        f"Energy Distribution: Secret vs Lensless  "
-        f"(LF retained: {lf_energy_pct:.1f}%,  total loss: {total_loss_pct:.1f}%)",
-        fontsize=10)
+    # title set via ax.set_title below
 
     x   = np.arange(n_bands)
     bw2 = 0.38
@@ -468,9 +650,9 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
     ax.set_xticks(x[::2])
     ax.set_xticklabels([f"{band_mids[i]:.2f}" for i in range(0, n_bands, 2)],
                        fontsize=7, rotation=30, ha="right")
+    ax.set_title(f"Secret vs Secret Lensless  (LF retained: {lf_energy_pct:.1f}%)", fontsize=9, pad=6)
     ax.set_xlabel("Normalised radial frequency (band centre)")
     ax.set_ylabel("Normalised band energy (%)")
-    ax.set_title("")
     ax.legend(fontsize=8)
 
     ax = axes[1]
@@ -495,14 +677,14 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
     ax.set_ylabel("Energy retained (%)")
     ax.set_title("")
     ax.set_ylim(0, 115)
-    fig.tight_layout(rect=[0,0,1,0.92])
+    fig.tight_layout()
     _save(fig, "1B_energy_loss", subdir)
 
     # ── Plot 1C: Direct reconstruction PSNR from forward_h_r result[6] ──
     # rec_lensless = result[6] from the SAME forward_h_r call used everywhere.
     # This is the true V7 reconstruction of lensless(secret) — no separate
     # sweep or module call needed.
-    print("  Computing direct reconstruction PSNR from rec_lensless...")
+    print("  Computing Direct Lensless Reconstruction PSNR vs original secret...")
 
     psnrs_direct = [safe_psnr(secrets[i], rec_lens_list[i]) for i in range(len(secrets))]
     ssims_direct = [safe_ssim(secrets[i], rec_lens_list[i]) for i in range(len(secrets))]
@@ -511,13 +693,12 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
     peak_ssim = float(np.mean(ssims_direct))
     peak_f    = f_split_mtf   # best available f_split from MTF at this stage
 
-    print(f"  Direct recon PSNR (rec_lensless vs secret) : {peak_psnr:.2f} dB")
+    print(f"  Direct Lensless Reconstruction PSNR vs secret : {peak_psnr:.2f} dB")
     print(f"  Direct recon SSIM                          : {peak_ssim:.4f}")
 
     fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
                               gridspec_kw={"wspace": 0.42})
-    fig.suptitle(f"Direct Lensless Reconstruction Baseline  "
-                 f"(rec_lensless vs secret)", fontsize=10)
+    # title set via ax.set_title below
 
     # Left: PSNR histogram
     ax = axes[0]
@@ -527,19 +708,19 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
                label=f"Mean = {peak_psnr:.1f} dB")
     ax.set_xlabel("PSNR vs original secret (dB)")
     ax.set_ylabel("Count")
-    ax.set_title("rec_lensless vs secret")
+    ax.set_title("Direct Lensless Reconstruction vs Secret", fontsize=9, pad=6)
     ax.legend()
 
     # Right: summary table
     ax = axes[1]
     ax.axis("off")
     rows = [
-        ("Signal",          "rec_lensless  (result[6])"),
+        ("Signal",          "Direct Lensless Reconstruction"),
         ("Reference",       "original secret"),
         ("PSNR (mean)",     f"{peak_psnr:.2f} dB"),
         ("SSIM (mean)",     f"{peak_ssim:.4f}"),
         ("N images",        f"{len(secrets)}"),
-        ("Note", "Upper bound for direct lensless path"),
+        ("Note", "Baseline: direct lensless path"),
     ]
     for i, (label, val) in enumerate(rows):
         y = 0.90 - i * 0.16
@@ -551,8 +732,8 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
         if i < len(rows)-1:
             ax.plot([0.02, 0.98], [y-0.07, y-0.07],
                     transform=ax.transAxes, color="#EEEEEE", lw=0.8)
-    ax.set_title("Measurement details", fontsize=9)
-    fig.tight_layout(rect=[0,0,1,0.92])
+    ax.set_title("Measurement Details", fontsize=9, pad=6)
+    fig.tight_layout()
     _save(fig, "1C_max_psnr", subdir)
 
     print(f"\n  Section 1 summary:")
@@ -560,7 +741,7 @@ def section1_lensless_analysis(secrets, lensless_list, rec_lens_list, out_dir, n
     print(f"    PSF f_split (MTF 5%)       : {f_split_mtf:.3f}")
     print(f"    LF energy retained         : {lf_energy_pct:.1f}%")
     print(f"    Total energy loss          : {total_loss_pct:.1f}%")
-    print(f"    Direct recon PSNR baseline : {peak_psnr:.2f} dB  (rec_lensless vs secret)")
+    print(f"    Direct Lensless Reconstruction PSNR : {peak_psnr:.2f} dB  vs original secret")
     print(f"    Direct recon SSIM baseline : {peak_ssim:.4f}")
     return peak_f, f_split_mtf
 
@@ -615,7 +796,7 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=N_BAN
 
     # ── Plot 2A: per-band energy profiles ────────────────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.65, _H))
-    fig.suptitle("Cover vs Container — Frequency Energy Profile", fontsize=10)
+    # title set via ax.set_title below
 
     x   = np.arange(n_bands)
     bw2 = 0.38
@@ -624,7 +805,7 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=N_BAN
     ax.bar(x - bw2/2, cov_n,  width=bw2, color=CB_BLUE,   alpha=0.9,
            label="Cover", linewidth=0)
     ax.bar(x + bw2/2, cont_n, width=bw2, color=CB_ORANGE, alpha=0.9,
-           label="Container (Hnet)", linewidth=0)
+           label="Container", linewidth=0)
     ax.axvline(split_band + 0.5, color=CB_RED, lw=1.2, ls="--",
                label=f"f_split = {f_split:.2f}  (band {split_band})")
     ax.axvspan(0, split_band + 0.5, alpha=0.06, color=CB_GREEN)
@@ -634,12 +815,13 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=N_BAN
                        fontsize=7, rotation=30, ha="right")
     ax.set_xlabel("Normalised radial frequency (band centre)")
     ax.set_ylabel("Normalised band energy (%)")
-    ax.text(0.98, 0.96,
+    ax.text(0.98, 0.04,
             f"Pearson r = {r_val:.4f}\nKL = {kl:.4f} nats",
-            transform=ax.transAxes, fontsize=8, ha="right", va="top",
+            transform=ax.transAxes, fontsize=8, ha="right", va="bottom",
             bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_BLUE, lw=0.7))
+    ax.set_title("Cover vs Container — Band Energy", fontsize=9, pad=6)
     ax.legend(fontsize=8)
-    fig.tight_layout(rect=[0,0,1,0.92])
+    fig.tight_layout()
     _save(fig, "2A_energy_profiles", subdir)
 
     # ── Plot 2B: frequency distribution of embedding signal ──────────────
@@ -658,8 +840,7 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=N_BAN
 
     fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
                               gridspec_kw={"wspace": 0.42})
-    fig.suptitle("Embedding Signal Frequency Distribution  |container - cover|",
-                 fontsize=10)
+    # title set via ax.set_title below
 
     ax = axes[0]
     bar_cols = [CB_BLUE if bm <= f_split else CB_ORANGE for bm in band_mids]
@@ -668,13 +849,13 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=N_BAN
                label=f"f_split = {f_split:.2f}")
     ax.axvspan(0,       f_split, alpha=0.06, color=CB_BLUE)
     ax.axvspan(f_split, 1.0,     alpha=0.06, color=CB_ORANGE)
-    ax.text(0.04, 0.94, "LF", transform=ax.transAxes,
+    ax.text(0.08, 0.88, "LF", transform=ax.transAxes,
             fontsize=9, color=CB_BLUE, fontweight="bold", va="top")
-    ax.text(0.60, 0.94, "HF", transform=ax.transAxes,
+    ax.text(0.65, 0.88, "HF", transform=ax.transAxes,
             fontsize=9, color=CB_ORANGE, fontweight="bold", va="top")
     ax.set_xlabel("Normalised radial frequency")
     ax.set_ylabel("Embedding energy (%)")
-    ax.set_title("Where embedding signal sits in frequency")
+    ax.set_title("Embedding Signal: |Container - Cover|", fontsize=9, pad=6)
     ax.legend()
 
     ax = axes[1]
@@ -687,9 +868,9 @@ def section2_cover_container(covers, containers, f_split, out_dir, n_bands=N_BAN
                 f"{v:.1f}%", ha="center", va="bottom",
                 fontsize=10, fontweight="bold")
     ax.set_ylabel("% of embedding signal energy")
-    ax.set_title(f"LF vs HF embedding split\nHF: {hf_embed_pct:.1f}%  LF: {lf_embed_pct:.1f}%")
+    ax.set_title(f"LF vs HF Split  (LF={lf_embed_pct:.1f}%  HF={hf_embed_pct:.1f}%)", fontsize=9, pad=6)
     ax.set_ylim(0, max(lf_embed_pct, hf_embed_pct) * 1.25)
-    fig.tight_layout(rect=[0,0,1,0.92])
+    fig.tight_layout()
     _save(fig, "2B_embedding_frequency", subdir)
 
     print(f"\n  Section 2 summary:")
@@ -777,47 +958,49 @@ def section3_secret_restoration(secrets, lensless_list, rev_list,
     print(f"    LF preservation      : {lf_pres_lens*100:.1f}%")
     print(f"    Pearson r            : {r_lens:.4f}")
     print(f"  [Pixel domain — both vs original secret]")
-    print(f"    Baseline (rec_lensless vs secret) : {mean_psnr_base:.2f} dB  SSIM={mean_ssim_base:.4f}")
-    print(f"    Stego    (rev_partial  vs secret) : {mean_psnr_steg:.2f} dB  SSIM={mean_ssim_steg:.4f}")
+    print(f"    Baseline — Direct Lensless Reconstruction (vs secret) : {mean_psnr_base:.2f} dB  SSIM={mean_ssim_base:.4f}")
+    print(f"    Partial Reconstruction (vs secret) : {mean_psnr_steg:.2f} dB  SSIM={mean_ssim_steg:.4f}")
     print(f"    Gain                              : {psnr_gain:+.2f} dB")
 
     # ── Plot 3A: per-band energy — lensless domain ─────────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.65, _H))
-    fig.suptitle("Lensless Domain: lensless(secret) vs Rnet output", fontsize=10)
+    # title set via ax.set_title below
 
     x  = np.arange(n_bands)
     bw2 = 0.38
     ax.bar(x - bw2/2, lens_n,     width=bw2, color=CB_GREEN,  alpha=0.9,
-           label="lensless(secret) — GT", linewidth=0)
+           label="Secret Lensless", linewidth=0)
     ax.bar(x + bw2/2, rev_lens_n, width=bw2, color=CB_PURPLE, alpha=0.9,
-           label="rev_secret — Rnet", linewidth=0)
+           label="Partially Reconstructed Lensless", linewidth=0)
 
     split_band = int(np.argmin(np.abs(band_mids - f_split)))
     ax.axvline(split_band + 0.5, color=CB_RED, lw=1.2, ls="--",
                label=f"f_split = {f_split:.2f}  (band {split_band})")
     ax.axvspan(0, split_band + 0.5, alpha=0.06, color=CB_GREEN)
     ax.axvspan(split_band + 0.5, n_bands, alpha=0.06, color=CB_ORANGE)
-    ax.text(split_band * 0.4, ax.get_ylim()[1] * 0.92 if ax.get_ylim()[1] > 0 else 5,
-            "LF", ha="center", fontsize=9, color=CB_GREEN, fontweight="bold")
-    ax.text(split_band + (n_bands - split_band) * 0.4,
-            ax.get_ylim()[1] * 0.92 if ax.get_ylim()[1] > 0 else 5,
-            "HF", ha="center", fontsize=9, color=CB_ORANGE, fontweight="bold")
+    ax.text((split_band * 0.5) / n_bands, 0.88, "LF",
+            transform=ax.transAxes, ha="center", fontsize=9,
+            color=CB_GREEN, fontweight="bold")
+    ax.text((split_band + (n_bands - split_band) * 0.5) / n_bands, 0.88, "HF",
+            transform=ax.transAxes, ha="center", fontsize=9,
+            color=CB_ORANGE, fontweight="bold")
     ax.set_xticks(x[::2])
     ax.set_xticklabels([f"{band_mids[i]:.2f}" for i in range(0, n_bands, 2)],
                        fontsize=7, rotation=30, ha="right")
     ax.set_xlabel("Normalised radial frequency (band centre)")
     ax.set_ylabel("Normalised band energy (%)")
-    ax.text(0.98, 0.96,
+    ax.text(0.98, 0.04,
             f"LF preservation: {lf_pres_lens*100:.1f}%\nPearson r = {r_lens:.4f}",
-            transform=ax.transAxes, fontsize=8, ha="right", va="top",
+            transform=ax.transAxes, fontsize=8, ha="right", va="bottom",
             bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_GREEN, lw=0.7))
+    ax.set_title("Secret Lensless vs Partially Reconstructed Lensless", fontsize=9, pad=6)
     ax.legend(fontsize=8)
-    fig.tight_layout(rect=[0,0,1,0.92])
+    fig.tight_layout()
     _save(fig, "3A_lensless_per_band", subdir)
 
     # ── Plot 3B: per-band difference in lensless domain ────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.65, _H))
-    fig.suptitle("Rnet - lensless: Per-band energy difference", fontsize=10)
+    # title set via ax.set_title below
 
     bar_cols = [CB_GREEN if v >= 0 else CB_RED for v in diff_lens]
     ax.bar(x, diff_lens, color=bar_cols, width=bw * 1.4, linewidth=0, zorder=3)
@@ -831,38 +1014,39 @@ def section3_secret_restoration(secrets, lensless_list, rev_list,
                        fontsize=7, rotation=30, ha="right")
     ax.set_xlabel("Normalised radial frequency (band centre)")
     ax.set_ylabel("Delta energy (% of lensless total)")
+    ax.set_title("Per-band Energy Difference (Partial Recon - Secret Lensless)", fontsize=9, pad=6)
     ax.legend(fontsize=8)
-    fig.tight_layout(rect=[0,0,1,0.92])
+    fig.tight_layout()
     _save(fig, "3B_lensless_difference", subdir)
 
     # ── Plot 3C: pixel domain quality — both vs original secret ───────────
     fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
                               gridspec_kw={"wspace": 0.42})
-    fig.suptitle("Recovery Quality vs Original Secret", fontsize=10)
+    # title set via ax.set_title below
 
     # Left: PSNR distributions for both
     ax = axes[0]
     ax.hist(psnrs_baseline, bins=12, color=CB_GREEN,  alpha=0.7,
-            edgecolor="white", lw=0.5, label=f"rec_lensless (baseline)  μ={mean_psnr_base:.1f} dB")
+            edgecolor="white", lw=0.5, label=f"Direct Lensless Reconstruction  μ={mean_psnr_base:.1f} dB")
     ax.hist(psnrs_stego,    bins=12, color=CB_PURPLE, alpha=0.7,
-            edgecolor="white", lw=0.5, label=f"rev_partial (stego)  μ={mean_psnr_steg:.1f} dB")
+            edgecolor="white", lw=0.5, label=f"Partially Reconstructed Lensless  μ={mean_psnr_steg:.1f} dB")
     ax.axvline(mean_psnr_base, color=CB_GREEN,  lw=1.2, ls="--")
     ax.axvline(mean_psnr_steg, color=CB_PURPLE, lw=1.2, ls="--")
     ax.set_xlabel("PSNR vs original secret (dB)")
     ax.set_ylabel("Count")
-    ax.set_title("PSNR distributions\n(both vs original secret)")
+    ax.set_title("PSNR vs Original Secret", fontsize=9, pad=6)
     ax.legend(fontsize=7.5)
 
     # Right: summary table
     ax = axes[1]
     ax.axis("off")
     rows = [
-        ("rec_lensless vs secret  (baseline)", f"{mean_psnr_base:.2f} dB"),
-        ("rev_partial  vs secret  (stego)",    f"{mean_psnr_steg:.2f} dB"),
-        ("PSNR gain  (stego - baseline)",      f"{psnr_gain:+.2f} dB"),
+        ("Direct Lensless Reconstruction vs Secret", f"{mean_psnr_base:.2f} dB"),
+        ("PSNR — Partial Reconstruction vs Secret",    f"{mean_psnr_steg:.2f} dB"),
+        ("PSNR Gain  (Partial Recon - Direct Recon)",      f"{psnr_gain:+.2f} dB"),
         ("SSIM baseline",                      f"{mean_ssim_base:.4f}"),
         ("SSIM stego",                         f"{mean_ssim_steg:.4f}"),
-        ("LF preservation  (lensless domain)", f"{lf_pres_lens*100:.1f}%"),
+        ("LF Preservation (Secret Lensless domain)", f"{lf_pres_lens*100:.1f}%"),
         ("LF/HF boundary",                     f"f = {f_split:.2f}  (band {split_band}/{n_bands})"),
     ]
     col = CB_RED if psnr_gain > 0 else CB_BLUE
@@ -876,8 +1060,8 @@ def section3_secret_restoration(secrets, lensless_list, rev_list,
         if i < len(rows) - 1:
             ax.plot([0.02, 0.98], [y - 0.06, y - 0.06],
                     transform=ax.transAxes, color="#EEEEEE", lw=0.8)
-    ax.set_title("Summary (both vs original secret)", fontsize=9)
-    fig.tight_layout(rect=[0,0,1,0.92])
+    ax.set_title("Summary Metrics", fontsize=9, pad=6)
+    fig.tight_layout()
     _save(fig, "3C_scene_quality", subdir)
 def section4_detectability(covers, containers, out_dir):
     """
@@ -975,7 +1159,7 @@ def section4_detectability(covers, containers, out_dir):
 
     # ── Plot 4A: SRM score distributions ──────────────────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.6, _H))
-    fig.suptitle("SRM Blind Steganalysis Score Distribution", fontsize=10)
+    # title set via ax.set_title below
     lo = min(cov_scores.min(), cont_scores.min())
     hi = max(cov_scores.max(), cont_scores.max())
     xs = np.linspace(lo, hi, 300)
@@ -990,17 +1174,64 @@ def section4_detectability(covers, containers, out_dir):
             ax.axvline(scores.mean(), color=col, lw=0.8, ls=":")
     ax.set_xlabel("SRM Residual Score")
     ax.set_ylabel("Density")
-    ax.text(0.97, 0.97,
+    ax.text(0.97, 0.04,
             f"AUC = {roc_auc:.4f}\n(0.5 = ideal)",
-            transform=ax.transAxes, fontsize=9, ha="right", va="top",
+            transform=ax.transAxes, fontsize=9, ha="right", va="bottom",
             bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=CB_BLUE, lw=0.7))
+    ax.set_title("SRM Score Distribution — Cover vs Container", fontsize=9, pad=6)
     ax.legend()
-    fig.tight_layout(rect=[0,0,1,0.92])
+    fig.tight_layout()
     _save(fig, "4A_srm_scores", subdir)
 
-    # ── Plot 4B: ROC curve ─────────────────────────────────────────────────
+    # ── Plot 4B: FFT radial energy — cover vs container ──────────────────
+    print("  Computing FFT radial energy comparison...")
+    def _fft_radial(img_t, n_bins=32):
+        arr  = img_t.cpu().float().numpy()
+        gray = 0.299*arr[0] + 0.587*arr[1] + 0.114*arr[2]
+        H, W = gray.shape
+        F    = np.abs(np.fft.fftshift(np.fft.fft2(gray)))**2
+        cy, cx = H//2, W//2
+        Y, X  = np.ogrid[:H, :W]
+        R = np.sqrt((X-cx)**2 + (Y-cy)**2).astype(int)
+        r_max = min(cy, cx)
+        bins  = np.linspace(0, r_max, n_bins+1, dtype=int)
+        e = np.zeros(n_bins)
+        for i in range(n_bins):
+            m = (R >= bins[i]) & (R < bins[i+1])
+            e[i] = F[m].mean() if m.any() else 0.0
+        return e
+
+    n_fft = 32
+    fft_cov  = np.mean([_fft_radial(c, n_fft) for c in covers],     axis=0)
+    fft_cont = np.mean([_fft_radial(c, n_fft) for c in containers], axis=0)
+    fft_x    = np.arange(n_fft)
+    fft_diff = fft_cont - fft_cov
+
+    fig, axes = plt.subplots(1, 2, figsize=(_W, _H),
+                              gridspec_kw={"wspace": 0.38})
+    ax = axes[0]
+    ax.plot(fft_x, np.log1p(fft_cov),  color=CB_BLUE,   lw=1.6,
+            marker="o", markevery=4, label="Cover")
+    ax.plot(fft_x, np.log1p(fft_cont), color=CB_ORANGE, lw=1.6,
+            ls="--", marker="s", markevery=4, label="Container")
+    ax.set_title("FFT Radial Energy — Cover vs Container", fontsize=9, pad=6)
+    ax.set_xlabel("Radial frequency bin")
+    ax.set_ylabel("log(1 + mean power)")
+    ax.legend(fontsize=8)
+
+    ax = axes[1]
+    bar_cols = [CB_ORANGE if v >= 0 else CB_BLUE for v in fft_diff]
+    ax.bar(fft_x, fft_diff, color=bar_cols, linewidth=0)
+    ax.axhline(0, color=CB_BLACK, lw=0.7, alpha=0.5)
+    ax.set_title("FFT Energy Difference (Container - Cover)", fontsize=9, pad=6)
+    ax.set_xlabel("Radial frequency bin")
+    ax.set_ylabel("Power difference")
+    fig.tight_layout()
+    _save(fig, "4B_fft_comparison", subdir)
+
+    # ── Plot 4C: ROC curve ─────────────────────────────────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.5, _H))
-    fig.suptitle("ROC Curve — Blind SRM Steganalyser", fontsize=10)
+    # title set via ax.set_title below
     ax.plot(fpr, tpr, color=CB_BLUE, lw=1.8, label=f"AUC = {roc_auc:.4f}")
     ax.plot([0,1],[0,1], color=CB_BLACK, lw=0.8, ls="--", alpha=0.5,
             label="Chance (AUC=0.5)")
@@ -1008,13 +1239,14 @@ def section4_detectability(covers, containers, out_dir):
     ax.set_xlabel("False Positive Rate")
     ax.set_ylabel("True Positive Rate")
     ax.set_xlim(0,1); ax.set_ylim(0,1.02)
+    ax.set_title("ROC Curve — Blind SRM Steganalyser", fontsize=9, pad=6)
     ax.legend(loc="lower right")
-    fig.tight_layout(rect=[0,0,1,0.92])
-    _save(fig, "4B_roc_curve", subdir)
+    fig.tight_layout()
+    _save(fig, "4C_roc_curve", subdir)
 
-    # ── Plot 4C: RS embedding rate ─────────────────────────────────────────
+    # ── Plot 4D: RS embedding rate ─────────────────────────────────────────
     fig, ax = plt.subplots(figsize=(_W * 0.6, _H))
-    fig.suptitle("RS Steganalysis — Estimated Embedding Rate", fontsize=10)
+    # title set via ax.set_title below
     lo2 = min(cov_phat.min(), cont_phat.min())
     hi2 = max(cov_phat.max(), cont_phat.max())
     xs2 = np.linspace(max(0, lo2-0.002), hi2+0.002, 300)
@@ -1030,9 +1262,10 @@ def section4_detectability(covers, containers, out_dir):
     ax.axvline(0, color=CB_BLACK, lw=0.6, ls="--", alpha=0.4, label="Ideal (p=0)")
     ax.set_xlabel(r"Estimated embedding rate $\hat{p}$")
     ax.set_ylabel("Density")
+    ax.set_title("RS Steganalysis — Estimated Embedding Rate", fontsize=9, pad=6)
     ax.legend()
-    fig.tight_layout(rect=[0,0,1,0.92])
-    _save(fig, "4C_rs_analysis", subdir)
+    fig.tight_layout()
+    _save(fig, "4D_rs_analysis", subdir)
 
     print(f"\n  Section 4 summary:")
     print(f"    AUC = {roc_auc:.4f}  {'(near 0.5 — undetectable)' if abs(roc_auc-0.5)<0.1 else '(detectable!)'}")
@@ -1060,6 +1293,10 @@ def main():
         secrets, lensless_list, rec_lens_list, opt.out_dir)
     print(f"  Authoritative f_split (PSNR peak) : {f_split:.3f}")
     print(f"  MTF-derived f_split               : {f_split_mtf:.3f}")
+
+    # Section 0 — Frequency basis foundation
+    # Run after section1 so f_split is known from PSNR peak
+    section0_frequency_basis(secrets, covers, f_split, opt.out_dir)
 
     # Section 2 — Cover/Container analysis
     section2_cover_container(
