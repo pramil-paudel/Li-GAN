@@ -83,7 +83,7 @@ class PSFParams:
     numSensorPix: int   = 256
     numMaskPix:   int   = 127
     unitMask:     float = 2.0
-    unitSensor:   float = 30.0
+    unitSensor:   float = 15.0
     d:            float = 40000.0
     std:          float = 0.02
 
