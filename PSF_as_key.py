@@ -43,7 +43,6 @@ import matplotlib.gridspec as gridspec
 import numpy as np
 import torch
 from PIL import Image
-from scipy.signal import max_len_seq
 from torchvision import transforms
 
 # ── optional LPIPS ────────────────────────────────────────────────────────────
@@ -147,14 +146,39 @@ def generate_interp_matrix(depth_list, loc_sensor, loc_mask, unit_mask,
     return interp
 
 
+# ── Global mask cache ────────────────────────────────────────────────────────
+# The physical mask is fixed hardware — it never changes between images.
+# We cache it keyed by (numMaskPix,) so:
+#   - correct key: mask is built once, reused for all 50 images
+#   - wrong-key variant: its own mask is built once on first use, then reused
+# Seed = numMaskPix ensures a different mask for every distinct key value.
+_mask_cache: dict = {}
+
+def _get_mask_pattern() -> np.ndarray:
+    """Return the (numMaskPix, numMaskPix) binary mask for the current globals.
+    Cached per numMaskPix value — computed only once per unique key."""
+    key = int(numMaskPix)
+    if key not in _mask_cache:
+        rng = np.random.default_rng(seed=key)
+        _mask_cache[key] = rng.integers(0, 2, size=(key, key)).astype(np.float64)
+    return _mask_cache[key]
+
+
 def create_mask_for_lensless() -> np.ndarray:
-    """Returns psf: (numSensorPix, numSensorPix) float64"""
+    """
+    Returns psf: (numSensorPix, numSensorPix) float64
+
+    Mask is a true 2D random binary pattern (numMaskPix x numMaskPix),
+    seeded deterministically from numMaskPix — same mask for every image
+    under the same key, different mask for every distinct wrong-key variant.
+    Cached globally so it is computed only once per unique numMaskPix value.
+    """
     locSensor, locMask = make_locations()
-    _z2a = lambda z: (1 - d / z)
+    _z2a      = lambda z: (1 - d / z)
     _depthList = _z2a(np.array([50e4], dtype=np.float64))
-    m = int(np.log2(numMaskPix + 1))
-    mask_vec = max_len_seq(m)[0].reshape(numMaskPix, 1).astype(np.float64)
-    mask_pattern = mask_vec @ mask_vec.T
+
+    mask_pattern = _get_mask_pattern()   # cached — same result every call
+
     interp3 = generate_interp_matrix(
         depth_list=_depthList,
         loc_sensor=locSensor,
@@ -164,7 +188,7 @@ def create_mask_for_lensless() -> np.ndarray:
         num_mask_pix=numMaskPix,
     )
     interp = interp3[:, :, 0]
-    psf = interp @ mask_pattern @ interp.T
+    psf    = interp @ mask_pattern @ interp.T
     return psf.astype(np.float64)
 
 
