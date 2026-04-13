@@ -61,7 +61,7 @@ except ImportError:
 # ══════════════════════════════════════════════════════════════════════════════
 def get_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--image_dir",    default="./test_images",
+    p.add_argument("--image_dir",    default="/home/p522p287/scratch/DATA/STEN_DATA/DIV2K_STEN/test_secret/class_0/",
                    help="Folder of RGB images used as ground-truth scenes")
     p.add_argument("--out_dir",      default="./psf_key_output")
     p.add_argument("--n_sample",     type=int, default=50,
