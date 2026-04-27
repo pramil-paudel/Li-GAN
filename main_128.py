@@ -143,14 +143,23 @@ if __name__ == '__main__':
         secret_inject_gain=0.6,
         no_clamp_train=True
     ).to(device)
-    Rnet = RevealNet128(
-        embed_dim=128,
-        depth=8,
-        num_heads=8,
+    # Rnet = RevealNet128(
+    #     embed_dim=128,
+    #     depth=8,
+    #     num_heads=8,
+    #     window_size=8,
+    #     mlp_ratio=4.0,
+    #     scale_hpf=2.8
+    # ).to(device)
+
+    Rnet = RevealNet128_PhysicsAligned(
+        embed_dim=96,
+        depth=6,
+        num_heads=6,
         window_size=8,
-        mlp_ratio=4.0,
-        scale_hpf=2.8
-    ).to(device)
+        blur_kernel=5,
+        blur_sigma=1.2
+    )
     # (optional) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
