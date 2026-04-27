@@ -1,7 +1,7 @@
 #!/bin/bash
 #!/bin/bash
 #SBATCH -p gpu
-#SBATCH --gres="gpu:v100:1"
+#SBATCH --gres="gpu:a100:1"
 #SBATCH -c 8
 #SBATCH --mem=64G
 #SBATCH --time=48:00:00
