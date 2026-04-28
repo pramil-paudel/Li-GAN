@@ -152,7 +152,7 @@ if __name__ == '__main__':
     #     scale_hpf=2.8
     # ).to(device)
 
-    Rnet = RevealNet128_PhysicsAligned(
+    Rnet = RevealNet128(
         embed_dim=96,
         depth=6,
         num_heads=6,
