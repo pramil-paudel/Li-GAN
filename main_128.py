@@ -157,8 +157,7 @@ if __name__ == '__main__':
         depth=6,
         num_heads=6,
         window_size=8,
-        blur_kernel=5,
-        blur_sigma=1.2
+        mlp_ratio=4.0
     ).to(device)
     # (optional) load pretrained
     if train_gan_only:

@@ -466,18 +466,24 @@ class FixedGaussianBlur(nn.Module):
         return F.conv2d(x, self.kernel.to(x.dtype), padding=self.pad, groups=self.channels)
 
 
+# =====================================================
+#        HNet-Aligned RevealNet128
+#        128 -> 64 subpixel lattice -> 32 Swin tokens
+#        -> 64 recovery lattice -> 128 secret
+# =====================================================
+
 class RevealNet128(nn.Module):
     """
     Input : (B,3,128,128) container
     Output: (B,3,128,128) recovered secret in [-1,1]
 
-    Lensless-aligned design:
-      - RGB input
-      - Low-frequency branch: Gaussian blur
-      - Mid-frequency branch: x - lowpass(x)
-      - No fixed HPF
-      - Full-res Swin-RSTB
-      - Direct recovered secret prediction
+    Design aligned with HNet:
+      - PixelUnshuffle(2): container -> 12 x 64 x 64 lattice
+      - learned residual / subpixel feature extraction
+      - PatchEmbedding(patch_size=2): 64 -> 32 Swin token grid
+      - RSTB modeling in same 32x32 token scale as HNet
+      - recover 12 x 64 x 64 secret lattice
+      - PixelShuffle(2): 12 x 64 x 64 -> 3 x 128 x 128
     """
 
     def __init__(
@@ -488,27 +494,28 @@ class RevealNet128(nn.Module):
         num_heads=6,
         window_size=8,
         mlp_ratio=4.0,
-        blur_kernel=5,
-        blur_sigma=1.2,
+        patch_size=2,
+        mid_channels=96,
     ):
         super().__init__()
 
-        self.lpf = FixedGaussianBlur(
-            channels=3,
-            kernel_size=blur_kernel,
-            sigma=blur_sigma
-        )
+        self.pixel_unshuffle = nn.PixelUnshuffle(2)  # 3x128x128 -> 12x64x64
+        self.pixel_shuffle = nn.PixelShuffle(2)      # 12x64x64 -> 3x128x128
 
-        # RGB(3) + LPF(3) + MID(3) = 9 channels
-        self.fuse_conv = nn.Sequential(
-            nn.Conv2d(9, 24, 3, padding=1),
+        # 12-channel subpixel lattice feature extractor
+        self.lattice_encoder = nn.Sequential(
+            nn.Conv2d(12, mid_channels, 3, padding=1),
             nn.GELU(),
-            nn.Conv2d(24, 24, 3, padding=1),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1),
             nn.GELU()
         )
 
-        self.patch_embed = PatchEmbedFullRes(in_ch=24, embed_dim=embed_dim)
-        self.patch_unembed = PatchUnembedFullRes()
+        # 64x64 -> 32x32 tokens
+        self.patch_embed = PatchEmbedding(
+            in_channels=mid_channels,
+            embed_dim=embed_dim,
+            patch_size=patch_size
+        )
 
         self.rstb = RSTB(
             embed_dim=embed_dim,
@@ -521,18 +528,31 @@ class RevealNet128(nn.Module):
             drop_path=0.0
         )
 
-        self.refine = nn.Sequential(
-            nn.Conv2d(embed_dim, embed_dim, 3, padding=1),
+        self.norm = nn.LayerNorm(embed_dim)
+        self.patch_unembed = PatchUnembedding()
+
+        # 32x32 feature -> 64x64 feature
+        self.up_to_lattice = nn.Sequential(
+            nn.Conv2d(embed_dim, mid_channels * 4, 3, padding=1),
+            nn.PixelShuffle(2),   # 32x32 -> 64x64
             nn.GELU(),
-            nn.Conv2d(embed_dim, embed_dim, 3, padding=1),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1),
             nn.GELU()
         )
 
-        self.head = nn.Conv2d(embed_dim, out_ch, 3, padding=1)
+        # recover 12-channel secret lattice
+        self.write_lattice = nn.Sequential(
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(mid_channels, 12, 3, padding=1)
+        )
 
         self.apply(self._init_weights)
-        nn.init.zeros_(self.head.weight)
-        nn.init.zeros_(self.head.bias)
+
+        # start gently
+        last = self.write_lattice[-1]
+        nn.init.zeros_(last.weight)
+        nn.init.zeros_(last.bias)
 
     @staticmethod
     def _init_weights(m):
@@ -553,18 +573,30 @@ class RevealNet128(nn.Module):
         assert (H, W) == (128, 128) and C == 3, \
             f"Expected (B,3,128,128), got {(B,C,H,W)}"
 
-        x_rgb = x
-        x_low = self.lpf(x)
-        x_mid = x_rgb - x_low
+        # 128 -> 64 subpixel lattice
+        x_u = self.pixel_unshuffle(x)          # B,12,64,64
 
-        feat_in = torch.cat([x_rgb, x_low, x_mid], dim=1)  # B,9,128,128
-        feat_in = self.fuse_conv(feat_in)                  # B,24,128,128
+        # lattice feature extraction
+        feat64 = self.lattice_encoder(x_u)     # B,mid,64,64
 
-        tokens, hw = self.patch_embed(feat_in)
-        tokens, _, _ = self.rstb(tokens, hw[0], hw[1])
+        # 64 -> 32 Swin tokens
+        tokens, Ht, Wt = self.patch_embed(feat64)   # B,1024,C
 
-        feat = self.patch_unembed(tokens, hw)
-        feat = self.refine(feat)
+        # Swin-RSTB
+        tokens, Ht, Wt = self.rstb(tokens, Ht, Wt)
+        tokens = self.norm(tokens)
 
-        pred = torch.tanh(self.head(feat))
+        # tokens -> 32 feature map
+        feat32 = self.patch_unembed(tokens, Ht, Wt)
+
+        # 32 -> 64 recovery lattice
+        feat64_rec = self.up_to_lattice(feat32)
+
+        # recover 12-channel secret lattice
+        secret_u = torch.tanh(self.write_lattice(feat64_rec))  # B,12,64,64
+
+        # 64 lattice -> 128 image
+        pred = self.pixel_shuffle(secret_u)                    # B,3,128,128
+        pred = pred.clamp(-1.0, 1.0)
+
         return pred
