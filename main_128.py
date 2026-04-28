@@ -159,7 +159,7 @@ if __name__ == '__main__':
         window_size=8,
         blur_kernel=5,
         blur_sigma=1.2
-    )
+    ).to(device)
     # (optional) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
