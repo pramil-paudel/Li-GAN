@@ -192,28 +192,7 @@ class FiLM(nn.Module):
         return x * (1 + torch.tanh(self.to_gamma(cond))) + self.to_beta(cond)
 
 
-# =========================
-#    HidingNet  (patched)
-# =========================
 class SwinHidingNet6Ch_Secret128(nn.Module):
-    """
-    Inputs:
-      cover_128  : (B,3,128,128) in [-1,1]
-      secret_128 : (B,3,128,128) in [-1,1]
-    Output:
-      container_128 : (B,3,128,128) in [-1,1]
-
-    KEY CHANGE vs original
-    ----------------------
-    res_scale is now a learned per-channel Parameter (shape [3]) instead of a
-    fixed scalar.  Initialised to [R=0.20, G=0.28, B=0.28] so that the green
-    and blue channels (which carry more chroma information in RGB) get a larger
-    embedding budget than red/luma, giving RevealNet a stronger colour signal
-    without increasing the *overall* container distortion vs the original
-    res_scale=0.25 setting.
-
-    Everything else (architecture, forward logic) is identical to the original.
-    """
     def __init__(
         self,
         mid_channels=96,
@@ -228,68 +207,130 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
         drop_path=0.05,
         use_film=True,
         pad=0,
-        res_scale=0.25,          # kept for API compatibility but no longer used as scalar
+        res_scale=0.25,
         no_clamp_train=True,
-        secret_inject_gain=0.5,
+        secret_inject_gain=0.7,
     ):
         super().__init__()
+
         self.pad = int(pad)
         self.patch_size = int(patch_size)
         self.use_film = bool(use_film)
         self.no_clamp_train = bool(no_clamp_train)
         self.secret_inject_gain = float(secret_inject_gain)
 
-        # ── CHANGE: per-channel learned scale ────────────────────────────────
-        # Initialise so mean ≈ original res_scale (0.25).
-        # R gets less budget (mostly luma), G/B get more (more chroma).
-        # The network will fine-tune these during training.
-        self.res_scale_rgb = nn.Parameter(
-            torch.tensor([0.20, 0.28, 0.28])   # (3,)
+        # Smooth learnable residual scale, max around 0.5
+        init_scale = torch.tensor([0.22, 0.28, 0.28])
+        self.res_scale_logits = nn.Parameter(
+            torch.logit((init_scale / 0.5).clamp(1e-4, 1 - 1e-4))
         )
-        # ─────────────────────────────────────────────────────────────────────
 
+        # Cover encoder
         self.shallow_cover = nn.Sequential(
             nn.ReflectionPad2d(self.pad) if self.pad > 0 else nn.Identity(),
             nn.Conv2d(3, mid_channels, 3, padding=1),
             nn.GELU()
         )
+
+        # Secret conditioning encoder
         self.shallow_secret = nn.Sequential(
             nn.ReflectionPad2d(self.pad) if self.pad > 0 else nn.Identity(),
-            nn.Conv2d(12, mid_channels // 2, 3, padding=1), nn.GELU(),
-            nn.Conv2d(mid_channels // 2, mid_channels, 3, padding=1), nn.GELU(),
+            nn.Conv2d(12, mid_channels // 2, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(mid_channels // 2, mid_channels, 3, padding=1),
+            nn.GELU(),
         )
 
         self.film = FiLM(mid_channels) if self.use_film else None
         self.gate = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1), nn.Conv2d(mid_channels, mid_channels, 1), nn.Sigmoid()
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(mid_channels, mid_channels, 1),
+            nn.Sigmoid()
         ) if not self.use_film else None
 
-        self.patch_embed = PatchEmbedding(mid_channels, mid_channels, patch_size=self.patch_size)
+        # Swin token encoder
+        self.patch_embed = PatchEmbedding(
+            mid_channels,
+            mid_channels,
+            patch_size=self.patch_size
+        )
 
         self.transformer = nn.ModuleList([
-            RSTB(embed_dim=mid_channels, num_layers=inner_layers, win=win,
-                 num_heads=num_heads, mlp_ratio=mlp_ratio, drop=drop,
-                 attn_drop=attn_drop, drop_path=drop_path)
+            RSTB(
+                embed_dim=mid_channels,
+                num_layers=inner_layers,
+                win=win,
+                num_heads=num_heads,
+                mlp_ratio=mlp_ratio,
+                drop=drop,
+                attn_drop=attn_drop,
+                drop_path=drop_path
+            )
             for _ in range(num_groups)
         ])
 
         self.norm = nn.LayerNorm(mid_channels)
         self.patch_unembed = PatchUnembedding()
+
+        # Deep + shallow fusion
         self.fusion = nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1)
 
-        self.secret64_to_mid = nn.Conv2d(12, mid_channels, 3, padding=1)
-        self.fuse64 = nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1)
+        # Secret branch at 64x64
+        self.secret64_to_mid = nn.Sequential(
+            nn.Conv2d(12, mid_channels, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1),
+            nn.GELU()
+        )
+
+        # Learned injection gate
+        self.secret_gate64 = nn.Sequential(
+            nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1),
+            nn.Sigmoid()
+        )
+
+        # Fuse cover/deep feature + gated secret
+        self.fuse64 = nn.Sequential(
+            nn.Conv2d(mid_channels * 2, mid_channels, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1),
+            nn.GELU()
+        )
+
+        # Write residual on 64x64 lattice
         self.write64 = nn.Sequential(
-            nn.Conv2d(mid_channels, mid_channels, 3, padding=1), nn.GELU(),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1),
+            nn.GELU(),
             nn.Conv2d(mid_channels, 12, 3, padding=1)
         )
-        self.ps = nn.PixelShuffle(2)  # (B,12,64,64) -> (B,3,128,128)
+
+        self.ps = nn.PixelShuffle(2)
+
+        # Refinement after PixelShuffle
+        self.res_refine = nn.Sequential(
+            nn.Conv2d(3, 24, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(24, 24, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(24, 3, 3, padding=1),
+            nn.Tanh()
+        )
 
     def forward(self, cover_128, secret_128):
-        secret_u     = F.pixel_unshuffle(secret_128, 2)          # (B,12,64,64)
-        secret_u_128 = F.interpolate(secret_u, size=cover_128.shape[2:],
-                                     mode="bilinear", align_corners=False)
+        # Secret lattice
+        secret_u = F.pixel_unshuffle(secret_128, 2)  # B,12,64,64
 
+        # Secret conditioning at 128
+        secret_u_128 = F.interpolate(
+            secret_u,
+            size=cover_128.shape[2:],
+            mode="bilinear",
+            align_corners=False
+        )
+
+        # Shallow features
         fC = self.shallow_cover(cover_128)
         fS = self.shallow_secret(secret_u_128)
 
@@ -298,31 +339,54 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
         else:
             fused_shallow = fC + self.gate(fS) * fS
 
+        # Swin modeling
         tokens, Ht, Wt = self.patch_embed(fused_shallow)
+
         for grp in self.transformer:
             tokens, Ht, Wt = grp(tokens, Ht, Wt)
-        tokens    = self.norm(tokens)
+
+        tokens = self.norm(tokens)
         deep_feat = self.patch_unembed(tokens, Ht, Wt)
 
         if deep_feat.shape[2:] != fused_shallow.shape[2:]:
-            deep_feat = F.interpolate(deep_feat, size=fused_shallow.shape[2:],
-                                      mode="bilinear", align_corners=False)
+            deep_feat = F.interpolate(
+                deep_feat,
+                size=fused_shallow.shape[2:],
+                mode="bilinear",
+                align_corners=False
+            )
 
-        fused    = self.fusion(torch.cat([fused_shallow, deep_feat], dim=1))  # (B,mid,128,128)
-        fused_64 = F.avg_pool2d(fused, 2)                                     # (B,mid,64,64)
+        # Fuse shallow + deep
+        fused = self.fusion(torch.cat([fused_shallow, deep_feat], dim=1))
 
-        s64      = F.gelu(self.secret64_to_mid(secret_u))
-        fused_64 = self.fuse64(torch.cat([fused_64, self.secret_inject_gain * s64], dim=1))
+        # Move to 64x64 writing lattice
+        fused_64 = F.avg_pool2d(fused, 2)
 
-        residual_u   = torch.tanh(self.write64(fused_64))    # (B,12,64,64)
-        residual_128 = self.ps(residual_u)                   # (B,3,128,128)
+        # Secret representation at 64x64
+        s64 = self.secret64_to_mid(secret_u)
 
-        # ── CHANGE: per-channel scale instead of scalar ───────────────────────
-        # clamp scale to (0, 0.5] so it stays in a sensible range
-        scale = self.res_scale_rgb.clamp(1e-3, 0.5).view(1, 3, 1, 1)
+        # Learned spatial/channel injection gate
+        gate64 = self.secret_gate64(torch.cat([fused_64, s64], dim=1))
+
+        gated_secret = self.secret_inject_gain * gate64 * s64
+
+        # Fuse cover/deep feature with gated secret
+        write_feat = self.fuse64(torch.cat([fused_64, gated_secret], dim=1))
+
+        # Predict residual lattice
+        residual_u = torch.tanh(self.write64(write_feat))
+
+        # 64x64 lattice -> 128x128 residual
+        residual_128 = self.ps(residual_u)
+
+        # Refine visible residual
+        residual_128 = self.res_refine(residual_128)
+
+        # Smooth learnable channel scale
+        scale = 0.5 * torch.sigmoid(self.res_scale_logits).view(1, 3, 1, 1)
         residual_128 = residual_128 * scale
-        # ─────────────────────────────────────────────────────────────────────
 
+        # Container
         out = cover_128 + residual_128
 
         if (not self.training) or (not self.no_clamp_train):
@@ -330,4 +394,5 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
 
         if self.pad > 0:
             out = out[:, :, self.pad:-self.pad, self.pad:-self.pad]
+
         return out

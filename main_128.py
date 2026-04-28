@@ -14,7 +14,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 # from gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
 from new_gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training, VGGPerceptual
-from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
+from stego.HidingNetworkNew128 import SwinHidingNet6Ch_Secret128
 from stego.SwinReveal128 import RevealNet128
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop
@@ -40,7 +40,7 @@ def build_args():
     parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
     parser.add_argument('--hostname', default=socket.gethostname())
     parser.add_argument('--debug', type=bool, default=False)
-    parser.add_argument('--beta', type=float, default=0.10)
+    parser.add_argument('--beta', type=float, default=0.30)
     # GAN
     parser.add_argument('--gan_lr', type=float, default=1e-4)
     parser.add_argument('--gan_lambda_l1', type=float, default=50.0, help='L1 weight for G')
@@ -126,10 +126,37 @@ if __name__ == '__main__':
     # ).to(device)
 
     # Setting Two
+    #Working Setup
+    # Hnet = SwinHidingNet6Ch_Secret128(
+    #     mid_channels=112,
+    #     patch_size=4,
+    #     num_groups=3,
+    #     inner_layers=2,
+    #     win=8,
+    #     num_heads=8,
+    #     mlp_ratio=4.0,
+    #     drop=0.0,
+    #     attn_drop=0.0,
+    #     drop_path=0.02,
+    #     use_film=True,
+    #     pad=0,
+    #     res_scale=0.45,
+    #     secret_inject_gain=0.6,
+    #     no_clamp_train=True
+    # ).to(device)
+    # Rnet = RevealNet128(
+    #     embed_dim=128,
+    #     depth=8,
+    #     num_heads=8,
+    #     window_size=8,
+    #     mlp_ratio=4.0,
+    #     scale_hpf=2.8
+    # ).to(device)
+
     Hnet = SwinHidingNet6Ch_Secret128(
         mid_channels=112,
         patch_size=4,
-        num_groups=3,
+        num_groups=4,
         inner_layers=2,
         win=8,
         num_heads=8,
@@ -139,8 +166,8 @@ if __name__ == '__main__':
         drop_path=0.02,
         use_film=True,
         pad=0,
-        res_scale=0.45,
-        secret_inject_gain=0.6,
+        res_scale=0.25,
+        secret_inject_gain=0.75,
         no_clamp_train=True
     ).to(device)
     Rnet = RevealNet128(
@@ -149,7 +176,7 @@ if __name__ == '__main__':
         num_heads=8,
         window_size=8,
         mlp_ratio=4.0,
-        scale_hpf=2.8
+        scale_hpf=1.0
     ).to(device)
 
     # Rnet = RevealNet128(
