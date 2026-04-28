@@ -168,72 +168,165 @@ def tv_loss(x):
     return ((x[..., 1:, :] - x[..., :-1, :]).abs().mean() +
             (x[..., :, 1:] - x[..., :, :-1]).abs().mean())
 
+def center_pad_to_256(img_128):
+    """
+    img_128: (C,128,128)
+    returns: (C,256,256) with center placement
+    """
+    C, H, W = img_128.shape
+    assert H == 128 and W == 128, f"Expected 128x128, got {H}x{W}"
 
-# ─────────────────────────── visualisation ────────────────────────────────────
+    out = torch.zeros((C, 256, 256), device=img_128.device, dtype=img_128.dtype)
+    s = 64
+    out[:, s:s+128, s:s+128] = img_128
+    return out
 
-def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out, save_path, n=6,
-                  crop_border: int = 0, force_range: str = None):
+
+def pad_batch_to_256(batch):
+    """
+    batch: (B,C,128,128)
+    """
+    return torch.stack([center_pad_to_256(x) for x in batch])
+
+
+# -------------------- Main plotting --------------------
+def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out,
+                  save_path, n=6, crop_border: int = 0, force_range: str = None):
+
     titles = ["Cover", "Container", "Clean Secret Target", "Rnet Partial", "GAN Output"]
-    stacks = [cover, cont, secret_clean, rev_partial, gan_out]
     n = min(n, cover.size(0))
 
-    mets  = compute_metrics(secret_clean[:n], gan_out[:n],
-                            crop_border=crop_border, force_range=force_range)
+    # -------------------- PAD EVERYTHING --------------------
+    secret_256      = pad_batch_to_256(secret_clean.detach())
+    rev_partial_256 = pad_batch_to_256(rev_partial.detach())
+    gan_out_256     = pad_batch_to_256(gan_out.detach())
+
+    stacks = [
+        cover,
+        cont,
+        secret_256,
+        rev_partial_256,
+        gan_out_256
+    ]
+
+    # -------------------- METRICS (FIXED) --------------------
+    mets = compute_metrics(
+        secret_256[:n],
+        gan_out_256[:n],
+        crop_border=crop_border,
+        force_range=force_range
+    )
+
     psnrs = np.array([m["PSNR"] for m in mets], dtype=float)
     ssims = np.array([m["SSIM"] for m in mets], dtype=float)
     rmses = np.array([m["RMSE"] for m in mets], dtype=float)
 
-    # also compute rev_partial baseline
-    partial_mets  = compute_metrics(secret_clean[:n], rev_partial[:n])
+    # baseline (partial)
+    partial_mets = compute_metrics(
+        secret_256[:n],
+        rev_partial_256[:n]
+    )
     partial_psnrs = np.array([m["PSNR"] for m in partial_mets], dtype=float)
 
+    # -------------------- PLOTTING --------------------
     r = len(stacks) + 1
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=110)
+
     fig.patch.set_facecolor("#f8f9fa")
-    if r == 1: axes = np.array([axes])
-    if n == 1: axes = axes.reshape(r, 1)
+
+    if r == 1:
+        axes = np.array([axes])
+    if n == 1:
+        axes = axes.reshape(r, 1)
 
     for i, (row_title, stack) in enumerate(zip(titles, stacks)):
         for j in range(n):
             ax = axes[i, j]
-            ax.axis("off"); ax.set_facecolor("#ffffff")
+            ax.axis("off")
+            ax.set_facecolor("#ffffff")
+
             ax.imshow(_to_grid_img(stack[j]), interpolation="nearest")
+
             if i == 0:
                 ax.set_title(f"#{j + 1}", fontsize=11)
-        axes[i, 0].annotate(row_title, xy=(0, 0.5), xytext=(-42, 0),
-                            xycoords='axes fraction', textcoords='offset points',
-                            ha='right', va='center', fontsize=10, fontweight='bold')
 
+        axes[i, 0].annotate(
+            row_title,
+            xy=(0, 0.5),
+            xytext=(-42, 0),
+            xycoords='axes fraction',
+            textcoords='offset points',
+            ha='right',
+            va='center',
+            fontsize=10,
+            fontweight='bold'
+        )
+
+    # -------------------- METRIC ROW --------------------
     i = r - 1
     for j in range(n):
         ax = axes[i, j]
-        ax.clear(); ax.axis("off"); ax.set_facecolor("#f8f9fa")
+        ax.clear()
+        ax.axis("off")
+        ax.set_facecolor("#f8f9fa")
+
         delta = psnrs[j] - partial_psnrs[j]
-        sign  = "+" if delta >= 0 else ""
+        sign = "+" if delta >= 0 else ""
+
         txt = (
             f"PSNR : {psnrs[j]:.2f} dB ({sign}{delta:.2f})\n"
             f"SSIM : {ssims[j]:.3f}\n"
             f"RMSE : {rmses[j]:.2f}\n"
             f"Base : {partial_psnrs[j]:.2f} dB"
         )
-        ax.text(0.03, 0.95, txt, transform=ax.transAxes,
-                va="top", ha="left", family="monospace", fontsize=9, linespacing=1.15,
-                bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#d9d9d9"))
-    axes[i, 0].annotate("Metrics\n(vs GAN / Base)", xy=(0, 0.5), xytext=(-42, 0),
-                        xycoords='axes fraction', textcoords='offset points',
-                        ha='right', va='center', fontsize=10, fontweight='bold')
 
-    psnr_m, ssim_m, rmse_m = psnrs.mean(), ssims.mean(), rmses.mean()
+        ax.text(
+            0.03, 0.95, txt,
+            transform=ax.transAxes,
+            va="top",
+            ha="left",
+            family="monospace",
+            fontsize=9,
+            linespacing=1.15,
+            bbox=dict(
+                boxstyle="round,pad=0.35",
+                facecolor="#ffffff",
+                edgecolor="#d9d9d9"
+            )
+        )
+
+    axes[i, 0].annotate(
+        "Metrics\n(vs GAN / Base)",
+        xy=(0, 0.5),
+        xytext=(-42, 0),
+        xycoords='axes fraction',
+        textcoords='offset points',
+        ha='right',
+        va='center',
+        fontsize=10,
+        fontweight='bold'
+    )
+
+    # -------------------- SUMMARY --------------------
+    psnr_m = psnrs.mean()
+    ssim_m = ssims.mean()
+    rmse_m = rmses.mean()
     base_m = partial_psnrs.mean()
+
     fig.suptitle(
         f"GAN Grid — PSNR {psnr_m:.2f} dB  SSIM {ssim_m:.3f}  RMSE {rmse_m:.2f}"
         f"  |  Baseline {base_m:.2f} dB",
-        fontsize=13, y=0.995, fontweight="bold"
+        fontsize=13,
+        y=0.995,
+        fontweight="bold"
     )
+
     plt.tight_layout(pad=1.6, h_pad=1.2)
+
     outdir = os.path.dirname(save_path)
     if outdir:
         os.makedirs(outdir, exist_ok=True)
+
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
 
