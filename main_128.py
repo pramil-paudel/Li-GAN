@@ -15,7 +15,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 # from gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
 from new_gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training, VGGPerceptual
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
-from stego.RevealNetTwo import RevealNet128
+from stego.SwinReveal128 import RevealNet128
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop
 )
@@ -143,22 +143,22 @@ if __name__ == '__main__':
         secret_inject_gain=0.6,
         no_clamp_train=True
     ).to(device)
-    # Rnet = RevealNet128(
-    #     embed_dim=128,
-    #     depth=8,
-    #     num_heads=8,
-    #     window_size=8,
-    #     mlp_ratio=4.0,
-    #     scale_hpf=2.8
-    # ).to(device)
-
     Rnet = RevealNet128(
-        embed_dim=96,
-        depth=6,
-        num_heads=6,
+        embed_dim=128,
+        depth=8,
+        num_heads=8,
         window_size=8,
-        mlp_ratio=4.0
+        mlp_ratio=4.0,
+        scale_hpf=2.8
     ).to(device)
+
+    # Rnet = RevealNet128(
+    #     embed_dim=96,
+    #     depth=6,
+    #     num_heads=6,
+    #     window_size=8,
+    #     mlp_ratio=4.0
+    # ).to(device)
     # (optional) load pretrained
     if train_gan_only:
         Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
