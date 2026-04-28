@@ -126,17 +126,27 @@ def load_folders(root, bs, workers, cover_size=128, secret_size=128):
 
 def center_pad_to_256(img_128):
     """
-    img_128: (C,128,128)
-    returns: (C,256,256) with center placement
+    img_128: (C,128,128) in [-1,1] or [0,1]
+    returns: (C,256,256) with pitch-black border
     """
     C, H, W = img_128.shape
-    assert H == 128 and W == 128, f"Expected 128x128, got {H}x{W}"
+    assert H == 128 and W == 128
 
-    out = torch.zeros((C, 256, 256), device=img_128.device, dtype=img_128.dtype)
+    # detect range automatically
+    if img_128.min() < 0:
+        fill_val = -1.0   # black in [-1,1]
+    else:
+        fill_val = 0.0    # black in [0,1]
 
-    start = (256 - 128) // 2  # 64
-    out[:, start:start+128, start:start+128] = img_128
+    out = torch.full(
+        (C, 256, 256),
+        fill_val,
+        device=img_128.device,
+        dtype=img_128.dtype
+    )
 
+    s = 64
+    out[:, s:s+128, s:s+128] = img_128
     return out
 
 # -------------------------- plotting --------------------------
