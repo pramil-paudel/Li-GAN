@@ -124,6 +124,20 @@ def load_folders(root, bs, workers, cover_size=128, secret_size=128):
             val_cover_loader, val_secret_loader,
             test_cover_loader, test_secret_loader)
 
+def center_pad_to_256(img_128):
+    """
+    img_128: (C,128,128)
+    returns: (C,256,256) with center placement
+    """
+    C, H, W = img_128.shape
+    assert H == 128 and W == 128, f"Expected 128x128, got {H}x{W}"
+
+    out = torch.zeros((C, 256, 256), device=img_128.device, dtype=img_128.dtype)
+
+    start = (256 - 128) // 2  # 64
+    out[:, start:start+128, start:start+128] = img_128
+
+    return out
 
 # -------------------------- plotting --------------------------
 def to_grid_img(t, auto_norm=False):
@@ -184,7 +198,7 @@ def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec,
         cover,
         cont.detach(),
         secret_lensless,
-        rec_secret.detach(),
+        torch.stack([center_pad_to_256(x) for x in rec_secret.detach()]),
         partial_rec.detach(),
         diff,
     ]
