@@ -15,7 +15,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 # from gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
 from new_gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training, VGGPerceptual
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
-from stego.SwinReveal128 import RevealNet128
+from stego.SwinRevealNew128 import RevealNet128
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop
 )
