@@ -3,7 +3,7 @@
 #SBATCH -p gpu
 #SBATCH --gres="gpu:titanxp:1"
 #SBATCH -c 8
-#SBATCH --mem=64G
+#SBATCH --mem=32G
 #SBATCH --time=48:00:00
 #SBATCH -J LIGANS_128
 #SBATCH -o slurm-%j.out
