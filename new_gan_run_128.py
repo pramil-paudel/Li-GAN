@@ -485,7 +485,7 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out,
     cover_128   = _to_128(cover.detach())
     cont_128    = _to_128(cont.detach())
     secret_128  = _to_128(secret_clean.detach())
-    partial_128 = pad_batch_to_256(rev_partial.detach())  # already 128
+    partial_128 = rev_partial.detach()    # already 128
     gan_128     = gan_out.detach()        # already 128
 
     stacks = [cover_128, cont_128, secret_128, partial_128, gan_128]
@@ -546,7 +546,6 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out,
     os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
     plt.savefig(save_path, bbox_inches='tight')
     plt.close(fig)
-
 
 def plot_gan_training(history, outdir, fname="gan_training_curves.png",
                       keep_every_epoch=False, epoch=None):
