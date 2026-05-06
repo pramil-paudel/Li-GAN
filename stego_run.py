@@ -202,7 +202,8 @@ def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec,
     auto_norms = [False, False, False, False, False, True]
 
     n = min(n, cover.size(0))
-    diff = cont.detach() - cover  # compute diff before any conversion
+    cont_01 = cont.detach().clamp(-1, 1).add(1).mul(0.5)
+    diff = cont_01 - cover.clamp(0, 1)
 
     stacks = [
         cover,
@@ -352,13 +353,20 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     writer.add_scalar('train/sum_loss_avg', Sm.avg, epoch)
 
 
+def to_01(x):
+    return x.clamp(-1, 1).add(1).mul(0.5)
+
+
 def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, epoch):
     cover_loader, secret_loader = loaders
-    Hnet.eval();
+    Hnet.eval()
     Rnet.eval()
-    if hasattr(Rnet, 'use_center_weight'): Rnet.use_center_weight = True
+
+    if hasattr(Rnet, 'use_center_weight'):
+        Rnet.use_center_weight = True
 
     Hm, Rm = Avg(), Avg()
+
     with torch.no_grad():
         for i, (cb, sb) in enumerate(zip(cover_loader, secret_loader)):
             covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device)
@@ -373,22 +381,45 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
 
             if i == 0:
                 try:
-                    met = compute_metrics(torch.clamp(covers, 0, 1), torch.clamp(container.detach(), 0, 1))
+                    # covers are [0,1]
+                    cover_01 = covers.clamp(0, 1)
+
+                    # container is [-1,1], convert to [0,1]
+                    container_01 = to_01(container.detach())
+
+                    met = compute_metrics(
+                        cover_01,
+                        container_01.clamp(0, 1)
+                    )
                 except Exception:
                     met = None
+
                 save_path = f"{opt.outPics}/{kind}_epoch_{epoch}_b0.png"
+
                 plot_grid_triplet(
-                    cover=covers, cont=container.detach(),
-                    secret_lensless=lensless, rec_secret=rev_secret, partial_rec=rev_partial,
-                    save_path=save_path, metrics=met, n=min(5, covers.size(0))
+                    cover=covers,
+                    cont=container.detach(),
+                    secret_lensless=lensless,
+                    rec_secret=rev_secret,
+                    partial_rec=rev_partial,
+                    save_path=save_path,
+                    metrics=met,
+                    n=min(5, covers.size(0))
                 )
 
     norm_R = Rm.avg / (Rm.avg + 1e-6) * Hm.avg
     total = Hm.avg + opt.beta * norm_R
-    msg = (f"{kind.title()} Epoch {epoch}: H={Hm.avg:.6f} R={Rm.avg:.6f} "
-           f"NormR={norm_R:.6f} Total={total:.6f}")
+
+    msg = (
+        f"{kind.title()} Epoch {epoch}: "
+        f"H={Hm.avg:.6f} R={Rm.avg:.6f} "
+        f"NormR={norm_R:.6f} Total={total:.6f}"
+    )
+
     print_log(msg, logPath, debug=opt.debug)
+
     writer.add_scalar(f'{kind}/H_loss_avg', Hm.avg, epoch)
     writer.add_scalar(f'{kind}/R_loss_avg', Rm.avg, epoch)
     writer.add_scalar(f'{kind}/sum_loss_avg', total, epoch)
+
     return total, Rm.avg
