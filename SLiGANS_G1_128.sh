@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH -c 1
-#SBATCH --mem=16G
+#SBATCH --mem=64G
 #SBATCH -t 00:20:00
 #SBATCH -J test_job
 #SBATCH -o slurm-%j.out
