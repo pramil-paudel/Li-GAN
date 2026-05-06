@@ -176,7 +176,7 @@ if __name__ == '__main__':
         num_heads=8,
         window_size=8,
         mlp_ratio=4.0,
-        scale_hpf=2.8
+        scale_hpf=0.8 #2.8
     ).to(device)
 
     # Rnet = RevealNet128(
