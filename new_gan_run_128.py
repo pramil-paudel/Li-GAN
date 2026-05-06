@@ -475,21 +475,32 @@ def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out,
     titles = ["Cover", "Container", "Clean Secret Target", "Rnet Partial", "GAN Output"]
     n = min(n, cover.size(0))
 
-    secret_256      = pad_batch_to_256(secret_clean.detach())
-    rev_partial_256 = pad_batch_to_256(rev_partial.detach())
-    gan_out_256     = pad_batch_to_256(gan_out.detach())
+    # ── Resize cover/cont to 128 for display if needed ────────────────
+    # Everything displayed at 128×128 — no black borders anywhere
+    def _to_128(t):
+        if t.shape[-1] != 128 or t.shape[-2] != 128:
+            return F.interpolate(t, size=(128, 128), mode="bilinear", align_corners=False)
+        return t
 
-    stacks = [cover, cont, secret_256, rev_partial_256, gan_out_256]
+    cover_128   = _to_128(cover.detach())
+    cont_128    = _to_128(cont.detach())
+    secret_128  = _to_128(secret_clean.detach())
+    partial_128 = pad_batch_to_256(rev_partial.detach())  # already 128
+    gan_128     = gan_out.detach()        # already 128
 
-    mets = compute_metrics(secret_256[:n], gan_out_256[:n],
+    stacks = [cover_128, cont_128, secret_128, partial_128, gan_128]
+
+    # ── Metrics at 128×128 — no padding artifacts ─────────────────────
+    mets = compute_metrics(secret_128[:n], gan_128[:n],
                            crop_border=crop_border, force_range=force_range)
     psnrs = np.array([m["PSNR"] for m in mets], dtype=float)
     ssims = np.array([m["SSIM"] for m in mets], dtype=float)
     rmses = np.array([m["RMSE"] for m in mets], dtype=float)
 
-    partial_mets = compute_metrics(secret_256[:n], rev_partial_256[:n])
+    partial_mets = compute_metrics(secret_128[:n], partial_128[:n])
     partial_psnrs = np.array([m["PSNR"] for m in partial_mets], dtype=float)
 
+    # ── rest unchanged ────────────────────────────────────────────────
     r = len(stacks) + 1
     fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=110)
     fig.patch.set_facecolor("#f8f9fa")
