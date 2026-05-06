@@ -51,37 +51,37 @@ class CombinedLoss(nn.Module):
 
 class CombinedLossNew(nn.Module):
     def __init__(self, factors=(0.9, 0.05, 0.05)):
-        """
-        factors: weights for (MSE, L1, SSIM)
-        Designed for images in [-1, 1]. If you use [0, 1], set data_range=1.0 below.
-        """
         super().__init__()
         self.mse = nn.MSELoss()
         self.l1 = nn.L1Loss()
         self.factors = factors
 
+    def to_m11(self, x):
+        # if input looks like [0,1], convert to [-1,1]
+        if x.min().item() >= -0.05 and x.max().item() <= 1.05:
+            return x.clamp(0, 1).mul(2).sub(1)
+        # otherwise assume already [-1,1]
+        return x.clamp(-1, 1)
+
     def forward(self, input_img, target_img):
-        # --- pixel losses on the raw tensors (no clamp) ---
+        input_img = self.to_m11(input_img)
+        target_img = self.to_m11(target_img)
+
         mse = self.mse(input_img, target_img)
         l1 = self.l1(input_img, target_img)
 
-        # --- SSIM on a clamped copy with correct data_range ---
-        # assume tensors are in [-1,1] -> data_range = 2.0
-        inp = input_img.clamp(-1.0, 1.0)
-        tgt = target_img.clamp(-1.0, 1.0)
-
-        # If your ssim() accepts data_range, pass it; otherwise call as before.
         try:
-            ssim_val = ssim(inp, tgt, data_range=2.0)  # returns ↑ better = closer to 1
+            ssim_val = ssim(input_img, target_img, data_range=2.0)
         except TypeError:
-            ssim_val = ssim(inp, tgt)  # fallback for older signature
+            ssim_val = ssim(input_img, target_img)
+
+        if torch.is_tensor(ssim_val):
+            ssim_val = ssim_val.mean()
 
         ssim_loss = 1.0 - ssim_val
 
-        # --- weighted sum ---
         w_mse, w_l1, w_ssim = self.factors
-        total = w_mse * mse + w_l1 * l1 + w_ssim * ssim_loss
-        return total
+        return w_mse * mse + w_l1 * l1 + w_ssim * ssim_loss
 
 
 class RevealLoss(nn.Module):
@@ -308,28 +308,26 @@ def loss_R_simple_three(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=
     return l_pos + w_neg * l_sep
 
 
-def loss_R_simple_two(rev_secret_m11, lensless01, covers01, w_neg=0.2, margin=0.15):
-    """
-    rev_secret_m11: (B,3,128,128) in [-1,1]
-    lensless01    : (B,3,128,128) in [0,1]
-    covers01      : (B,3,128,128) in [0,1]   (container/cover reference)
-    """
-    # Convert to [-1,1]
-    lensless_m11 = lensless01.mul(2).sub(1)
-    cover_m11 = covers01.mul(2).sub(1)
+def to_m11_auto(x):
+    if x.min().item() >= -0.05 and x.max().item() <= 1.05:
+        # likely [0,1]
+        return x.clamp(0, 1).mul(2).sub(1)
+    else:
+        # already signed
+        return x.clamp(-1, 1)
 
-    # Safety: if anything arrives mismatched, align to rev_secret size
+def loss_R_simple_two(rev_secret_m11, lensless01, ref_img, w_neg=0.2, margin=0.15):
+    lensless_m11 = to_m11_auto(lensless01)
+    ref_m11 = to_m11_auto(ref_img)
+
     H, W = rev_secret_m11.shape[-2:]
     if lensless_m11.shape[-2:] != (H, W):
         lensless_m11 = F.interpolate(lensless_m11, size=(H, W), mode="bicubic", align_corners=False)
-    if cover_m11.shape[-2:] != (H, W):
-        cover_m11 = F.interpolate(cover_m11, size=(H, W), mode="bicubic", align_corners=False)
+    if ref_m11.shape[-2:] != (H, W):
+        ref_m11 = F.interpolate(ref_m11, size=(H, W), mode="bicubic", align_corners=False)
 
-    # main loss: pull rev_secret toward lensless
     l_pos = F.mse_loss(rev_secret_m11, lensless_m11)
-
-    # separation: only when prediction drifts too close to cover
-    mse_to_cover = F.mse_loss(rev_secret_m11, cover_m11)
-    l_sep = F.relu((l_pos - mse_to_cover) + margin)
+    mse_to_ref = F.mse_loss(rev_secret_m11, ref_m11)
+    l_sep = F.relu((l_pos - mse_to_ref) + margin)
 
     return l_pos + w_neg * l_sep

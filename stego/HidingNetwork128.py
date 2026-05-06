@@ -413,12 +413,17 @@ class SwinHidingNet6Ch_Secret128(nn.Module):
         residual_u = torch.tanh(self.write64(fused_64))  # (B,12,64,64)
         residual_128 = self.ps(residual_u) * self.res_scale  # (B,3,128,128)
 
-        out = cover_128 + residual_128
+        # cover_128 is expected in [-1,1]
+        cover_base = cover_128.clamp(-1.0, 1.0)
 
-        # Do NOT clamp during training (clamp only for eval/logging)
+        # signed residual writing
+        out = cover_base + residual_128
+
+        # keep training unclamped, but softly discourage out-of-range values in loss if needed
         if (not self.training) or (not self.no_clamp_train):
             out = out.clamp(-1.0, 1.0)
 
         if self.pad > 0:
             out = out[:, :, self.pad:-self.pad, self.pad:-self.pad]
+
         return out

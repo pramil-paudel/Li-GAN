@@ -271,8 +271,13 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
     # int_cont = embed_lsb_2bits_batch(covers, lensless)
     int_cont = covers
 
+    covers_m11 = covers.clamp(0, 1).mul(2).sub(1)
+    secrets_m11 = lensless.clamp(0, 1).mul(2).sub(1)
+
+    container = Hnet(covers_m11, secrets_m11)
+
     # 4) Generate container
-    container = Hnet(covers, secrets)
+    # container = Hnet(covers, lensless)
 
     # 5) Cover fidelity
     loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
