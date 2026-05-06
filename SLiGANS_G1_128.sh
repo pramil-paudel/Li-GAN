@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH -c 1
 #SBATCH --mem=64G
-#SBATCH -t 00:20:00
+#SBATCH --time=48:00:00
 #SBATCH -J test_job
 #SBATCH -o slurm-%j.out
 

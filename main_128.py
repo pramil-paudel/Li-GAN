@@ -66,7 +66,7 @@ d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.
 
 # -------------------------- main --------------------------
 if __name__ == '__main__':
-    train_gan_only = True
+    train_gan_only = False
     opt = build_args()
     opt.gan_lambda_l1 = 8.0   # restoration regime: enough pressure to remove grid artifacts
 
@@ -166,8 +166,8 @@ if __name__ == '__main__':
         drop_path=0.02,
         use_film=True,
         pad=0,
-        res_scale=0.25,
-        secret_inject_gain=0.75,
+        res_scale=0.30,
+        secret_inject_gain=0.85,
         no_clamp_train=True
     ).to(device)
     Rnet = RevealNet128(
@@ -176,7 +176,7 @@ if __name__ == '__main__':
         num_heads=8,
         window_size=8,
         mlp_ratio=4.0,
-        scale_hpf=1.0
+        scale_hpf=2.8
     ).to(device)
 
     # Rnet = RevealNet128(
