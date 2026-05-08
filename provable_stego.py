@@ -3,6 +3,9 @@ provable_stego_3x4.py
 ======================
 Single 3x4 grid for Provable Steganographic Evaluation.
 
+Includes automatic image-range correction so tanh HNet outputs in [-1,1]
+are converted to [0,1] before cover/container comparison.
+
 This script builds the 12 figures requested for cover-to-container discovery:
 
 A. Cover-to-Container Residual
@@ -22,15 +25,12 @@ It can run in two modes:
   1) Network mode: uses your Hnet/Rnet + forward_h_r to produce containers.
   2) Folder mode: pass --cover_dir and --container_dir to evaluate saved pairs.
 
-Default network mode for SLURM:
-  python provable_stego_3x4.py
-
-The default configuration is embedded below:
-  ckpt_dir   = /home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/checkPoints
-  data_dir   = /scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/
-  out_dir    = ./provable_eval_out
-  n_sample   = 100
-  batch_size = 4
+Example network mode:
+  python provable_stego_3x4.py \
+    --ckpt_dir /home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/checkPoints \
+    --data_dir /scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/ \
+    --out_dir ./provable_eval_out \
+    --n_sample 100
 
 Example folder mode:
   python provable_stego_3x4.py \
@@ -72,43 +72,27 @@ except Exception as e:
     _NET_IMPORT_ERR = str(e)
 
 
-
-# -----------------------------------------------------------------------------
-# Embedded default configuration for direct SLURM execution
-# -----------------------------------------------------------------------------
-# You can now run this script directly with:
-#     python provable_stego_3x4.py
-# CLI arguments are still supported and will override these defaults if provided.
-DEFAULT_CKPT_DIR = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/checkPoints"
-DEFAULT_DATA_DIR = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
-DEFAULT_OUT_DIR = "./provable_eval_out"
-DEFAULT_N_SAMPLE = 100
-DEFAULT_BATCH_SIZE = 4
-
 # -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
 def get_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt_dir", default=DEFAULT_CKPT_DIR)
-    p.add_argument("--data_dir", default=DEFAULT_DATA_DIR)
+    p.add_argument("--ckpt_dir", default="/home/p522p287/scratch/CODE/Li-GAN/training/"
+                                      "g017_Mar_31_2026_01-52-53_AM_test/checkPoints")
+    p.add_argument("--data_dir", default="/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/")
     p.add_argument("--cover_dir", default=None, help="Optional folder of benign cover images.")
     p.add_argument("--container_dir", default=None, help="Optional folder of generated container/stego images.")
-    p.add_argument("--out_dir", default=DEFAULT_OUT_DIR)
-    p.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE)
-    p.add_argument("--n_sample", type=int, default=DEFAULT_N_SAMPLE)
+    p.add_argument("--out_dir", default="./provable_eval_out")
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--n_sample", type=int, default=80)
     p.add_argument("--image_size", type=int, default=128)
     p.add_argument("--block", type=int, default=8, help="Block size for local DCT analysis.")
     p.add_argument("--n_bands", type=int, default=24, help="Number of radial frequency bands.")
     p.add_argument("--max_points", type=int, default=200000, help="Max sampled points for histograms/tests.")
     p.add_argument("--mmd_points", type=int, default=1500, help="Max points for MMD calculation.")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--save_panels", dest="save_panels", action="store_true",
-                   help="Also save each panel separately (default: enabled).")
-    p.add_argument("--no_save_panels", dest="save_panels", action="store_false",
-                   help="Disable saving each panel separately.")
+    p.add_argument("--save_panels", action="store_true", help="Also save each panel separately.")
     p.add_argument("--demo", action="store_true", help="Run a synthetic demo if networks/folders are unavailable.")
-    p.set_defaults(save_panels=True)
     return p.parse_args()
 
 
@@ -130,6 +114,53 @@ def pil_to_tensor(img: Image.Image, size: int) -> torch.Tensor:
     if arr.ndim == 2:
         arr = np.repeat(arr[..., None], 3, axis=2)
     return torch.from_numpy(arr.transpose(2, 0, 1)).float()
+
+def tensor_to_01_auto(x: torch.Tensor, name: str = "tensor") -> torch.Tensor:
+    """Convert a tensor image to [0,1] without destroying negative tanh outputs.
+
+    Why this matters:
+      - PIL/folder images are already [0,1].
+      - Many HNet checkpoints output containers through tanh, i.e. [-1,1].
+      - Direct clamp(0,1) on tanh output crushes all negative pixels to 0,
+        creating a fake histogram spike and invalid steganalysis metrics.
+
+    The conversion is conservative:
+      [0,1]       -> unchanged except final clamp
+      [-1,1]      -> (x + 1) / 2
+      [0,255]     -> x / 255
+      otherwise   -> min-max normalization fallback, with a warning
+    """
+    t = x.detach().float().cpu()
+    safe = torch.nan_to_num(t)
+    mn = float(safe.min())
+    mx = float(safe.max())
+
+    # Already normal image range.
+    if mn >= -1e-4 and mx <= 1.0 + 1e-4:
+        return t.clamp(0.0, 1.0)
+
+    # Common network/tanh range.
+    if mn >= -1.25 and mx <= 1.25 and mn < -0.05:
+        return ((t + 1.0) / 2.0).clamp(0.0, 1.0)
+
+    # Common uint-like tensor range.
+    if mn >= -1e-4 and mx <= 255.0 + 1e-4 and mx > 1.5:
+        return (t / 255.0).clamp(0.0, 1.0)
+
+    # Fallback for unexpected ranges. This is better than clamping, but should
+    # be inspected because it changes contrast scale.
+    denom = mx - mn
+    if denom < 1e-8:
+        print(f"[WARN] {name} has nearly constant value range [{mn:.4f}, {mx:.4f}].")
+        return torch.zeros_like(t)
+    print(f"[WARN] {name} has unexpected range [{mn:.4f}, {mx:.4f}]; using min-max normalization.")
+    return ((t - mn) / denom).clamp(0.0, 1.0)
+
+
+def tensor_range_str(x: torch.Tensor) -> str:
+    t = x.detach().float()
+    return f"min={float(t.min()):+.4f}, max={float(t.max()):+.4f}, mean={float(t.mean()):+.4f}"
+
 
 def make_tfm(size: int):
     return lambda img: pil_to_tensor(img, size)
@@ -231,11 +262,17 @@ def collect_from_network(args) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         result = forward_h_r(Hnet, Rnet, cov_b, sec_b, device, stage_train=False)
         cont_b = result[0]
 
+        if collected == 0:
+            print(f"[range/raw] cover batch     : {tensor_range_str(cov_b)}")
+            print(f"[range/raw] container batch : {tensor_range_str(cont_b)}")
+            if float(cont_b.min()) < -0.05:
+                print("[range/fix] Container appears to be tanh output [-1,1]; converting with (x+1)/2 before evaluation.")
+
         for i in range(cov_b.size(0)):
             if collected >= args.n_sample:
                 break
-            covers.append(cov_b[i].detach().cpu().float().clamp(0, 1))
-            containers.append(cont_b[i].detach().cpu().float().clamp(0, 1))
+            covers.append(tensor_to_01_auto(cov_b[i], name="cover"))
+            containers.append(tensor_to_01_auto(cont_b[i], name="container"))
             collected += 1
 
         print(f"  collected {collected}/{args.n_sample}", end="\r")
@@ -256,8 +293,8 @@ def collect_from_folders(args) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         for i in range(c.size(0)):
             if collected >= args.n_sample:
                 break
-            covers.append(c[i].float().clamp(0, 1))
-            containers.append(y[i].float().clamp(0, 1))
+            covers.append(tensor_to_01_auto(c[i], name="folder_cover"))
+            containers.append(tensor_to_01_auto(y[i], name="folder_container"))
             collected += 1
         if collected >= args.n_sample:
             break
@@ -653,24 +690,8 @@ def make_3x4_figure(metrics: Dict, data: Dict, out_dir: str, save_panels: bool =
         "pdf.fonttype": 42,
     })
 
-    panel_file_stems = [
-        "cover_container_residual",
-        "pixel_distribution_similarity",
-        "high_pass_residual_analysis",
-        "block_dct_coefficient_shift",
-        "fft_magnitude_difference",
-        "fft_phase_difference",
-        "frequency_band_energy_ratio",
-        "statistical_divergence",
-        "kolmogorov_smirnov_test",
-        "maximum_mean_discrepancy",
-        "cover_container_correlation",
-        "embedding_footprint_map",
-    ]
-
     fig, axes = plt.subplots(3, 4, figsize=(15.5, 10.6), constrained_layout=True)
     ax = axes.ravel()
-    panel_extra_axes = {}
 
     # A. Cover-to-container residual.
     im0 = ax[0].imshow(data["mean_residual_map"], cmap="magma")
@@ -680,8 +701,7 @@ def make_3x4_figure(metrics: Dict, data: Dict, out_dir: str, save_panels: bool =
                f"MAE={metrics['cover_container_mae']:.4f}\nPSNR={metrics['cover_container_psnr_db']:.2f} dB",
                transform=ax[0].transAxes, va="top", ha="left",
                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.9))
-    cb0 = fig.colorbar(im0, ax=ax[0], fraction=0.046, pad=0.02)
-    panel_extra_axes[0] = [cb0.ax]
+    fig.colorbar(im0, ax=ax[0], fraction=0.046, pad=0.02)
     add_panel_letter(ax[0], "A")
 
     # B. Pixel distribution similarity.
@@ -706,8 +726,7 @@ def make_3x4_figure(metrics: Dict, data: Dict, out_dir: str, save_panels: bool =
                f"mean |ΔHP|={metrics['mean_highpass_abs_delta']:.4f}\nJS={metrics['highpass']['js']:.2e}",
                transform=ax[2].transAxes, va="top", ha="left",
                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.9))
-    cb2 = fig.colorbar(im2, ax=ax[2], fraction=0.046, pad=0.02)
-    panel_extra_axes[2] = [cb2.ax]
+    fig.colorbar(im2, ax=ax[2], fraction=0.046, pad=0.02)
     add_panel_letter(ax[2], "C")
 
     # D. Block-DCT coefficient shift.
@@ -720,8 +739,7 @@ def make_3x4_figure(metrics: Dict, data: Dict, out_dir: str, save_panels: bool =
                f"mean={metrics['mean_dct_coeff_abs_shift']:.3e}",
                transform=ax[3].transAxes, va="top", ha="left",
                bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.9))
-    cb3 = fig.colorbar(im3, ax=ax[3], fraction=0.046, pad=0.02)
-    panel_extra_axes[3] = [cb3.ax]
+    fig.colorbar(im3, ax=ax[3], fraction=0.046, pad=0.02)
     add_panel_letter(ax[3], "D")
 
     # E. FFT magnitude difference.
@@ -783,6 +801,7 @@ def make_3x4_figure(metrics: Dict, data: Dict, out_dir: str, save_panels: bool =
     ax[8].set_xticks(x); ax[8].set_xticklabels(spaces, rotation=20, ha="right")
     ax[8].set_title("Kolmogorov--Smirnov Test")
     ax[8].set_ylabel(r"$-\log_{10}(p)$")
+    # p=0.05 threshold.
     ax[8].axhline(-math.log10(0.05), linestyle="--", linewidth=1.0)
     for i, d in enumerate(ks_D):
         ax[8].text(i, neg_log_p[i] + max(neg_log_p) * 0.03 if max(neg_log_p) > 0 else 0.05,
@@ -826,30 +845,11 @@ def make_3x4_figure(metrics: Dict, data: Dict, out_dir: str, save_panels: bool =
                 f"mean={metrics['footprint_mean']:.3f}\np95={metrics['footprint_p95']:.3f}",
                 transform=ax[11].transAxes, va="top", ha="left",
                 bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.9))
-    cb11 = fig.colorbar(im11, ax=ax[11], fraction=0.046, pad=0.02)
-    panel_extra_axes[11] = [cb11.ax]
+    fig.colorbar(im11, ax=ax[11], fraction=0.046, pad=0.02)
     add_panel_letter(ax[11], "L")
 
     fig.suptitle("Provable Steganographic Evaluation: Cover-to-Container Distribution Discovery",
                  fontsize=15, fontweight="bold")
-
-    if save_panels:
-        panels_dir = os.path.join(out_dir, "panels")
-        os.makedirs(panels_dir, exist_ok=True)
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-        for i, axis in enumerate(ax):
-            bboxes = [axis.get_tightbbox(renderer)]
-            for extra_ax in panel_extra_axes.get(i, []):
-                bboxes.append(extra_ax.get_tightbbox(renderer))
-            bbox = matplotlib.transforms.Bbox.union(bboxes).expanded(1.04, 1.10)
-            bbox_inches = bbox.transformed(fig.dpi_scale_trans.inverted())
-            stem = f"{i+1:02d}_{panel_file_stems[i]}"
-            panel_png = os.path.join(panels_dir, stem + ".png")
-            panel_pdf = os.path.join(panels_dir, stem + ".pdf")
-            fig.savefig(panel_png, dpi=350, bbox_inches=bbox_inches, facecolor="white")
-            fig.savefig(panel_pdf, bbox_inches=bbox_inches, facecolor="white")
-        print(f"[OK] Saved individual panels to: {panels_dir}")
 
     png = os.path.join(out_dir, "provable_stego_3x4_grid.png")
     pdf = os.path.join(out_dir, "provable_stego_3x4_grid.pdf")
@@ -864,13 +864,6 @@ def make_3x4_figure(metrics: Dict, data: Dict, out_dir: str, save_panels: bool =
 
 def main():
     args = get_args()
-    print("[config] Running Provable Stego 3x4 with:")
-    print(f"  ckpt_dir   : {args.ckpt_dir}")
-    print(f"  data_dir   : {args.data_dir}")
-    print(f"  out_dir    : {args.out_dir}")
-    print(f"  n_sample   : {args.n_sample}")
-    print(f"  batch_size : {args.batch_size}")
-    print(f"  device     : {args.device}")
     out_dir = os.path.join(args.out_dir, "provable_stego_3x4")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -885,11 +878,17 @@ def main():
     C_np = stack_np(covers)
     Y_np = stack_np(containers)
     quick_psnr = psnr_np(C_np, Y_np)
+    zero_frac_c = float(np.mean(C_np <= 1e-6))
+    zero_frac_y = float(np.mean(Y_np <= 1e-6))
+    one_frac_y = float(np.mean(Y_np >= 1.0 - 1e-6))
     print(f"[verify] Cover/Container PSNR = {quick_psnr:.2f} dB")
+    print(f"[verify] zero fraction cover/container = {zero_frac_c:.4f} / {zero_frac_y:.4f}; container one fraction = {one_frac_y:.4f}")
     if quick_psnr > 55:
         print("[WARN] Cover and container are extremely close. Check if Hnet embedding was applied.")
     if quick_psnr < 18:
-        print("[WARN] Container differs strongly from cover. Check image range or checkpoint.")
+        print("[WARN] Container differs strongly from cover. If raw container was [-1,1], this script now converts it with (x+1)/2; otherwise check checkpoint/output range.")
+    if zero_frac_y > max(0.10, zero_frac_c * 5.0):
+        print("[WARN] Container still has a large zero spike after range conversion. Inspect Hnet output or saved container images.")
 
     metrics, data = compute_all_metrics(covers, containers, args)
     png, pdf = make_3x4_figure(metrics, data, out_dir, save_panels=args.save_panels)
