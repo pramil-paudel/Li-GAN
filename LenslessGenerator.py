@@ -51,9 +51,9 @@ from torchvision.transforms import InterpolationMode
 # Use the same converter that worked for you.
 # Adjust the import name if your actual filename is lowercase.
 try:
-    import lensless.LenslessConverterThree as lenslessConverter
+    import lensless.lenslessThree as lenslessConverter
 except ImportError:
-    import lensless.lenslessConverterThree as lenslessConverter
+    import lensless.lenslessThree as lenslessConverter
 
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
