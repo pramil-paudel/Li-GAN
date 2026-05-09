@@ -7,74 +7,263 @@ import matplotlib
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Sampler, Subset
+from torch.utils.data import DataLoader, Sampler, Subset
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from stego.Stego_Utlis import compute_metrics
-from stego.custom_loss import CombinedLossNew, loss_R_simple_two
-import lensless.lenslessConverterTwo as lenslessConverter
 from torchvision import datasets
 from torchvision import transforms as tvT
 from torchvision.transforms import InterpolationMode
-from torch.utils.data import DataLoader
-# -------------------------- small utils --------------------------
-secret_scene_processing_size = (128, 128)
 
+import lensless.lenslessConverterTwo as lenslessConverter
+from stego.Stego_Utlis import compute_metrics
+from stego.custom_loss import CombinedLossNew, loss_R_simple_two
+
+# Try importing LPIPS (install: pip install lpips)
+try:
+    import lpips
+    LPIPS_AVAILABLE = True
+except ImportError:
+    LPIPS_AVAILABLE = False
+
+SECRET_SIZE = (128, 128)
+
+
+# ──────────────────────────────────────────────────────────
+#  Utilities
+# ──────────────────────────────────────────────────────────
 class Avg:
-    def __init__(self): self.reset()
+    """Running average tracker."""
+    def __init__(self):
+        self.sum = 0.0
+        self.cnt = 0
 
-    def reset(self): self.sum = 0.0; self.cnt = 0
+    def reset(self):
+        self.sum = 0.0
+        self.cnt = 0
 
     @property
-    def avg(self): return self.sum / max(self.cnt, 1)
+    def avg(self):
+        return self.sum / max(self.cnt, 1)
 
-    def update(self, v, n=1): self.sum += float(v) * n; self.cnt += n
+    def update(self, v, n=1):
+        self.sum += float(v) * n
+        self.cnt += n
+
+
+class StegoHistory:
+    """Accumulates per-epoch metrics for train and val, and plots curves."""
+
+    def __init__(self):
+        self.train = {
+            "loss_H": [], "loss_R": [], "loss_total": [],
+        }
+        self.val = {
+            "loss_H": [], "loss_R": [], "loss_total": [],
+            "psnr_cover": [], "psnr_secret": [], "lpips_cover": [],
+        }
+
+    def append_train(self, loss_H, loss_R, loss_total):
+        self.train["loss_H"].append(loss_H)
+        self.train["loss_R"].append(loss_R)
+        self.train["loss_total"].append(loss_total)
+
+    def append_val(self, loss_H, loss_R, loss_total,
+                   psnr_cover, psnr_secret, lpips_cover):
+        self.val["loss_H"].append(loss_H)
+        self.val["loss_R"].append(loss_R)
+        self.val["loss_total"].append(loss_total)
+        self.val["psnr_cover"].append(psnr_cover)
+        self.val["psnr_secret"].append(psnr_secret)
+        self.val["lpips_cover"].append(lpips_cover)
+
+
+def plot_stego_training(history, save_dir):
+    """
+    Plot 4-panel training curves and save to save_dir/stego_curves.png.
+
+    Panels:
+      1) Loss H  (train + val)
+      2) Loss R  (train + val)
+      3) PSNR    (val cover + val secret)
+      4) LPIPS   (val cover)
+
+    Returns the saved path.
+    """
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10), dpi=120)
+    fig.suptitle("Stego Training Curves", fontsize=15, fontweight="bold", y=0.98)
+
+    epochs_t = range(1, len(history.train["loss_H"]) + 1)
+    epochs_v = range(1, len(history.val["loss_H"]) + 1)
+
+    # ── Panel 1: Loss H ──
+    ax = axes[0, 0]
+    ax.plot(epochs_t, history.train["loss_H"], label="Train", color="#2196F3", linewidth=1.5)
+    ax.plot(epochs_v, history.val["loss_H"], label="Val", color="#F44336", linewidth=1.5)
+    ax.set_title("Cover Loss (H)")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Loss")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    # ── Panel 2: Loss R ──
+    ax = axes[0, 1]
+    ax.plot(epochs_t, history.train["loss_R"], label="Train", color="#2196F3", linewidth=1.5)
+    ax.plot(epochs_v, history.val["loss_R"], label="Val", color="#F44336", linewidth=1.5)
+    ax.set_title("Secret Loss (R)")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Loss")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    # ── Panel 3: PSNR ──
+    ax = axes[1, 0]
+    ax.plot(epochs_v, history.val["psnr_cover"], label="Cover PSNR", color="#4CAF50", linewidth=1.5)
+    ax.plot(epochs_v, history.val["psnr_secret"], label="Secret PSNR", color="#FF9800", linewidth=1.5)
+    ax.set_title("PSNR (dB)")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("PSNR")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
+    # ── Panel 4: LPIPS ──
+    ax = axes[1, 1]
+    lpips_vals = history.val["lpips_cover"]
+    if any(v > 0 for v in lpips_vals):
+        ax.plot(epochs_v, lpips_vals, label="Cover LPIPS", color="#9C27B0", linewidth=1.5)
+        ax.set_title("LPIPS (lower = better)")
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel("LPIPS")
+        ax.legend()
+        ax.grid(True, alpha=0.3)
+    else:
+        ax.text(0.5, 0.5, "LPIPS not available\npip install lpips",
+                ha="center", va="center", fontsize=12, color="#999",
+                transform=ax.transAxes)
+        ax.set_title("LPIPS")
+        ax.grid(True, alpha=0.3)
+
+    # Add latest values as annotation
+    if len(epochs_v) > 0:
+        latest = (
+            f"Latest Val  →  "
+            f"PSNR(cov): {history.val['psnr_cover'][-1]:.2f} dB  |  "
+            f"PSNR(sec): {history.val['psnr_secret'][-1]:.2f} dB  |  "
+            f"LPIPS: {history.val['lpips_cover'][-1]:.4f}"
+        )
+        fig.text(0.5, 0.01, latest, ha="center", fontsize=10, color="#555",
+                 style="italic")
+
+    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+    save_path = os.path.join(save_dir, "stego_curves.png")
+    make_dirs(save_dir)
+    plt.savefig(save_path, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
 
 
 def make_dirs(*paths):
-    for p in paths: os.makedirs(p, exist_ok=True)
+    for p in paths:
+        os.makedirs(p, exist_ok=True)
 
 
 def print_log(msg, path=None, console=True, debug=False):
-    if console: print(msg)
-    if debug or not path: return
+    if console:
+        print(msg)
+    if debug or not path:
+        return
     make_dirs(os.path.dirname(path))
-    with open(path, 'a+', encoding='utf-8') as f:
-        f.write(msg + '\n')
+    with open(path, "a+", encoding="utf-8") as f:
+        f.write(msg + "\n")
 
 
-# -------------------------- data --------------------------
+def to_01(x):
+    """Convert [-1,1] tensor to [0,1]."""
+    return x.clamp(-1, 1).add(1).mul(0.5)
+
+
+def _resize(x, size=(64, 64)):
+    """Anti-aliased bicubic resize."""
+    try:
+        return F.interpolate(x, size=size, mode="bicubic", align_corners=False, antialias=True)
+    except TypeError:
+        return F.interpolate(x, size=size, mode="bicubic", align_corners=False)
+
+
+def center_pad_to_256(img_128):
+    """Pad a (C,128,128) tensor to (C,256,256) with black border."""
+    C, H, W = img_128.shape
+    assert H == 128 and W == 128
+    fill = -1.0 if img_128.min() < 0 else 0.0
+    out = torch.full((C, 256, 256), fill, device=img_128.device, dtype=img_128.dtype)
+    out[:, 64:192, 64:192] = img_128
+    return out
+
+
+# ──────────────────────────────────────────────────────────
+#  Metrics
+# ──────────────────────────────────────────────────────────
+_lpips_net = None
+
+
+def get_lpips_fn(device):
+    """Lazy-load LPIPS network (singleton)."""
+    global _lpips_net
+    if not LPIPS_AVAILABLE:
+        return None
+    if _lpips_net is None:
+        _lpips_net = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
+    return _lpips_net
+
+
+def batch_psnr(pred, target):
+    """Compute per-image PSNR (both inputs in [0,1]), return mean."""
+    mse = (pred - target).pow(2).flatten(1).mean(1)
+    psnr = -10.0 * torch.log10(mse + 1e-10)
+    return psnr.mean().item()
+
+
+def batch_lpips(pred, target, device):
+    """Compute mean LPIPS over batch (inputs in [0,1], converted to [-1,1] internally)."""
+    fn = get_lpips_fn(device)
+    if fn is None:
+        return 0.0
+    # LPIPS expects [-1,1]
+    pred_m11 = pred.clamp(0, 1).mul(2).sub(1)
+    target_m11 = target.clamp(0, 1).mul(2).sub(1)
+    with torch.no_grad():
+        score = fn(pred_m11, target_m11)
+    return score.mean().item()
+
+
+# ──────────────────────────────────────────────────────────
+#  Data Loading
+# ──────────────────────────────────────────────────────────
 class SharedIndexSampler(Sampler):
+    """Sampler that can be seeded per-epoch for aligned cover/secret pairing."""
     def __init__(self, length, shuffle):
         self.length = length
         self.shuffle = shuffle
         self.generator = torch.Generator()
 
-    def set_epoch(self, epoch): self.generator.manual_seed(epoch)
+    def set_epoch(self, epoch):
+        self.generator.manual_seed(epoch)
 
     def __iter__(self):
         if self.shuffle:
             return iter(torch.randperm(self.length, generator=self.generator).tolist())
         return iter(range(self.length))
 
-    def __len__(self): return self.length
+    def __len__(self):
+        return self.length
 
 
 def _paired_subsets(ds1, ds2):
     n = min(len(ds1), len(ds2))
-    idx = list(range(n))
-    return Subset(ds1, idx), Subset(ds2, idx), n
+    return Subset(ds1, list(range(n))), Subset(ds2, list(range(n))), n
 
 
-def tfms_cover(train=True, img_size=128):
-    return tvT.Compose([
-        tvT.Resize((img_size, img_size), interpolation=InterpolationMode.BICUBIC),
-        tvT.ToTensor(),
-    ])
-
-
-def tfms_secret(train=True, img_size=64):
+def _make_transform(img_size, train=True):
     return tvT.Compose([
         tvT.Resize((img_size, img_size), interpolation=InterpolationMode.BICUBIC),
         tvT.ToTensor(),
@@ -82,83 +271,41 @@ def tfms_secret(train=True, img_size=64):
 
 
 def load_folders(root, bs, workers, cover_size=128, secret_size=128):
-    # separate per-stream transforms
-    def folder_cov(p, train):
-        return datasets.ImageFolder(p, transform=tfms_cover(train=train, img_size=cover_size))
+    """Load train/val/test cover+secret pairs from folder structure."""
 
-    def folder_sec(p, train):
-        return datasets.ImageFolder(p, transform=tfms_secret(train=train, img_size=secret_size))
+    def folder(path, size, train):
+        return datasets.ImageFolder(path, transform=_make_transform(size, train))
 
-    def mkdl(ds, sampler, drop_last):
+    def make_loader(ds, sampler, drop_last):
         return DataLoader(
             ds, batch_size=bs, num_workers=workers, pin_memory=True,
             shuffle=False, sampler=sampler, drop_last=drop_last,
-            persistent_workers=(workers > 0)
+            persistent_workers=(workers > 0),
         )
 
-    # --- train ---
-    train_cov_ds = folder_cov(os.path.join(root, 'train_cover'), train=True)
-    train_sec_ds = folder_sec(os.path.join(root, 'train_secret'), train=True)
-    train_cov_ds, train_sec_ds, train_len = _paired_subsets(train_cov_ds, train_sec_ds)
-    train_sampler = SharedIndexSampler(train_len, shuffle=True)
-    train_cover_loader = mkdl(train_cov_ds, train_sampler, drop_last=True)
-    train_secret_loader = mkdl(train_sec_ds, train_sampler, drop_last=True)
+    loaders = []
+    splits = [
+        ("train_cover", "train_secret", True, True),
+        ("validation_cover", "validation_secret", False, False),
+        ("test_cover", "test_secret", False, False),
+    ]
 
-    # --- val ---
-    val_cov_ds = folder_cov(os.path.join(root, 'validation_cover'), train=False)
-    val_sec_ds = folder_sec(os.path.join(root, 'validation_secret'), train=False)
-    val_cov_ds, val_sec_ds, val_len = _paired_subsets(val_cov_ds, val_sec_ds)
-    val_sampler = SharedIndexSampler(val_len, shuffle=False)
-    val_cover_loader = mkdl(val_cov_ds, val_sampler, drop_last=False)
-    val_secret_loader = mkdl(val_sec_ds, val_sampler, drop_last=False)
+    for cov_name, sec_name, is_train, drop_last in splits:
+        cov_ds = folder(os.path.join(root, cov_name), cover_size, is_train)
+        sec_ds = folder(os.path.join(root, sec_name), secret_size, is_train)
+        cov_ds, sec_ds, n = _paired_subsets(cov_ds, sec_ds)
+        sampler = SharedIndexSampler(n, shuffle=is_train)
+        loaders.append(make_loader(cov_ds, sampler, drop_last))
+        loaders.append(make_loader(sec_ds, sampler, drop_last))
 
-    # --- test ---
-    test_cov_ds = folder_cov(os.path.join(root, 'test_cover'), train=False)
-    test_sec_ds = folder_sec(os.path.join(root, 'test_secret'), train=False)
-    test_cov_ds, test_sec_ds, test_len = _paired_subsets(test_cov_ds, test_sec_ds)
-    test_sampler = SharedIndexSampler(test_len, shuffle=False)
-    test_cover_loader = mkdl(test_cov_ds, test_sampler, drop_last=False)
-    test_secret_loader = mkdl(test_sec_ds, test_sampler, drop_last=False)
+    return tuple(loaders)  # (train_cov, train_sec, val_cov, val_sec, test_cov, test_sec)
 
-    return (train_cover_loader, train_secret_loader,
-            val_cover_loader, val_secret_loader,
-            test_cover_loader, test_secret_loader)
 
-def center_pad_to_256(img_128):
-    """
-    img_128: (C,128,128) in [-1,1] or [0,1]
-    returns: (C,256,256) with pitch-black border
-    """
-    C, H, W = img_128.shape
-    assert H == 128 and W == 128
-
-    # detect range automatically
-    if img_128.min() < 0:
-        fill_val = -1.0   # black in [-1,1]
-    else:
-        fill_val = 0.0    # black in [0,1]
-
-    out = torch.full(
-        (C, 256, 256),
-        fill_val,
-        device=img_128.device,
-        dtype=img_128.dtype
-    )
-
-    s = 64
-    out[:, s:s+128, s:s+128] = img_128
-    return out
-
-# -------------------------- plotting --------------------------
+# ──────────────────────────────────────────────────────────
+#  Plotting
+# ──────────────────────────────────────────────────────────
 def to_grid_img(t, auto_norm=False):
-    """
-    Convert tensor to displayable HWC numpy array in [0,1].
-
-    Handles:
-      - [-1,1] tensors  -> shift to [0,1]
-      - [0,1]  tensors  -> use as-is
-      - auto_norm=True  -> min/max stretch (only for diff maps)
-    """
+    """Convert tensor to displayable HWC numpy [0,1]."""
     t = t.detach().cpu()
     if t.ndim == 4 and t.size(1) in (1, 3):
         t = t[0]
@@ -167,12 +314,9 @@ def to_grid_img(t, auto_norm=False):
     a = t.numpy().astype(np.float32)
 
     if auto_norm:
-        # stretch to [0,1] — only use for diff maps
         a = (a - a.min()) / (a.max() - a.min() + 1e-8)
     elif a.min() < -0.05:
-        # [-1,1] range — shift to [0,1]
         a = a * 0.5 + 0.5
-    # else already [0,1], use as-is
 
     return np.clip(a, 0, 1)
 
@@ -180,29 +324,17 @@ def to_grid_img(t, auto_norm=False):
 def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec,
                       save_path, metrics=None, n=6):
     """
-    Rows:
-      Cover                : [0,1]   direct display
-      Container            : [-1,1]  shift to [0,1]
-      Secret               : [0,1]   direct display  (raw lensless target)
-      Recovered Secret     : [-1,1]  shift to [0,1]  (Rnet tanh output)
-      Partial Recon        : [0,1]   direct display
-      Diff(Cont-Cov)       : small values, auto-norm to show residual
+    6-row grid:
+      Cover, Container, Secret, Recovered Secret, Partial Recon, Diff(Cont-Cov)
     """
     titles = [
-        "Cover",
-        "Container",
-        "Secret",
-        "Recovered Secret",
-        "Partial Reconstruction",
-        "Diff(Cont-Cov)"
+        "Cover", "Container", "Secret",
+        "Recovered Secret", "Partial Reconstruction", "Diff(Cont-Cov)",
     ]
-
-    # auto_norm flags per row
-    # True = stretch min/max (diff map), False = range-aware display
     auto_norms = [False, False, False, False, False, True]
 
     n = min(n, cover.size(0))
-    cont_01 = cont.detach().clamp(-1, 1).add(1).mul(0.5)
+    cont_01 = to_01(cont.detach())
     diff = cont_01 - cover.clamp(0, 1)
 
     stacks = [
@@ -214,112 +346,104 @@ def plot_grid_triplet(cover, cont, secret_lensless, rec_secret, partial_rec,
         diff,
     ]
 
-    r = len(stacks)
-    fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=100)
+    rows = len(stacks)
+    fig, axes = plt.subplots(rows, n, figsize=(4 * n, 3 * rows), dpi=100)
 
-    for i in range(r):
+    for i in range(rows):
         for j in range(n):
             axes[i, j].axis("off")
-            img = to_grid_img(stacks[i][j], auto_norm=auto_norms[i])
-            axes[i, j].imshow(img)
+            axes[i, j].imshow(to_grid_img(stacks[i][j], auto_norm=auto_norms[i]))
             if i == 0:
                 axes[i, j].set_title(f"#{j + 1}", fontsize=11)
-
         axes[i, 0].annotate(
-            titles[i],
-            xy=(0, 0.5), xytext=(-35, 0),
-            xycoords='axes fraction', textcoords='offset points',
-            ha='right', va='center', fontsize=10, fontweight='bold'
+            titles[i], xy=(0, 0.5), xytext=(-35, 0),
+            xycoords="axes fraction", textcoords="offset points",
+            ha="right", va="center", fontsize=10, fontweight="bold",
         )
 
     if metrics:
         for j in range(min(n, len(metrics))):
-            psnr = float(metrics[j]["PSNR"])
-            ssim = float(metrics[j]["SSIM"])
-            rmse = float(metrics[j]["RMSE"])
             axes[-1, j].text(
                 0.5, -0.25,
-                f"PSNR {psnr:.2f}\nSSIM {ssim:.3f}\nRMSE {rmse:.5f}",
-                ha='center', va='top', fontsize=9,
-                transform=axes[-1, j].transAxes
+                f"PSNR {float(metrics[j]['PSNR']):.2f}\n"
+                f"SSIM {float(metrics[j]['SSIM']):.3f}\n"
+                f"RMSE {float(metrics[j]['RMSE']):.5f}",
+                ha="center", va="top", fontsize=9,
+                transform=axes[-1, j].transAxes,
             )
 
     make_dirs(os.path.dirname(save_path))
-    plt.savefig(save_path, bbox_inches='tight')
+    plt.savefig(save_path, bbox_inches="tight")
     plt.close(fig)
 
 
-# -------------------------- forward & loops --------------------------
-
-def _resize_antialiased(x, size=(64, 64)):
-    try:
-        return F.interpolate(x, size=size, mode="bicubic", align_corners=False, antialias=True)
-    except TypeError:
-        return F.interpolate(x, size=size, mode="bicubic", align_corners=False)
-
-
+# ──────────────────────────────────────────────────────────
+#  Forward Pass
+# ──────────────────────────────────────────────────────────
 def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True):
-    # Comment out 2, 7 and 8 for normal image testing
+    """
+    Full hiding + reveal forward pass.
 
-    # 1) Resize secret to 64×64
-    secrets = _resize_antialiased(secrets, size=secret_scene_processing_size)
+    Returns:
+        container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless
+    """
+    # Resize secret to processing size
+    secrets = _resize(secrets, size=SECRET_SIZE)
 
-    # # 2) Convert secret into lensless domain (no gradient propagation)
+    # Convert to lensless domain (no gradient)
     with torch.no_grad():
         lensless = lenslessConverter.convert_into_lensless(secrets).to(covers.device)
 
-    # 3) Diagnostic LSB embedding (not used directly in forward pass)
-    # int_cont = embed_lsb_2bits_batch(covers, lensless)
     int_cont = covers
 
+    # Normalize to [-1,1]
     covers_m11 = covers.clamp(0, 1).mul(2).sub(1)
     secrets_m11 = lensless.clamp(0, 1).mul(2).sub(1)
 
+    # Hide
     container = Hnet(covers_m11, secrets_m11)
 
-    # 4) Generate container
-    # container = Hnet(covers, lensless)
-
-    # 5) Cover fidelity
+    # Cover fidelity loss
     loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
 
-    # 6) Reveal
+    # Reveal
     rev_secret = Rnet(container)
     if isinstance(rev_secret, tuple):
         rev_secret = rev_secret[0]
 
-    # 7) Partial reconstruction received image from the network
+    # Partial reconstructions
     rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
-    # 8) Reconstruction to create ground truth of the lensless image
     rec_lensless = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
 
-    # 8) Secret fidelity
+    # Secret fidelity loss
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
 
     return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, rec_lensless
 
 
+# ──────────────────────────────────────────────────────────
+#  Training Loop
+# ──────────────────────────────────────────────────────────
 def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
                 optimizerH, optimizerR, cut_off_epoch=100):
     train_cover, train_secret = loaders
 
-    # epoch-wise re-pairing (aligned permutation)
-    if hasattr(train_cover.sampler, "set_epoch"):
-        train_cover.sampler.set_epoch(epoch)
-    if hasattr(train_secret.sampler, "set_epoch"):
-        train_secret.sampler.set_epoch(epoch)
+    # Epoch-wise re-pairing
+    for loader in [train_cover, train_secret]:
+        if hasattr(loader.sampler, "set_epoch"):
+            loader.sampler.set_epoch(epoch)
 
     if epoch < cut_off_epoch:
-        Hnet.train();
+        Hnet.train()
         Rnet.train()
     else:
-        Hnet.eval();
+        Hnet.eval()
         Rnet.eval()
 
-    if hasattr(Rnet, 'use_center_weight'):
+    if hasattr(Rnet, "use_center_weight"):
         Rnet.use_center_weight = (epoch < cut_off_epoch)
 
-    Hm, Rm, Sm = Avg(), Avg(), Avg()
+    loss_H_avg, loss_R_avg, loss_total_avg = Avg(), Avg(), Avg()
 
     for cb, sb in zip(train_cover, train_secret):
         covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
@@ -329,43 +453,48 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             Hnet.zero_grad(set_to_none=True)
             Rnet.zero_grad(set_to_none=True)
 
-            container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless = forward_h_r(
+            container, _, loss_H, rev_secret, _, loss_R, _ = forward_h_r(
                 Hnet, Rnet, covers, secrets, device, stage_train=True
             )
 
-            Hm.update(loss_H.item(), covers.size(0))
-            Rm.update(loss_R.item(), covers.size(0))
+            bs = covers.size(0)
+            loss_H_avg.update(loss_H.item(), bs)
+            loss_R_avg.update(loss_R.item(), bs)
+            loss_total_avg.update(loss_H.item() + loss_R.item(), bs)
 
             total = loss_H + opt.beta * loss_R
             total.backward()
-            # (optional) gradient clipping:
-            # torch.nn.utils.clip_grad_norm_(Hnet.parameters(), 1.0)
-            # torch.nn.utils.clip_grad_norm_(Rnet.parameters(), 1.0)
-
-            optimizerH.step();
+            optimizerH.step()
             optimizerR.step()
-            Sm.update(loss_H.item() + loss_R.item(), covers.size(0))
 
-    msg = f"[Epoch {epoch}] H: {Hm.avg:.4f} | R: {Rm.avg:.4f} | Sum: {Sm.avg:.4f}"
+    msg = (f"[Train] Epoch {epoch:03d}  "
+           f"H: {loss_H_avg.avg:.4f}  R: {loss_R_avg.avg:.4f}  "
+           f"Sum: {loss_total_avg.avg:.4f}")
     print_log(msg, logPath, debug=opt.debug)
-    writer.add_scalar('train/H_loss_avg', Hm.avg, epoch)
-    writer.add_scalar('train/R_loss_avg', Rm.avg, epoch)
-    writer.add_scalar('train/sum_loss_avg', Sm.avg, epoch)
+
+    writer.add_scalar("train/loss_H", loss_H_avg.avg, epoch)
+    writer.add_scalar("train/loss_R", loss_R_avg.avg, epoch)
+    writer.add_scalar("train/loss_total", loss_total_avg.avg, epoch)
+
+    return loss_H_avg.avg, loss_R_avg.avg, loss_total_avg.avg
 
 
-def to_01(x):
-    return x.clamp(-1, 1).add(1).mul(0.5)
-
-
+# ──────────────────────────────────────────────────────────
+#  Eval Loop (val / test) — now reports PSNR + LPIPS
+# ──────────────────────────────────────────────────────────
 def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, epoch):
     cover_loader, secret_loader = loaders
     Hnet.eval()
     Rnet.eval()
 
-    if hasattr(Rnet, 'use_center_weight'):
+    if hasattr(Rnet, "use_center_weight"):
         Rnet.use_center_weight = True
 
-    Hm, Rm = Avg(), Avg()
+    loss_H_avg = Avg()
+    loss_R_avg = Avg()
+    psnr_cover_avg = Avg()       # PSNR between cover and container
+    psnr_secret_avg = Avg()      # PSNR between lensless and recovered secret
+    lpips_cover_avg = Avg()      # LPIPS between cover and container
 
     with torch.no_grad():
         for i, (cb, sb) in enumerate(zip(cover_loader, secret_loader)):
@@ -376,25 +505,28 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
                 Hnet, Rnet, covers, secrets, device, False
             )
 
-            Hm.update(loss_H.item(), covers.size(0))
-            Rm.update(loss_R.item(), covers.size(0))
+            bs = covers.size(0)
+            loss_H_avg.update(loss_H.item(), bs)
+            loss_R_avg.update(loss_R.item(), bs)
 
+            # ── Metrics: Cover vs Container ──
+            cover_01 = covers.clamp(0, 1)
+            container_01 = to_01(container).clamp(0, 1)
+
+            psnr_cover_avg.update(batch_psnr(container_01, cover_01), bs)
+            lpips_cover_avg.update(batch_lpips(container_01, cover_01, device), bs)
+
+            # ── Metrics: Secret vs Recovered Secret ──
+            lensless_01 = lensless.clamp(0, 1)
+            rev_secret_01 = to_01(rev_secret).clamp(0, 1)
+            psnr_secret_avg.update(batch_psnr(rev_secret_01, lensless_01), bs)
+
+            # ── Save grid for first batch ──
             if i == 0:
                 try:
-                    # covers are [0,1]
-                    cover_01 = covers.clamp(0, 1)
-
-                    # container is [-1,1], convert to [0,1]
-                    container_01 = to_01(container.detach())
-
-                    met = compute_metrics(
-                        cover_01,
-                        container_01.clamp(0, 1)
-                    )
+                    met = compute_metrics(cover_01, container_01)
                 except Exception:
                     met = None
-
-                save_path = f"{opt.outPics}/{kind}_epoch_{epoch}_b0.png"
 
                 plot_grid_triplet(
                     cover=covers,
@@ -402,24 +534,40 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
                     secret_lensless=lensless,
                     rec_secret=rev_secret,
                     partial_rec=rev_partial,
-                    save_path=save_path,
+                    save_path=f"{opt.outPics}/{kind}_epoch_{epoch}_b0.png",
                     metrics=met,
-                    n=min(5, covers.size(0))
+                    n=min(5, bs),
                 )
 
-    norm_R = Rm.avg / (Rm.avg + 1e-6) * Hm.avg
-    total = Hm.avg + opt.beta * norm_R
+    # ── Summary ──
+    norm_R = loss_R_avg.avg / (loss_R_avg.avg + 1e-6) * loss_H_avg.avg
+    total = loss_H_avg.avg + opt.beta * norm_R
+
+    lpips_str = f"  LPIPS(cov): {lpips_cover_avg.avg:.4f}" if LPIPS_AVAILABLE else ""
 
     msg = (
-        f"{kind.title()} Epoch {epoch}: "
-        f"H={Hm.avg:.6f} R={Rm.avg:.6f} "
-        f"NormR={norm_R:.6f} Total={total:.6f}"
+        f"[{kind.upper()}] Epoch {epoch:03d}  "
+        f"H: {loss_H_avg.avg:.6f}  R: {loss_R_avg.avg:.6f}  Total: {total:.6f}  |  "
+        f"PSNR(cov): {psnr_cover_avg.avg:.2f} dB  "
+        f"PSNR(sec): {psnr_secret_avg.avg:.2f} dB"
+        f"{lpips_str}"
     )
-
     print_log(msg, logPath, debug=opt.debug)
 
-    writer.add_scalar(f'{kind}/H_loss_avg', Hm.avg, epoch)
-    writer.add_scalar(f'{kind}/R_loss_avg', Rm.avg, epoch)
-    writer.add_scalar(f'{kind}/sum_loss_avg', total, epoch)
+    # Tensorboard
+    writer.add_scalar(f"{kind}/loss_H", loss_H_avg.avg, epoch)
+    writer.add_scalar(f"{kind}/loss_R", loss_R_avg.avg, epoch)
+    writer.add_scalar(f"{kind}/loss_total", total, epoch)
+    writer.add_scalar(f"{kind}/psnr_cover", psnr_cover_avg.avg, epoch)
+    writer.add_scalar(f"{kind}/psnr_secret", psnr_secret_avg.avg, epoch)
+    if LPIPS_AVAILABLE:
+        writer.add_scalar(f"{kind}/lpips_cover", lpips_cover_avg.avg, epoch)
 
-    return total, Rm.avg
+    return {
+        "loss_H": loss_H_avg.avg,
+        "loss_R": loss_R_avg.avg,
+        "loss_total": total,
+        "psnr_cover": psnr_cover_avg.avg,
+        "psnr_secret": psnr_secret_avg.avg,
+        "lpips_cover": lpips_cover_avg.avg,
+    }

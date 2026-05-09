@@ -9,263 +9,261 @@ import time
 import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
-from torch.optim.lr_scheduler import LambdaLR
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau
 
-# from gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training
-from new_gan_run_128 import build_gan, gan_train_epoch, gan_eval_once, GanHistory, plot_gan_training, VGGPerceptual
+from new_gan_run_128 import (
+    build_gan, gan_train_epoch, gan_eval_once,
+    GanHistory, plot_gan_training, VGGPerceptual,
+)
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
 from stego.SwinRevealNew128 import RevealNet128
 from stego_run import (
-    load_folders, make_dirs, print_log, train_epoch, eval_loop
+    load_folders, make_dirs, print_log, train_epoch, eval_loop,
+    StegoHistory, plot_stego_training,
 )
 
 
-# -------------------------- args --------------------------
-def build_args():
-    parser = argparse.ArgumentParser()
-    # ------------------ No of epochs ----------------------
-    parser.add_argument('--niter', type=int, default=100)
-    parser.add_argument('--gan_niter', type=int, default=100, help='GAN phase epochs (0 = skip)')
-    # ------------------ Rest of the other Parameters -------
-    parser.add_argument('--dataset', default="test")
-    parser.add_argument('--workers', type=int, default=0)
-    parser.add_argument('--batchSize', type=int, default=4)
-    parser.add_argument('--lr', type=float, default=1e-4)
-    parser.add_argument('--ngpu', type=int, default=1)
-    parser.add_argument('--outPics', default='./training')
-    parser.add_argument('--outckpts', default='./training/')
-    parser.add_argument('--outlogs', default='./training/')
-    parser.add_argument('--remark', default='test')
-    parser.add_argument('--test', default='')  # '' = train+test, 'test' = test-only with pretrained
-    parser.add_argument('--hostname', default=socket.gethostname())
-    parser.add_argument('--debug', type=bool, default=False)
-    parser.add_argument('--beta', type=float, default=0.30)
-    # GAN
-    parser.add_argument('--gan_lr', type=float, default=1e-4)
-    parser.add_argument('--gan_lambda_l1', type=float, default=50.0, help='L1 weight for G')
-    parser.add_argument('--gan_perm_seed', type=int, default=123, help='seed for swapped pairing')
-    # parser.add_argument('--gan_outdir', default='./training/output/final_output', help='where GAN grids are saved')
-    return parser.parse_args()
+# ──────────────────────────────────────────────────────────
+#  Config
+# ──────────────────────────────────────────────────────────
+
+EXPERIMENT_NAME    = "div2k_swin_stego_v1"
+DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
+PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/"
+OUTPUT_ROOT        = "./training"
+
+# ---- Training ----
+STEGO_EPOCHS       = 100
+GAN_EPOCHS         = 100
+BATCH_SIZE         = 4
+LR                 = 1e-4
+BETA               = 0.30
+GAN_ONLY           = False
+# ---- GAN ----
+GAN_LR             = 1e-4
+GAN_LAMBDA_L1      = 8.0
+GAN_PERM_SEED      = 123
+
+# ---- Hiding Network (Hnet) ----
+HNET_CFG = dict(
+    mid_channels=112, patch_size=4, num_groups=4, inner_layers=2,
+    win=8, num_heads=8, mlp_ratio=4.0,
+    drop=0.0, attn_drop=0.0, drop_path=0.02,
+    use_film=True, pad=0, res_scale=0.30,
+    secret_inject_gain=0.85, no_clamp_train=True,
+)
+
+# ---- Reveal Network (Rnet) ----
+RNET_CFG = dict(
+    embed_dim=128, depth=8, num_heads=8,
+    window_size=8, mlp_ratio=4.0, scale_hpf=0.8,
+)
 
 
-# -------------------------- env --------------------------
-def get_device_and_root():
+# ──────────────────────────────────────────────────────────
+#  CLI (overrides for quick sweeps, not the primary config)
+# ──────────────────────────────────────────────────────────
+def parse_args():
+    p = argparse.ArgumentParser(description="Swin-Stego + GAN Training")
+    p.add_argument("--name",       default=EXPERIMENT_NAME,  help="Experiment name")
+    p.add_argument("--data",       default=DATA_DIR,         help="Dataset root")
+    p.add_argument("--epochs",     type=int, default=STEGO_EPOCHS)
+    p.add_argument("--gan_epochs", type=int, default=GAN_EPOCHS)
+    p.add_argument("--bs",         type=int, default=BATCH_SIZE)
+    p.add_argument("--lr",         type=float, default=LR)
+    p.add_argument("--beta",       type=float, default=BETA)
+    p.add_argument("--test_only",  action="store_true",      help="Skip training, run test with pretrained")
+    p.add_argument("--gan_only",   default=GAN_ONLY,      help="Load pretrained stego, train GAN only")
+    p.add_argument("--workers",    type=int, default=0)
+    p.add_argument("--debug",      action="store_true")
+    return p.parse_args()
+
+
+# ──────────────────────────────────────────────────────────
+#  Helpers
+# ──────────────────────────────────────────────────────────
+def get_device():
     if torch.cuda.is_available():
-        # return torch.device("cuda:0"), "/scratch/p522p287/DATA/coco2017/", 4
-        return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
-        # return torch.device("cuda:0"), "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/", 4
-    # return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
-    # return torch.device("cpu"), "C://Users/p522p287/Documents/PhDCS/data/", 4
-    return torch.device("cpu"), "/Users/patthar/Documents/Projects/DATA/steg_data/", 4
-    # return torch.device("cpu"), "/home/p522p287/Documents/data/steg_data/", 4
+        dev = torch.device("cuda:0")
+        print(f"Using GPU: {torch.cuda.get_device_name(0)}")
+    else:
+        dev = torch.device("cpu")
+        print("Using CPU")
+    return dev
 
-# cosine cool-down for G; gentle decay for D (TTUR preserved)
-g_sched = lambda e: 0.5 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.gan_niter - 1))))
-d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, opt.gan_niter - 1)))) / 2.0
 
-# -------------------------- main --------------------------
-if __name__ == '__main__':
-    train_gan_only = False
-    opt = build_args()
-    opt.gan_lambda_l1 = 8.0   # restoration regime: enough pressure to remove grid artifacts
+def setup_dirs(name):
+    """Create experiment directory tree and return paths."""
+    root     = os.path.join(OUTPUT_ROOT, name)
+    ckpt     = os.path.join(root, "checkPoints")
+    logs     = os.path.join(root, "trainingLogs")
+    int_out  = os.path.join(root, "output", "int_output")
+    gan_out  = os.path.join(root, "output", "gan_output")
+    for d in [ckpt, logs, int_out, gan_out]:
+        os.makedirs(d, exist_ok=True)
+    return root, ckpt, logs, int_out, gan_out
 
-    device, DATA_BASE_FOLDER, default_bs = get_device_and_root()
-    opt.batchSize = default_bs
-    # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g020_Nov_03_2025_03-27-52_AM_test/"
-    TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/"
-    # TRAINED_MODEL_DIRECTORY_FOR_TESTING = "/home/p522p287/scratch/CODE/Li-GAN/training/128_DIV2K_OP/"
 
-    # exp naming & paths
-    cur_time = time.strftime('%b_%d_%Y_%I-%M-%S_%p', time.localtime())
-    safe = lambda s: re.sub(r'[<>:\"/\\|?*, ]', '_', s)
-    exp = f"{safe(opt.hostname)}_{safe(cur_time)}_{safe(opt.remark)}"
+def build_networks(device):
+    """Build Hiding and Reveal networks."""
+    Hnet = SwinHidingNet6Ch_Secret128(**HNET_CFG).to(device)
+    Rnet = RevealNet128(**RNET_CFG).to(device)
+    return Hnet, Rnet
 
-    exp_root = os.path.join(opt.outPics, exp)
-    out_ckpt = os.path.join(exp_root, "checkPoints")
-    out_logs = os.path.join(exp_root, "trainingLogs")
-    opt.outPics = os.path.join(exp_root, "output", "int_output")
-    opt.gan_outdir = os.path.join(exp_root, "output", "gan_output")
-    os.makedirs(opt.gan_outdir, exist_ok=True)
 
-    make_dirs(out_ckpt, out_logs, opt.outPics)
-    logPath = os.path.join(out_logs, f'{opt.dataset}_{opt.batchSize}_log.txt')
-    writer = SummaryWriter(log_dir=os.path.join("runs", exp))
+def build_optimizers(Hnet, Rnet, lr):
+    """Build AdamW optimizers and ReduceLROnPlateau schedulers."""
+    opt_H = torch.optim.AdamW(Hnet.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=1e-4)
+    opt_R = torch.optim.AdamW(Rnet.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=1e-4)
+    sched_H = ReduceLROnPlateau(opt_H, mode="min", factor=0.2, patience=5, verbose=True)
+    sched_R = ReduceLROnPlateau(opt_R, mode="min", factor=0.2, patience=5, verbose=True)
+    return opt_H, opt_R, sched_H, sched_R
 
-    # data
-    n_workers = min(opt.workers, mp.cpu_count())
-    (train_cover_loader, train_secret_loader,
-     val_cover_loader, val_secret_loader,
-     test_cover_loader, test_secret_loader) = load_folders(DATA_BASE_FOLDER, opt.batchSize, n_workers)
 
-    # Hiding and Revealing Network for the stego purpose
-    #Setting One
-    # Hnet = SwinHidingNet6Ch(
-    #     mid_channels=104,
-    #     out_channels=3,
-    #     patch_size=4,
-    #     num_groups=2,
-    #     inner_layers=3,
-    #     win=4,
-    #     num_heads=8,
-    #     mlp_ratio=4.5,
-    #     drop=0.018,
-    #     attn_drop=0.035,
-    #     drop_path=0.055,
-    #     use_film=False,
-    #     pad=0,
-    #     res_scale=0.25
-    # ).to(device)
-    # Rnet = RevealNet(
-    #     embed_dim=128,
-    #     depth=8,
-    #     num_heads=8,
-    #     window_size=8,
-    #     scale_unshuffle=2.0,
-    #     scale_hpf=1.2
-    # ).to(device)
+def load_pretrained(Hnet, Rnet, ckpt_dir):
+    """Load pretrained Hnet and Rnet from checkpoint directory."""
+    Hnet.load_state_dict(
+        torch.load(os.path.join(ckpt_dir, "checkPoints", "netH.pth"), map_location="cpu"),
+        strict=False,
+    )
+    Rnet.load_state_dict(
+        torch.load(os.path.join(ckpt_dir, "checkPoints", "netR.pth"), map_location="cpu"),
+    )
+    print(f"Loaded pretrained from: {ckpt_dir}")
 
-    # Setting Two
-    #Working Setup
-    # Hnet = SwinHidingNet6Ch_Secret128(
-    #     mid_channels=112,
-    #     patch_size=4,
-    #     num_groups=3,
-    #     inner_layers=2,
-    #     win=8,
-    #     num_heads=8,
-    #     mlp_ratio=4.0,
-    #     drop=0.0,
-    #     attn_drop=0.0,
-    #     drop_path=0.02,
-    #     use_film=True,
-    #     pad=0,
-    #     res_scale=0.45,
-    #     secret_inject_gain=0.6,
-    #     no_clamp_train=True
-    # ).to(device)
-    # Rnet = RevealNet128(
-    #     embed_dim=128,
-    #     depth=8,
-    #     num_heads=8,
-    #     window_size=8,
-    #     mlp_ratio=4.0,
-    #     scale_hpf=2.8
-    # ).to(device)
 
-    Hnet = SwinHidingNet6Ch_Secret128(
-        mid_channels=112,
-        patch_size=4,
-        num_groups=4,
-        inner_layers=2,
-        win=8,
-        num_heads=8,
-        mlp_ratio=4.0,
-        drop=0.0,
-        attn_drop=0.0,
-        drop_path=0.02,
-        use_film=True,
-        pad=0,
-        res_scale=0.30,
-        secret_inject_gain=0.85,
-        no_clamp_train=True
-    ).to(device)
-    Rnet = RevealNet128(
-        embed_dim=128,
-        depth=8,
-        num_heads=8,
-        window_size=8,
-        mlp_ratio=4.0,
-        scale_hpf=0.8 #2.8
-    ).to(device)
+# ──────────────────────────────────────────────────────────
+#  Main
+# ──────────────────────────────────────────────────────────
+def main():
+    args = parse_args()
+    device = get_device()
 
-    # Rnet = RevealNet128(
-    #     embed_dim=96,
-    #     depth=6,
-    #     num_heads=6,
-    #     window_size=8,
-    #     mlp_ratio=4.0
-    # ).to(device)
-    # (optional) load pretrained
-    if train_gan_only:
-        Hnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netH.pth"),
-                                        map_location='cpu'),  strict = False)
+    # Paths
+    root, ckpt_dir, log_dir, int_out, gan_out = setup_dirs(args.name)
+    log_file = os.path.join(log_dir, "training.log")
+    writer = SummaryWriter(log_dir=os.path.join("runs", args.name))
 
-        Rnet.load_state_dict(torch.load(os.path.join(TRAINED_MODEL_DIRECTORY_FOR_TESTING, "checkPoints", "netR.pth"),
-                                        map_location='cpu'))
-    if opt.ngpu > 1:
+    # Pack args into opt-like namespace (for compatibility with stego_run)
+    opt = argparse.Namespace(
+        niter=args.epochs, gan_niter=args.gan_epochs,
+        batchSize=args.bs, lr=args.lr, beta=args.beta,
+        ngpu=1, debug=args.debug, dataset=args.name,
+        outPics=int_out, gan_outdir=gan_out,
+        outckpts=ckpt_dir, outlogs=log_dir,
+        remark=args.name, hostname=socket.gethostname(),
+        test="" if not args.test_only else "test",
+        workers=args.workers,
+        gan_lr=GAN_LR, gan_lambda_l1=GAN_LAMBDA_L1, gan_perm_seed=GAN_PERM_SEED,
+    )
+
+    # Data
+    n_workers = min(args.workers, mp.cpu_count())
+    (train_cover, train_secret,
+     val_cover,   val_secret,
+     test_cover,  test_secret) = load_folders(args.data, args.bs, n_workers)
+
+    # Networks
+    Hnet, Rnet = build_networks(device)
+    if args.gan_only:
+        load_pretrained(Hnet, Rnet, PRETRAINED_DIR)
+
+    if torch.cuda.device_count() > 1:
         Hnet = nn.DataParallel(Hnet).to(device)
         Rnet = nn.DataParallel(Rnet).to(device)
 
-    # optims & scheds
-    opt_H = torch.optim.AdamW(Hnet.parameters(), lr=1e-4, betas=(0.9, 0.99), weight_decay=1e-4)
-    opt_R = torch.optim.AdamW(Rnet.parameters(), lr=1e-4, betas=(0.9, 0.99), weight_decay=1e-4)
-    schedulerH = ReduceLROnPlateau(opt_H, mode='min', factor=0.2, patience=5, verbose=True)
-    schedulerR = ReduceLROnPlateau(opt_R, mode='min', factor=0.2, patience=5, verbose=True)
+    # Optimizers
+    opt_H, opt_R, sched_H, sched_R = build_optimizers(Hnet, Rnet, args.lr)
 
-    print_log(str(opt), logPath, debug=opt.debug)
+    print_log(f"\n{'='*60}", log_file, debug=args.debug)
+    print_log(f"Experiment: {args.name}", log_file, debug=args.debug)
+    print_log(f"Data:       {args.data}", log_file, debug=args.debug)
+    print_log(f"Device:     {device}", log_file, debug=args.debug)
+    print_log(f"Stego epochs: {args.epochs}  |  GAN epochs: {args.gan_epochs}", log_file, debug=args.debug)
+    print_log(f"Batch size: {args.bs}  |  LR: {args.lr}  |  Beta: {args.beta}", log_file, debug=args.debug)
+    print_log(f"Output:     {root}", log_file, debug=args.debug)
+    print_log(f"{'='*60}\n", log_file, debug=args.debug)
 
-    # ---------- Train / Val ----------
-    if not train_gan_only:
-        if opt.test == '':
-            for epoch in range(opt.niter):
-                train_epoch(
+    # ── Phase 1: Stego Training ──
+    history = StegoHistory()
+
+    if not args.gan_only:
+        if not args.test_only:
+            for epoch in range(args.epochs):
+                t_H, t_R, t_total = train_epoch(
                     epoch,
-                    loaders=(train_cover_loader, train_secret_loader),
+                    loaders=(train_cover, train_secret),
                     Hnet=Hnet, Rnet=Rnet, opt=opt, device=device,
-                    logPath=logPath, writer=writer,
-                    optimizerH=opt_H, optimizerR=opt_R
+                    logPath=log_file, writer=writer,
+                    optimizerH=opt_H, optimizerR=opt_R,
                 )
-                val_total, val_R = eval_loop(
-                    'val',
-                    loaders=(val_cover_loader, val_secret_loader),
-                    Hnet=Hnet, Rnet=Rnet, opt=opt, device=device,
-                    logPath=logPath, writer=writer,
-                    out_dir=TRAINED_MODEL_DIRECTORY_FOR_TESTING, epoch=epoch
-                )
-                schedulerH.step(val_total)
-                schedulerR.step(val_R)
-                torch.save(Hnet.state_dict(), os.path.join(out_ckpt, "netH.pth"))
-                torch.save(Rnet.state_dict(), os.path.join(out_ckpt, "netR.pth"))
+                history.append_train(t_H, t_R, t_total)
 
-        # ---------- Final test ----------
+                val_metrics = eval_loop(
+                    "val",
+                    loaders=(val_cover, val_secret),
+                    Hnet=Hnet, Rnet=Rnet, opt=opt, device=device,
+                    logPath=log_file, writer=writer,
+                    out_dir=PRETRAINED_DIR, epoch=epoch,
+                )
+                history.append_val(**val_metrics)
+
+                sched_H.step(val_metrics["loss_total"])
+                sched_R.step(val_metrics["loss_R"])
+
+                torch.save(Hnet.state_dict(), os.path.join(ckpt_dir, "netH.pth"))
+                torch.save(Rnet.state_dict(), os.path.join(ckpt_dir, "netR.pth"))
+
+                # Save curves every epoch (overwrites previous)
+                plot_path = plot_stego_training(history, root)
+                if (epoch + 1) % 10 == 0:
+                    print_log(f"Curves saved to {plot_path}", log_file)
+
+        # Test
         eval_loop(
-            'test',
-            loaders=(test_cover_loader, test_secret_loader),
+            "test",
+            loaders=(test_cover, test_secret),
             Hnet=Hnet, Rnet=Rnet, opt=opt, device=device,
-            logPath=logPath, writer=writer,
-            out_dir=TRAINED_MODEL_DIRECTORY_FOR_TESTING, epoch=0
+            logPath=log_file, writer=writer,
+            out_dir=PRETRAINED_DIR, epoch=0,
         )
 
-    # ---------- Optional GAN Refiner ----------
-    history = GanHistory()
-    if opt.gan_niter > 0:
-        make_dirs(opt.gan_outdir)
+    # ── Phase 2: GAN Refinement ──
+    if args.gan_epochs > 0:
+        history = GanHistory()
         G, D, optG, optD = build_gan(device, opt)
+
+        g_sched = lambda e: 0.5 * (1 + math.cos(math.pi * min(1.0, e / max(1, args.gan_epochs - 1))))
+        d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, args.gan_epochs - 1)))) / 2.0
         schedG = LambdaLR(optG, lr_lambda=g_sched)
         schedD = LambdaLR(optD, lr_lambda=d_sched)
+
         vgg = VGGPerceptual(resize_to_224=True).to(device).eval()
-        for ge in range(opt.gan_niter):
+
+        for ge in range(args.gan_epochs):
             stats = gan_train_epoch(
                 ge,
-                cover_loader=train_cover_loader,
-                secret_loader=train_secret_loader,
+                cover_loader=train_cover, secret_loader=train_secret,
                 Hnet=Hnet, Rnet=Rnet,
                 G=G, D=D, optG=optG, optD=optD,
-                device=device, opt=opt, logPath=logPath, writer=writer,
+                device=device, opt=opt, logPath=log_file, writer=writer,
                 vgg=vgg,
             )
             history.append(stats)
+            gan_eval_once("val", ge, val_cover, val_secret, Hnet, Rnet, G,
+                          device, gan_out, log_file)
+            plot_path = plot_gan_training(history, gan_out)
+            print_log(f"[GAN] Curves saved to {plot_path}", log_file)
 
-            gan_eval_once('val', ge, val_cover_loader, val_secret_loader, Hnet, Rnet, G,
-                          device, opt.gan_outdir, logPath)
-
-            plot_path = plot_gan_training(history, opt.gan_outdir)
-
-            print_log(f"[GAN] Curves saved to {plot_path}", logPath, debug=False)
             schedG.step()
             schedD.step()
-        gan_eval_once('test', opt.gan_niter, test_cover_loader, test_secret_loader, Hnet, Rnet, G,
-                      device, opt.gan_outdir, logPath)
+
+        gan_eval_once("test", args.gan_epochs, test_cover, test_secret,
+                      Hnet, Rnet, G, device, gan_out, log_file)
+
     writer.close()
-    print("completed !!")
+    print_log(f"\nExperiment '{args.name}' complete!", log_file)
+
+
+if __name__ == "__main__":
+    main()
