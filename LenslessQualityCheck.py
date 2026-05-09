@@ -16,6 +16,7 @@ import argparse
 import csv
 import os
 from pathlib import Path
+from PIL import Image
 
 import matplotlib
 matplotlib.use("Agg")
@@ -27,7 +28,7 @@ from torchvision import datasets, transforms as tvT
 from torchvision.transforms import InterpolationMode
 from torch.utils.data import DataLoader, Subset
 
-import lensless.lenslessThree as lenslessConverter
+import lensless.lenslessConverterTwo as lenslessConverter
 
 # Optional: LPIPS
 try:
@@ -55,7 +56,7 @@ except ImportError:
 
 def parse_args():
     p = argparse.ArgumentParser(description="Lensless pipeline quality check")
-    p.add_argument("--src", type=str, default="/scratch/p522p287/DATA/STEN_DATA/STEN_DATA_COCO_SUBSET/train_secret", help="Secret images folder")
+    p.add_argument("--src", type=str, default="STEN_DATA_COCO_10K/train_secret", help="Secret images folder")
     p.add_argument("--n", type=int, default=100, help="Number of images to test")
     p.add_argument("--secret_size", type=int, default=128, help="Resize secret images to this size")
     p.add_argument("--batch_size", type=int, default=8, help="Batch size")
@@ -190,12 +191,30 @@ def plot_histograms(all_psnr, all_ssim, all_lpips, save_path):
 # ──────────────────────────────────────────────────────────
 #  Main
 # ──────────────────────────────────────────────────────────
+def tensor_to_pil(t):
+    """(3,H,W) float [0,1] tensor → PIL Image."""
+    arr = (t.clamp(0, 1).cpu().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
+    return Image.fromarray(arr, "RGB")
+
+
 def main():
     args = parse_args()
     device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available() else args.device if args.device != "auto" else "cpu")
     print(f"Device: {device}")
 
     os.makedirs(args.out, exist_ok=True)
+
+    # ── Disk output directories ──
+    # Saves precomputed images for fast loading during training later
+    #   out/scenes/01/       — original scenes (resized to secret_size)
+    #   out/lensless/01/     — lensless measurements (center 128×128)
+    #   out/recon_gt/01/     — ground truth reconstructions
+    scenes_dir = os.path.join(args.out, "scenes", "01")
+    lensless_dir = os.path.join(args.out, "lensless", "01")
+    recon_dir = os.path.join(args.out, "recon_gt", "01")
+    os.makedirs(scenes_dir, exist_ok=True)
+    os.makedirs(lensless_dir, exist_ok=True)
+    os.makedirs(recon_dir, exist_ok=True)
 
     # Load images
     transform = tvT.Compose([
@@ -209,6 +228,7 @@ def main():
 
     print(f"Testing {n} images from {args.src}")
     print(f"Secret size: {args.secret_size}x{args.secret_size}")
+    print(f"Saving to disk: {args.out}/{{scenes,lensless,recon_gt}}/")
 
     # LPIPS model
     lpips_fn = None
@@ -219,45 +239,94 @@ def main():
     all_psnr, all_ssim, all_lpips = [], [], []
     all_scenes, all_lensless, all_recons = [], [], []
     metrics_list = []
+    global_idx = 0
+
+    # ══════════════════════════════════════════════════════
+    #  PASS 1: Scene → Lensless → Save to disk
+    # ══════════════════════════════════════════════════════
+    print(f"\n── Pass 1: Converting scenes to lensless and saving to disk ──")
 
     for batch_idx, (images, _) in enumerate(loader):
         images = images.to(device)
 
-        # ── Pipeline: Scene → Lensless → Reconstruction ──
         with torch.no_grad():
-            # 1) Convert scene to lensless measurement
             lensless = lenslessConverter.convert_into_lensless(images).to(device)
 
-            # 2) Reconstruct from lensless measurement
-            recon = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
-
-        # ── Metrics: Compare reconstruction with original scene ──
         images_01 = images.clamp(0, 1)
+
+        for k in range(images.size(0)):
+            fname = f"{global_idx:05d}.png"
+            tensor_to_pil(images_01[k]).save(os.path.join(scenes_dir, fname))
+            tensor_to_pil(lensless[k]).save(os.path.join(lensless_dir, fname))
+            global_idx += 1
+
+        if (batch_idx + 1) % 5 == 0:
+            print(f"  Saved {global_idx}/{n} lensless images to disk")
+
+    print(f"  Done: {global_idx} images saved to {lensless_dir}")
+
+    # ══════════════════════════════════════════════════════
+    #  PASS 2: Read lensless from disk → Reconstruct → Metrics
+    # ══════════════════════════════════════════════════════
+    print(f"\n── Pass 2: Reading lensless from disk, reconstructing, measuring quality ──")
+
+    # Load saved lensless images from disk (just like training would)
+    lensless_transform = tvT.Compose([
+        tvT.ToTensor(),
+    ])
+    lensless_dataset = datasets.ImageFolder(
+        os.path.join(args.out, "lensless"), transform=lensless_transform,
+    )
+    scene_dataset = datasets.ImageFolder(
+        os.path.join(args.out, "scenes"), transform=lensless_transform,
+    )
+    lensless_loader = DataLoader(lensless_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    scene_loader = DataLoader(scene_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
+
+    recon_idx = 0
+    for batch_idx, ((lensless_from_disk, _), (scenes_from_disk, _)) in enumerate(
+        zip(lensless_loader, scene_loader)
+    ):
+        lensless_from_disk = lensless_from_disk.to(device)
+        scenes_from_disk = scenes_from_disk.to(device)
+
+        # Reconstruct from the disk-loaded lensless images
+        with torch.no_grad():
+            recon = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(
+                lensless_from_disk
+            ).to(device)
+
+        scenes_01 = scenes_from_disk.clamp(0, 1)
         recon_01 = recon.clamp(0, 1)
 
-        psnr_vals = per_image_psnr(recon_01, images_01)
-        ssim_vals = per_image_ssim(recon_01, images_01)
-        lpips_vals = per_image_lpips(recon_01, images_01, lpips_fn)
+        # Metrics: reconstruction (from disk lensless) vs original scene
+        psnr_vals = per_image_psnr(recon_01, scenes_01)
+        ssim_vals = per_image_ssim(recon_01, scenes_01)
+        lpips_vals = per_image_lpips(recon_01, scenes_01, lpips_fn)
 
         all_psnr.extend(psnr_vals)
         all_ssim.extend(ssim_vals)
         all_lpips.extend(lpips_vals)
 
-        for k in range(images.size(0)):
+        # Save reconstructions to disk
+        for k in range(recon_01.size(0)):
+            fname = f"{recon_idx:05d}.png"
+            tensor_to_pil(recon_01[k]).save(os.path.join(recon_dir, fname))
             metrics_list.append({
                 "psnr": psnr_vals[k],
                 "ssim": ssim_vals[k],
                 "lpips": lpips_vals[k],
             })
+            recon_idx += 1
 
         # Store first batch for visualization
         if batch_idx == 0:
-            all_scenes = images_01.cpu()
-            all_lensless = lensless.cpu()
+            all_scenes = scenes_01.cpu()
+            all_lensless = lensless_from_disk.cpu()
             all_recons = recon_01.cpu()
 
         if (batch_idx + 1) % 5 == 0:
-            print(f"  Processed {(batch_idx + 1) * args.batch_size}/{n} images")
+            print(f"  Reconstructed {recon_idx}/{n} images from disk")
 
     # ── Summary ──
     print(f"\n{'='*60}")
