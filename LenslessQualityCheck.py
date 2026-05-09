@@ -55,11 +55,11 @@ except ImportError:
 
 def parse_args():
     p = argparse.ArgumentParser(description="Lensless pipeline quality check")
-    p.add_argument("--src", type=str, required=True, help="Secret images folder (e.g. STEN_DATA_COCO_10K/train_secret)")
+    p.add_argument("--src", type=str, default="STEN_DATA_COCO_10K/train_secret", help="Secret images folder")
     p.add_argument("--n", type=int, default=100, help="Number of images to test")
     p.add_argument("--secret_size", type=int, default=128, help="Resize secret images to this size")
     p.add_argument("--batch_size", type=int, default=8, help="Batch size")
-    p.add_argument("--out", type=str, default="./lensless_quality_check", help="Output directory")
+    p.add_argument("--out", type=str, default="./lensless_check", help="Output directory")
     p.add_argument("--device", type=str, default="auto")
     return p.parse_args()
 
