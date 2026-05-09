@@ -50,8 +50,8 @@ HNET_CFG = dict(
     mid_channels=112, patch_size=4, num_groups=4, inner_layers=2,
     win=8, num_heads=8, mlp_ratio=4.0,
     drop=0.0, attn_drop=0.0, drop_path=0.02,
-    use_film=True, pad=0, res_scale=0.30,
-    secret_inject_gain=0.85, no_clamp_train=True,
+    use_film=True, pad=0, res_scale=0.38,
+    secret_inject_gain=0.95, no_clamp_train=True,
 )
 
 # ---- Reveal Network (Rnet) ----
