@@ -1,388 +1,367 @@
+#!/usr/bin/env python3
 """
-Lensless Pipeline Quality Check
-================================
-Quick experiment on 100 images to measure:
-  Scene → Lensless → Partial Reconstruction → Compare with original
+LenslessConverterThree.py
+=========================
+Drop-in replacement for lenslessConverterTwo.py with adaptive Wiener
+regularization that works correctly at ANY unitSensor value.
 
-Metrics: PSNR, SSIM, LPIPS
-Outputs: metrics CSV, summary stats, visual grid
+Key fix: The reconstruction uses adaptive lambda based on PSF power spectrum
+instead of a fixed sqrt(std), which was over/under-regularized depending on
+unitSensor.
 
-Usage:
-    python lensless_quality_check.py --src STEN_DATA_COCO_10K/train_secret
-    python lensless_quality_check.py --src STEN_DATA_COCO_10K/train_secret --n 100 --out ./lensless_check
+Scene: 128×128 RGB
+Sensor (full lensless measurement): 256×256 RGB
+Network I/O: central 128×128 crop from the 256×256 lensless measurement.
+
+Public API (same as lenslessConverterTwo):
+  - convert_image_to_lensless_full(pil_image)  -> (256,256,3) uint8
+  - convert_into_lensless(tensor)              -> (B,3,128,128) float [0,1]
+  - convert_into_lensless_center(tensor)       -> (B,3,128,128) float [0,1]
+  - reconstruct_an_image(image)                -> (128,128,3) uint8
+  - partial_reconstruct_tensor_rev_V7_128(...)  -> (B,3,128,128) float [0,1]
 """
 
-import argparse
-import csv
-import os
-from pathlib import Path
-from PIL import Image
-
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.nn.functional as F
-from torchvision import datasets, transforms as tvT
-from torchvision.transforms import InterpolationMode
-from torch.utils.data import DataLoader, Subset
-
-import lensless.lenslessConverterTwo as lenslessConverter
-
-# Optional: LPIPS
-try:
-    import lpips
-    LPIPS_AVAILABLE = True
-except ImportError:
-    LPIPS_AVAILABLE = False
-    print("Warning: lpips not installed. Run: pip install lpips")
-
-# Optional: SSIM
-try:
-    from pytorch_msssim import ssim as compute_ssim
-    SSIM_AVAILABLE = True
-except ImportError:
-    try:
-        from torchmetrics.functional.image import structural_similarity_index_measure as compute_ssim_tm
-        SSIM_AVAILABLE = True
-
-        def compute_ssim(x, y, data_range=1.0, **kwargs):
-            return compute_ssim_tm(x, y, data_range=data_range)
-    except ImportError:
-        SSIM_AVAILABLE = False
-        print("Warning: No SSIM library. Run: pip install pytorch-msssim  or  pip install torchmetrics")
+from PIL import Image
+from scipy.signal import max_len_seq
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description="Lensless pipeline quality check")
-    p.add_argument("--src", type=str, default="STEN_DATA_COCO_10K/train_secret", help="Secret images folder")
-    p.add_argument("--n", type=int, default=100, help="Number of images to test")
-    p.add_argument("--secret_size", type=int, default=128, help="Resize secret images to this size")
-    p.add_argument("--batch_size", type=int, default=8, help="Batch size")
-    p.add_argument("--out", type=str, default="./lensless_check", help="Output directory")
-    p.add_argument("--device", type=str, default="auto")
-    return p.parse_args()
+# ═══════════════════════════════════════════════════════════
+#  Camera Parameters
+# ═══════════════════════════════════════════════════════════
+numScenePix = 128
+numSensorPix = 256
+numMaskPix = 127
+unitMask = 2
+unitSensor = 15
+d = 40000
+std = 0.02
+
+# Adaptive Wiener regularization parameter.
+# Controls reconstruction quality: higher = smoother but blurrier,
+# lower = sharper but noisier. Range: 0.0005 - 0.01
+WIENER_FRACTION = 0.003
+
+z2a = lambda z: (1 - d / z)
+a2z = lambda a: d / (1 - a)
+depthList = z2a(np.array([50e4], dtype=np.float64))
 
 
-# ──────────────────────────────────────────────────────────
-#  Metrics
-# ──────────────────────────────────────────────────────────
-def per_image_psnr(pred, target):
-    """Returns list of PSNR values, one per image in batch."""
-    mse = (pred - target).pow(2).flatten(1).mean(1)
-    psnr = -10.0 * torch.log10(mse + 1e-10)
-    return psnr.tolist()
+# ═══════════════════════════════════════════════════════════
+#  Grid Locations
+# ═══════════════════════════════════════════════════════════
+def make_locations():
+    locSensor = np.linspace(
+        -numSensorPix * unitSensor / 2 + unitSensor / 2,
+        numSensorPix * unitSensor / 2 - unitSensor / 2,
+        numSensorPix, dtype=np.float64,
+    )
+    locMask = np.linspace(
+        -numMaskPix * unitMask / 2 + unitMask / 2,
+        numMaskPix * unitMask / 2 - unitMask / 2,
+        numMaskPix, dtype=np.float64,
+    )
+    return locSensor, locMask
 
 
-def per_image_ssim(pred, target):
-    """Returns list of SSIM values, one per image in batch."""
-    if not SSIM_AVAILABLE:
-        return [0.0] * pred.size(0)
-    vals = []
-    for i in range(pred.size(0)):
-        s = compute_ssim(
-            pred[i:i+1].clamp(0, 1),
-            target[i:i+1].clamp(0, 1),
-            data_range=1.0,
-        )
-        vals.append(float(s))
-    return vals
+locSensor, locMask = make_locations()
 
 
-def per_image_lpips(pred, target, lpips_fn):
-    """Returns list of LPIPS values, one per image in batch."""
-    if lpips_fn is None:
-        return [0.0] * pred.size(0)
-    # LPIPS expects [-1, 1]
-    p = pred.clamp(0, 1).mul(2).sub(1)
-    t = target.clamp(0, 1).mul(2).sub(1)
+# ═══════════════════════════════════════════════════════════
+#  Center Crop / Paste Helpers
+# ═══════════════════════════════════════════════════════════
+def center_crop_hwc(img_hwc, crop_hw):
+    H, W = img_hwc.shape[:2]
+    assert H >= crop_hw and W >= crop_hw
+    ys = (H - crop_hw) // 2
+    xs = (W - crop_hw) // 2
+    return img_hwc[ys:ys + crop_hw, xs:xs + crop_hw, :]
+
+
+def paste_center_hwc(dst_hwc, patch_hwc):
+    H, W = dst_hwc.shape[:2]
+    h, w = patch_hwc.shape[:2]
+    ys = (H - h) // 2
+    xs = (W - w) // 2
+    dst_hwc[ys:ys + h, xs:xs + w, :] = patch_hwc
+    return dst_hwc
+
+
+def paste_center_hwc_feather(dst_u8, patch_u8, feather=16):
+    H, W, _ = dst_u8.shape
+    h, w, _ = patch_u8.shape
+    ys = (H - h) // 2
+    xs = (W - w) // 2
+
+    out = dst_u8.astype(np.float32).copy()
+    patch = patch_u8.astype(np.float32)
+
+    yy = np.linspace(0, 1, h, dtype=np.float32)
+    xx = np.linspace(0, 1, w, dtype=np.float32)
+    Y, X = np.meshgrid(yy, xx, indexing="ij")
+
+    d_edge = np.minimum.reduce([Y, 1 - Y, X, 1 - X]) * min(h, w)
+    m = np.clip(d_edge / max(feather, 1), 0.0, 1.0)
+    m = m * m * (3 - 2 * m)  # smoothstep
+    m = m[..., None]
+
+    region = out[ys:ys + h, xs:xs + w, :]
+    out[ys:ys + h, xs:xs + w, :] = m * patch + (1 - m) * region
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def make_center_cropper(target_hw, full_hw):
+    start = (full_hw - target_hw) // 2
+    end = start + target_hw
+
+    def _crop(x):
+        return x[:, start:end, start:end]
+
+    return _crop
+
+
+# ═══════════════════════════════════════════════════════════
+#  PSF / Mask Generation
+# ═══════════════════════════════════════════════════════════
+def generate_interp_matrix(depth_list, loc_sensor, loc_mask,
+                           unit_mask, num_sensor_pix, num_mask_pix):
+    num_depth = depth_list.size
+    interp = np.zeros((num_sensor_pix, num_mask_pix, num_depth), dtype=np.float64)
+
+    for di in range(num_depth):
+        loc_interp = depth_list[di] * loc_sensor
+        hi = np.minimum(len(loc_mask) - 1,
+                        np.searchsorted(loc_mask, loc_interp, side="right"))
+        lo = np.maximum(0, hi - 1)
+        rows = np.arange(num_sensor_pix)
+
+        w_lo = 1.0 - (loc_interp - loc_mask[lo]) / unit_mask
+        w_hi = 1.0 - (loc_mask[hi] - loc_interp) / unit_mask
+        w_lo = np.clip(w_lo, 0.0, 1.0)
+        w_hi = np.clip(w_hi, 0.0, 1.0)
+
+        interp[rows, lo, di] = w_lo
+        interp[rows, hi, di] = w_hi
+
+        oob = np.logical_or(loc_interp < loc_mask[0],
+                            loc_interp > loc_mask[-1])
+        interp[oob, :, di] = 0.0
+
+    return interp
+
+
+def create_mask_for_lensless():
+    m = int(np.log2(numMaskPix + 1))
+    mask_vec = max_len_seq(m)[0].reshape(numMaskPix, 1).astype(np.float64)
+    mask_pattern = mask_vec @ mask_vec.T
+
+    interp3 = generate_interp_matrix(
+        depthList, locSensor, locMask, unitMask, numSensorPix, numMaskPix,
+    )
+    interp = interp3[:, :, 0]
+    psf = interp @ mask_pattern @ interp.T
+    return psf.astype(np.float64)
+
+
+# Cache PSF and its FFT (computed once on first use)
+_psf_cache = {}
+
+
+def _get_psf_fft():
+    """Compute and cache PSF FFT for reuse across calls."""
+    if "psf_fft" not in _psf_cache:
+        psf = create_mask_for_lensless()
+        full_len = numSensorPix + numScenePix - 1
+        psf_fft = np.fft.fft2(psf, s=(full_len, full_len))
+        _psf_cache["psf"] = psf
+        _psf_cache["psf_fft"] = psf_fft
+        _psf_cache["full_len"] = full_len
+
+        # Precompute adaptive Wiener denominator
+        psf_power = np.abs(psf_fft) ** 2
+        lambda_adaptive = WIENER_FRACTION * psf_power.max()
+        _psf_cache["wiener_denom"] = psf_power + lambda_adaptive
+        _psf_cache["lambda"] = lambda_adaptive
+    return _psf_cache
+
+
+# ═══════════════════════════════════════════════════════════
+#  Forward: Scene → Lensless (full sensor)
+# ═══════════════════════════════════════════════════════════
+def convert_image_to_lensless_full(pil_image):
+    """
+    Scene PIL image → full 256×256 lensless measurement (uint8 HWC).
+    """
+    img = pil_image.convert("RGB").resize(
+        (numScenePix, numScenePix), resample=Image.BICUBIC,
+    )
+    img = np.asarray(img, dtype=np.float32) / 255.0
+    img = img.transpose(2, 0, 1).astype(np.float64)
+
+    cache = _get_psf_fft()
+    psf_fft = cache["psf_fft"]
+    full_len = cache["full_len"]
+    crop_sensor = make_center_cropper(numSensorPix, full_len)
+
+    y = crop_sensor(
+        np.fft.ifft2(
+            psf_fft * np.fft.fft2(img, s=(full_len, full_len), axes=(1, 2)),
+            axes=(1, 2),
+        ).real
+    )
+
+    eps = 1e-8
+    y = (y - y.min()) / max(y.max() - y.min(), eps)
+    return (y * 255.0).clip(0, 255).astype(np.uint8).transpose(1, 2, 0)
+
+
+# ═══════════════════════════════════════════════════════════
+#  Forward: Batch tensor → Lensless center crop
+# ═══════════════════════════════════════════════════════════
+def convert_into_lensless(input_tensor, center_size=(128, 128)):
+    """
+    (B,3,128,128) tensor [0,1] or [-1,1] → (B,3,128,128) lensless center crop [0,1].
+    """
+    image_array = []
     with torch.no_grad():
-        scores = lpips_fn(p, t)
-    return scores.squeeze().tolist() if pred.size(0) > 1 else [float(scores)]
+        for img in input_tensor.detach().cpu():
+            if img.min().item() < -0.05:
+                img01 = img.clamp(-1.0, 1.0) * 0.5 + 0.5
+            else:
+                img01 = img.clamp(0.0, 1.0)
+
+            img_np = (img01.numpy().transpose(1, 2, 0) * 255.0).astype(np.uint8)
+            pil_img = Image.fromarray(img_np, "RGB")
+
+            lensless_u8 = convert_image_to_lensless_full(pil_img)
+            lensless_f32 = lensless_u8.astype(np.float32) / 255.0
+
+            H, W, _ = lensless_f32.shape
+            ch, cw = center_size
+            sh, sw = (H - ch) // 2, (W - cw) // 2
+            center = lensless_f32[sh:sh + ch, sw:sw + cw, :]
+            image_array.append(center.transpose(2, 0, 1))
+
+    return torch.from_numpy(np.stack(image_array)).float().to(input_tensor.device)
 
 
-# ──────────────────────────────────────────────────────────
-#  Visualization
-# ──────────────────────────────────────────────────────────
-def plot_samples(scenes, lensless_imgs, recons, metrics_list, save_path, n=8):
-    """Plot grid: Scene | Lensless | Reconstruction | Diff"""
-    n = min(n, len(scenes))
-    fig, axes = plt.subplots(4, n, figsize=(3.5 * n, 12), dpi=120)
+def convert_into_lensless_center(input_tensor, center_hw=128):
+    """
+    (B,3,128,128) tensor [0,1] → (B,3,128,128) center crop of lensless [0,1].
+    """
+    assert input_tensor.dim() == 4 and input_tensor.size(1) == 3
+    outs = []
+    with torch.no_grad():
+        x = input_tensor.detach().cpu().float().clamp(0.0, 1.0).numpy()
+        for i in range(x.shape[0]):
+            rgb = (x[i].transpose(1, 2, 0) * 255.0).round().astype(np.uint8)
+            y_full = convert_image_to_lensless_full(Image.fromarray(rgb, "RGB"))
+            y_center = center_crop_hwc(y_full, center_hw)
+            y_t = torch.from_numpy(y_center).permute(2, 0, 1).float() / 255.0
+            outs.append(y_t)
+    return torch.stack(outs, dim=0).to(input_tensor.device)
 
-    row_titles = ["Scene (GT)", "Lensless", "Reconstruction", "Diff (Recon - Scene)"]
 
-    for j in range(n):
-        scene = scenes[j].permute(1, 2, 0).cpu().numpy().clip(0, 1)
-        lens = lensless_imgs[j].permute(1, 2, 0).cpu().numpy().clip(0, 1)
-        recon = recons[j].permute(1, 2, 0).cpu().numpy().clip(0, 1)
-        diff = np.abs(recon - scene)
-        diff_norm = diff / (diff.max() + 1e-8)  # normalize for visibility
+# ═══════════════════════════════════════════════════════════
+#  Reconstruction: Lensless → Scene (ADAPTIVE WIENER)
+# ═══════════════════════════════════════════════════════════
+def reconstruct_an_image(image):
+    """
+    Full 256×256 lensless (HWC uint8 or float) → 128×128 reconstructed scene (HWC uint8).
 
-        for i, img in enumerate([scene, lens, recon, diff_norm]):
-            axes[i, j].imshow(img)
-            axes[i, j].axis("off")
-            if i == 0:
-                m = metrics_list[j]
-                axes[i, j].set_title(
-                    f"PSNR: {m['psnr']:.1f}\nSSIM: {m['ssim']:.3f}",
-                    fontsize=8,
-                )
+    Uses adaptive Wiener regularization: lambda = WIENER_FRACTION * max(|H|²)
+    This works correctly regardless of unitSensor.
+    """
+    image = np.array(image)
+    image = image.transpose(2, 0, 1).astype(np.float32)
 
-    for i, title in enumerate(row_titles):
-        axes[i, 0].annotate(
-            title, xy=(0, 0.5), xytext=(-10, 0),
-            xycoords="axes fraction", textcoords="offset points",
-            ha="right", va="center", fontsize=10, fontweight="bold",
-            rotation=90,
+    cache = _get_psf_fft()
+    psf_fft = cache["psf_fft"]
+    full_len = cache["full_len"]
+    wiener_denom = cache["wiener_denom"]
+    crop_img = make_center_cropper(numScenePix, full_len)
+
+    # Wiener deconvolution with adaptive regularization
+    xhat_fft = (
+        np.conjugate(psf_fft)
+        * np.fft.fft2(image, s=(full_len, full_len), axes=(1, 2))
+    ) / wiener_denom
+
+    xhat = crop_img(
+        np.fft.fftshift(
+            np.fft.ifft2(xhat_fft, axes=(1, 2)).real,
+            axes=(1, 2),
         )
-
-    plt.suptitle("Lensless Pipeline Quality Check", fontsize=14, fontweight="bold")
-    plt.tight_layout(rect=[0.03, 0, 1, 0.96])
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.savefig(save_path, bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_histograms(all_psnr, all_ssim, all_lpips, save_path):
-    """Plot distribution histograms of metrics."""
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4), dpi=120)
-
-    # PSNR
-    axes[0].hist(all_psnr, bins=20, color="#2196F3", edgecolor="white", alpha=0.8)
-    axes[0].axvline(np.mean(all_psnr), color="#F44336", linestyle="--", linewidth=2,
-                    label=f"Mean: {np.mean(all_psnr):.2f} dB")
-    axes[0].set_title("PSNR Distribution")
-    axes[0].set_xlabel("PSNR (dB)")
-    axes[0].set_ylabel("Count")
-    axes[0].legend()
-
-    # SSIM
-    if SSIM_AVAILABLE:
-        axes[1].hist(all_ssim, bins=20, color="#4CAF50", edgecolor="white", alpha=0.8)
-        axes[1].axvline(np.mean(all_ssim), color="#F44336", linestyle="--", linewidth=2,
-                        label=f"Mean: {np.mean(all_ssim):.4f}")
-        axes[1].set_title("SSIM Distribution")
-        axes[1].set_xlabel("SSIM")
-        axes[1].legend()
-    else:
-        axes[1].text(0.5, 0.5, "SSIM not available", ha="center", va="center",
-                     transform=axes[1].transAxes, fontsize=12, color="#999")
-
-    # LPIPS
-    if LPIPS_AVAILABLE and any(v > 0 for v in all_lpips):
-        axes[2].hist(all_lpips, bins=20, color="#9C27B0", edgecolor="white", alpha=0.8)
-        axes[2].axvline(np.mean(all_lpips), color="#F44336", linestyle="--", linewidth=2,
-                        label=f"Mean: {np.mean(all_lpips):.4f}")
-        axes[2].set_title("LPIPS Distribution (lower = better)")
-        axes[2].set_xlabel("LPIPS")
-        axes[2].legend()
-    else:
-        axes[2].text(0.5, 0.5, "LPIPS not available", ha="center", va="center",
-                     transform=axes[2].transAxes, fontsize=12, color="#999")
-
-    plt.suptitle("Lensless Pipeline — Metric Distributions", fontsize=13, fontweight="bold")
-    plt.tight_layout(rect=[0, 0, 1, 0.94])
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.savefig(save_path, bbox_inches="tight")
-    plt.close(fig)
-
-
-# ──────────────────────────────────────────────────────────
-#  Main
-# ──────────────────────────────────────────────────────────
-def tensor_to_pil(t):
-    """(3,H,W) float [0,1] tensor → PIL Image."""
-    arr = (t.clamp(0, 1).cpu().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
-    return Image.fromarray(arr, "RGB")
-
-
-def main():
-    args = parse_args()
-    device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available() else args.device if args.device != "auto" else "cpu")
-    print(f"Device: {device}")
-
-    os.makedirs(args.out, exist_ok=True)
-
-    # ── Disk output directories ──
-    # Saves precomputed images for fast loading during training later
-    #   out/scenes/01/       — original scenes (resized to secret_size)
-    #   out/lensless/01/     — lensless measurements (center 128×128)
-    #   out/recon_gt/01/     — ground truth reconstructions
-    scenes_dir = os.path.join(args.out, "scenes", "01")
-    lensless_dir = os.path.join(args.out, "lensless", "01")
-    recon_dir = os.path.join(args.out, "recon_gt", "01")
-    os.makedirs(scenes_dir, exist_ok=True)
-    os.makedirs(lensless_dir, exist_ok=True)
-    os.makedirs(recon_dir, exist_ok=True)
-
-    # Load images
-    transform = tvT.Compose([
-        tvT.Resize((args.secret_size, args.secret_size), interpolation=InterpolationMode.BICUBIC),
-        tvT.ToTensor(),
-    ])
-    full_dataset = datasets.ImageFolder(args.src, transform=transform)
-    n = min(args.n, len(full_dataset))
-    dataset = Subset(full_dataset, list(range(n)))
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
-
-    print(f"Testing {n} images from {args.src}")
-    print(f"Secret size: {args.secret_size}x{args.secret_size}")
-    print(f"Saving to disk: {args.out}/{{scenes,lensless,recon_gt}}/")
-
-    # LPIPS model
-    lpips_fn = None
-    if LPIPS_AVAILABLE:
-        lpips_fn = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
-
-    # Collect metrics
-    all_psnr, all_ssim, all_lpips = [], [], []
-    all_scenes, all_lensless, all_recons = [], [], []
-    metrics_list = []
-    global_idx = 0
-
-    # ══════════════════════════════════════════════════════
-    #  PASS 1: Scene → Lensless → Save to disk
-    # ══════════════════════════════════════════════════════
-    print(f"\n── Pass 1: Converting scenes to lensless and saving to disk ──")
-
-    for batch_idx, (images, _) in enumerate(loader):
-        images = images.to(device)
-
-        with torch.no_grad():
-            lensless = lenslessConverter.convert_into_lensless(images).to(device)
-
-        images_01 = images.clamp(0, 1)
-
-        for k in range(images.size(0)):
-            fname = f"{global_idx:05d}.png"
-            tensor_to_pil(images_01[k]).save(os.path.join(scenes_dir, fname))
-            tensor_to_pil(lensless[k]).save(os.path.join(lensless_dir, fname))
-            global_idx += 1
-
-        if (batch_idx + 1) % 5 == 0:
-            print(f"  Saved {global_idx}/{n} lensless images to disk")
-
-    print(f"  Done: {global_idx} images saved to {lensless_dir}")
-
-    # ══════════════════════════════════════════════════════
-    #  PASS 2: Read lensless from disk → Reconstruct → Metrics
-    # ══════════════════════════════════════════════════════
-    print(f"\n── Pass 2: Reading lensless from disk, reconstructing, measuring quality ──")
-
-    # Load saved lensless images from disk (just like training would)
-    lensless_transform = tvT.Compose([
-        tvT.ToTensor(),
-    ])
-    lensless_dataset = datasets.ImageFolder(
-        os.path.join(args.out, "lensless"), transform=lensless_transform,
     )
-    scene_dataset = datasets.ImageFolder(
-        os.path.join(args.out, "scenes"), transform=lensless_transform,
-    )
-    lensless_loader = DataLoader(lensless_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
-    scene_loader = DataLoader(scene_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
-    recon_idx = 0
-    for batch_idx, ((lensless_from_disk, _), (scenes_from_disk, _)) in enumerate(
-        zip(lensless_loader, scene_loader)
-    ):
-        lensless_from_disk = lensless_from_disk.to(device)
-        scenes_from_disk = scenes_from_disk.to(device)
-
-        # Reconstruct from the disk-loaded lensless images
-        with torch.no_grad():
-            recon = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(
-                lensless_from_disk
-            ).to(device)
-
-        scenes_01 = scenes_from_disk.clamp(0, 1)
-        recon_01 = recon.clamp(0, 1)
-
-        # Metrics: reconstruction (from disk lensless) vs original scene
-        psnr_vals = per_image_psnr(recon_01, scenes_01)
-        ssim_vals = per_image_ssim(recon_01, scenes_01)
-        lpips_vals = per_image_lpips(recon_01, scenes_01, lpips_fn)
-
-        all_psnr.extend(psnr_vals)
-        all_ssim.extend(ssim_vals)
-        all_lpips.extend(lpips_vals)
-
-        # Save reconstructions to disk
-        for k in range(recon_01.size(0)):
-            fname = f"{recon_idx:05d}.png"
-            tensor_to_pil(recon_01[k]).save(os.path.join(recon_dir, fname))
-            metrics_list.append({
-                "psnr": psnr_vals[k],
-                "ssim": ssim_vals[k],
-                "lpips": lpips_vals[k],
-            })
-            recon_idx += 1
-
-        # Store first batch for visualization
-        if batch_idx == 0:
-            all_scenes = scenes_01.cpu()
-            all_lensless = lensless_from_disk.cpu()
-            all_recons = recon_01.cpu()
-
-        if (batch_idx + 1) % 5 == 0:
-            print(f"  Reconstructed {recon_idx}/{n} images from disk")
-
-    # ── Summary ──
-    print(f"\n{'='*60}")
-    print(f"Lensless Pipeline Quality — {n} images")
-    print(f"{'='*60}")
-    print(f"  PSNR:  {np.mean(all_psnr):.2f} ± {np.std(all_psnr):.2f} dB")
-    print(f"         min: {np.min(all_psnr):.2f}  max: {np.max(all_psnr):.2f}")
-    if SSIM_AVAILABLE:
-        print(f"  SSIM:  {np.mean(all_ssim):.4f} ± {np.std(all_ssim):.4f}")
-        print(f"         min: {np.min(all_ssim):.4f}  max: {np.max(all_ssim):.4f}")
-    if LPIPS_AVAILABLE:
-        print(f"  LPIPS: {np.mean(all_lpips):.4f} ± {np.std(all_lpips):.4f}")
-        print(f"         min: {np.min(all_lpips):.4f}  max: {np.max(all_lpips):.4f}")
-    print(f"{'='*60}")
-
-    # ── Save CSV ──
-    csv_path = os.path.join(args.out, "per_image_metrics.csv")
-    with open(csv_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["image_idx", "psnr", "ssim", "lpips"])
-        writer.writeheader()
-        for i, m in enumerate(metrics_list):
-            writer.writerow({"image_idx": i, **m})
-    print(f"\nPer-image metrics saved: {csv_path}")
-
-    # ── Save summary ──
-    summary_path = os.path.join(args.out, "summary.txt")
-    with open(summary_path, "w") as f:
-        f.write(f"Lensless Pipeline Quality Check\n")
-        f.write(f"Source: {args.src}\n")
-        f.write(f"N images: {n}\n")
-        f.write(f"Secret size: {args.secret_size}x{args.secret_size}\n")
-        f.write(f"Device: {device}\n\n")
-        f.write(f"PSNR:  {np.mean(all_psnr):.2f} ± {np.std(all_psnr):.2f} dB\n")
-        f.write(f"       min: {np.min(all_psnr):.2f}  max: {np.max(all_psnr):.2f}\n")
-        if SSIM_AVAILABLE:
-            f.write(f"SSIM:  {np.mean(all_ssim):.4f} ± {np.std(all_ssim):.4f}\n")
-        if LPIPS_AVAILABLE:
-            f.write(f"LPIPS: {np.mean(all_lpips):.4f} ± {np.std(all_lpips):.4f}\n")
-    print(f"Summary saved: {summary_path}")
-
-    # ── Plots ──
-    plot_samples(
-        all_scenes, all_lensless, all_recons, metrics_list,
-        save_path=os.path.join(args.out, "sample_grid.png"),
-        n=min(8, len(all_scenes)),
-    )
-    print(f"Sample grid saved: {os.path.join(args.out, 'sample_grid.png')}")
-
-    plot_histograms(
-        all_psnr, all_ssim, all_lpips,
-        save_path=os.path.join(args.out, "metric_histograms.png"),
-    )
-    print(f"Histograms saved: {os.path.join(args.out, 'metric_histograms.png')}")
-
-    print(f"\nAll outputs in: {args.out}/")
+    # Normalize
+    eps = 1e-8
+    if np.any(xhat):
+        xhat = (xhat - xhat.min()) / max(xhat.max() - xhat.min(), eps)
+    xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
+    return (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
 
 
-if __name__ == "__main__":
-    main()
+# ═══════════════════════════════════════════════════════════
+#  V7 Postprocess: Center 128 → Reconstruct
+# ═══════════════════════════════════════════════════════════
+def partial_reconstruct_tensor_rev_V7_128(
+    lensless_center_batch,
+    renorm_after_paste=False,
+):
+    """
+    (B,3,128,128) lensless center crop → (B,3,128,128) reconstructed scene [0,1].
+
+    Pipeline per image:
+      1. Use center 128 patch as scene, forward to get full 256 lensless estimate
+      2. Paste original patch into center (feathered blend)
+      3. Reconstruct using adaptive Wiener filter
+      4. Return 128×128 scene
+    """
+    assert lensless_center_batch.dim() == 4 and lensless_center_batch.size(1) == 3
+    device = lensless_center_batch.device
+    B = lensless_center_batch.size(0)
+    outs = []
+    eps = 1e-8
+
+    with torch.no_grad():
+        for b in range(B):
+            patch = lensless_center_batch[b]
+
+            # Support [-1,1] or [0,1]
+            if patch.min().item() < -0.05 or patch.max().item() > 1.05:
+                patch01 = patch.clamp(-1, 1).mul(0.5).add(0.5)
+            else:
+                patch01 = patch.clamp(0, 1)
+
+            # To CPU numpy
+            patch_u8 = (patch01.detach().cpu().numpy() * 255.0).astype(np.uint8)
+            patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))
+
+            # Full lensless estimate from patch
+            y_est_full_u8 = convert_image_to_lensless_full(
+                Image.fromarray(patch_hwc_u8, "RGB")
+            )
+
+            # Paste original patch into center (feathered)
+            y_fused_u8 = paste_center_hwc_feather(
+                y_est_full_u8.copy(), patch_hwc_u8,
+            )
+
+            if renorm_after_paste:
+                y01 = y_fused_u8.astype(np.float32) / 255.0
+                cmin = y01.min(axis=(0, 1), keepdims=True)
+                cmax = y01.max(axis=(0, 1), keepdims=True)
+                y01 = (y01 - cmin) / np.maximum(cmax - cmin, eps)
+                y_fused_u8 = (y01 * 255.0).round().clip(0, 255).astype(np.uint8)
+
+            # Reconstruct (now uses adaptive Wiener)
+            rec_u8 = reconstruct_an_image(y_fused_u8)
+            rec01 = rec_u8.astype(np.float32) / 255.0
+            rec_chw = torch.from_numpy(
+                np.transpose(rec01, (2, 0, 1))
+            ).contiguous()
+            outs.append(rec_chw)
+
+    return torch.stack(outs, dim=0).to(device)
