@@ -27,8 +27,9 @@ from stego_run import (
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "div2k_swin_stego_v1"
-DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
+EXPERIMENT_NAME    = "coco_swin_stego_v1"
+DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/STEN_DATA_COCO_SUBSET/"
+# DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
 PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/"
 OUTPUT_ROOT        = "./training"
 
