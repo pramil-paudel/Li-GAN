@@ -57,7 +57,7 @@ HNET_CFG = dict(
 # ---- Reveal Network (Rnet) ----
 RNET_CFG = dict(
     embed_dim=128, depth=8, num_heads=8,
-    window_size=8, mlp_ratio=4.0, scale_hpf=0.8,
+    window_size=8, mlp_ratio=4.0, scale_hpf=0.55,
 )
 
 
