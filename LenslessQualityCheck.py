@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from torchvision import datasets, transforms as tvT
 from torchvision.transforms import InterpolationMode
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Subset, Dataset
 
 import lensless.lenslessConverterTwo as lenslessConverter
 
@@ -189,7 +189,7 @@ def plot_histograms(all_psnr, all_ssim, all_lpips, save_path):
 
 
 # ──────────────────────────────────────────────────────────
-#  Main
+#  Disk IO
 # ──────────────────────────────────────────────────────────
 def tensor_to_pil(t):
     """(3,H,W) float [0,1] tensor → PIL Image."""
@@ -197,6 +197,40 @@ def tensor_to_pil(t):
     return Image.fromarray(arr, "RGB")
 
 
+def save_lensless_npy(t, path):
+    """Save lensless tensor as raw float32 .npy without clipping or quantization."""
+    arr = t.detach().cpu().numpy().astype(np.float32)
+    np.save(path, arr)
+
+
+class LenslessNPYDataset(Dataset):
+    """Read saved lensless .npy files and matching scene PNG files."""
+
+    def __init__(self, lensless_dir, scenes_dir):
+        self.lensless_dir = Path(lensless_dir)
+        self.scenes_dir = Path(scenes_dir)
+        self.lensless_files = sorted(self.lensless_dir.glob("*.npy"))
+        self.scene_transform = tvT.ToTensor()
+
+    def __len__(self):
+        return len(self.lensless_files)
+
+    def __getitem__(self, idx):
+        lensless_path = self.lensless_files[idx]
+
+        lensless_np = np.load(lensless_path, allow_pickle=False)
+        lensless = torch.from_numpy(lensless_np).float()
+
+        scene_path = self.scenes_dir / f"{lensless_path.stem}.png"
+        scene = Image.open(scene_path).convert("RGB")
+        scene = self.scene_transform(scene)
+
+        return lensless, scene
+
+
+# ──────────────────────────────────────────────────────────
+#  Main
+# ──────────────────────────────────────────────────────────
 def main():
     args = parse_args()
     device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available() else args.device if args.device != "auto" else "cpu")
@@ -205,9 +239,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     # ── Disk output directories ──
-    # Saves precomputed images for fast loading during training later
+    # Saves precomputed data for fast loading during training later
     #   out/scenes/01/       — original scenes (resized to secret_size)
-    #   out/lensless/01/     — lensless measurements (center 128×128)
+    #   out/lensless/01/     — raw lensless measurements saved as .npy float32
     #   out/recon_gt/01/     — ground truth reconstructions
     scenes_dir = os.path.join(args.out, "scenes", "01")
     lensless_dir = os.path.join(args.out, "lensless", "01")
@@ -255,13 +289,16 @@ def main():
         images_01 = images.clamp(0, 1)
 
         for k in range(images.size(0)):
-            fname = f"{global_idx:05d}.png"
-            tensor_to_pil(images_01[k]).save(os.path.join(scenes_dir, fname))
-            tensor_to_pil(lensless[k]).save(os.path.join(lensless_dir, fname))
+            fname = f"{global_idx:05d}"
+            tensor_to_pil(images_01[k]).save(os.path.join(scenes_dir, f"{fname}.png"))
+
+            # CHANGED: save raw lensless tensor as .npy, no clamp, no PNG, no uint8
+            save_lensless_npy(lensless[k], os.path.join(lensless_dir, f"{fname}.npy"))
+
             global_idx += 1
 
         if (batch_idx + 1) % 5 == 0:
-            print(f"  Saved {global_idx}/{n} lensless images to disk")
+            print(f"  Saved {global_idx}/{n} lensless arrays to disk")
 
     print(f"  Done: {global_idx} images saved to {lensless_dir}")
 
@@ -270,23 +307,21 @@ def main():
     # ══════════════════════════════════════════════════════
     print(f"\n── Pass 2: Reading lensless from disk, reconstructing, measuring quality ──")
 
-    # Load saved lensless images from disk (just like training would)
-    lensless_transform = tvT.Compose([
-        tvT.ToTensor(),
-    ])
-    lensless_dataset = datasets.ImageFolder(
-        os.path.join(args.out, "lensless"), transform=lensless_transform,
+    # CHANGED: Load saved lensless .npy arrays from disk
+    lensless_dataset = LenslessNPYDataset(
+        lensless_dir=lensless_dir,
+        scenes_dir=scenes_dir,
     )
-    scene_dataset = datasets.ImageFolder(
-        os.path.join(args.out, "scenes"), transform=lensless_transform,
+
+    lensless_loader = DataLoader(
+        lensless_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=0,
     )
-    lensless_loader = DataLoader(lensless_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
-    scene_loader = DataLoader(scene_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     recon_idx = 0
-    for batch_idx, ((lensless_from_disk, _), (scenes_from_disk, _)) in enumerate(
-        zip(lensless_loader, scene_loader)
-    ):
+    for batch_idx, (lensless_from_disk, scenes_from_disk) in enumerate(lensless_loader):
         lensless_from_disk = lensless_from_disk.to(device)
         scenes_from_disk = scenes_from_disk.to(device)
 
