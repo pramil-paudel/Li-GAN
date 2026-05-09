@@ -28,7 +28,7 @@ from torchvision import datasets, transforms as tvT
 from torchvision.transforms import InterpolationMode
 from torch.utils.data import DataLoader, Subset, Dataset
 
-import lensless.lenslessConverterTwo as lenslessConverter
+import lensless.lenslessThree as lenslessConverter
 
 # Optional: LPIPS
 try:
