@@ -7,4 +7,5 @@
 
 #SBATCH -p gpu
 #SBATCH --gres="gpu:v100:1"
-python3 LenslessQualityCheck.py
+#python3 LenslessQualityCheck.py
+python3 LenslessGenerator.py
