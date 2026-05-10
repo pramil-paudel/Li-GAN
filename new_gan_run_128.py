@@ -1,30 +1,35 @@
 """
-new_gan_run_128.py — GAN refiner compatible with modified stego_run.py
-=====================================================================
+new_gan_run_128.py
+==================
 
-Compatible with the cleaned stego_run.py where:
-  - secrets are already precomputed lensless .npy tensors
-  - forward_h_r() does NOT perform lensless conversion
-  - forward_h_r() does NOT return reconstruction tensors anymore
+GAN refiner compatible with the modified stego_run.py.
 
-GAN behavior:
-  - Hnet/Rnet are frozen during GAN phase
-  - Rnet output is a recovered lensless measurement
-  - This file reconstructs only inside GAN phase:
-        recovered lensless  -> rev_partial
-        GT lensless .npy    -> clean reconstruction target
-  - G learns:
-        rev_partial -> clean reconstruction target
+Assumptions:
+  - stego_run.py now uses precomputed lensless .npy secrets
+  - forward_h_r() no longer performs on-the-fly lensless conversion
+  - forward_h_r() returns:
+        container, _, loss_H, rev_secret, None, loss_R, lensless
 
-Evaluation/report behavior:
-  - Reports baseline recovered reconstruction vs GT reconstruction
-  - Reports GAN output vs GT reconstruction
-  - Metrics: PSNR, SSIM, RMSE, LPIPS
-  - Writes grid + TXT + CSV reports
+GAN role:
+  - Hnet/Rnet are frozen during GAN training
+  - rev_secret is reconstructed into rev_partial
+  - GT lensless is reconstructed into clean_target
+  - GAN learns:
+        rev_partial  ->  clean_target
+
+Evaluation/report design:
+  - GRID is always saved whenever report is run
+  - GRID is qualitative only
+  - Overall report uses only:
+        Avg PSNR
+        Avg LPIPS
+  - Baseline:
+        recovered reconstructed vs GT reconstructed
+  - GAN:
+        GAN output vs GT reconstructed
 """
 
 import os
-import csv
 
 import matplotlib
 import numpy as np
@@ -43,7 +48,6 @@ from torchvision.models import vgg16, VGG16_Weights
 
 import lensless.lenslessThree as lenslessConverter
 from stego_run import forward_h_r, print_log
-from stego.Stego_Utlis import compute_metrics
 from stego.SimpleGANTwo import (
     ConditionalGenerator,
     MultiScaleDiscriminator,
@@ -80,19 +84,15 @@ def _scalar(v):
 
 def _to_grid_img(t):
     """
-    Display helper matching stego_run.py behavior.
+    Display helper matched to stego_run.py behavior.
 
     Important:
-      Do NOT min-max normalize each image here.
-      Per-image min-max normalization changes color/contrast and makes
-      the GAN grid look different from the stego_run validation grid.
-
-    Behavior:
-      - if tensor looks like [-1,1], convert to [0,1]
+      - do NOT per-image min-max normalize
+      - if input looks like [-1,1], convert to [0,1]
       - otherwise assume [0,1]
-      - clip only for display
     """
     a = t.detach().cpu()
+
     if a.ndim == 4 and a.size(1) in (1, 3):
         a = a[0]
     if a.ndim == 3 and a.size(0) in (1, 3):
@@ -108,15 +108,12 @@ def _to_grid_img(t):
 
 def _batch_to_tensor(batch, device):
     """
-    Handles ImageFolder batches and LenslessNPYSecretDataset batches.
+    Handles batches from:
+      - ImageFolder: (img, label)
+      - LenslessNPYSecretDataset train: tensor
+      - LenslessNPYSecretDataset val/test: (lensless, gt_secret)
 
-    If batch is:
-        tensor
-    returns tensor.
-
-    If batch is:
-        (tensor, label) or (lensless_tensor, gt_secret_tensor)
-    returns batch[0].
+    We always want the first tensor payload.
     """
     x = batch[0] if isinstance(batch, (list, tuple)) else batch
     return x.to(device, non_blocking=True)
@@ -136,32 +133,10 @@ def get_lpips_fn(device):
     return _lpips_net
 
 
-def batch_lpips(pred01, target01, device):
-    """
-    Mean LPIPS over a batch.
-
-    Inputs:
-        pred01, target01 in [0,1]
-    """
-    fn = get_lpips_fn(device)
-    if fn is None:
-        return 0.0
-
-    pred_m11 = pred01.clamp(0, 1).mul(2).sub(1)
-    targ_m11 = target01.clamp(0, 1).mul(2).sub(1)
-
-    with torch.no_grad():
-        score = fn(pred_m11, targ_m11)
-
-    return score.mean().item()
-
-
 def per_image_lpips(pred01, target01, device):
     """
-    Per-image LPIPS list.
-
-    Inputs:
-        pred01, target01 in [0,1]
+    Returns per-image LPIPS values.
+    Inputs must be in [0,1].
     """
     fn = get_lpips_fn(device)
     if fn is None:
@@ -176,7 +151,7 @@ def per_image_lpips(pred01, target01, device):
     return [float(v) for v in score.detach().cpu()]
 
 
-# ─────────────────────────── running average ──────────────────────────────────
+# ─────────────────────────── averages ─────────────────────────────────────────
 
 class Avg:
     def __init__(self):
@@ -200,6 +175,7 @@ def gan_swapped_zip(cover_loader, secret_loader, seed: int):
     secret loader that returns precomputed lensless .npy tensors.
     """
     rng = np.random.default_rng(seed)
+
     secret_batches = [b for b in secret_loader]
     idxs = np.arange(len(secret_batches))
     rng.shuffle(idxs)
@@ -212,14 +188,12 @@ def gan_swapped_zip(cover_loader, secret_loader, seed: int):
 # ─────────────────────────── loss functions ───────────────────────────────────
 
 def charbonnier_loss(pred, target, eps=1e-6):
-    """Charbonnier loss — smooth L1 that does not vanish near zero."""
     return torch.sqrt((pred - target) ** 2 + eps ** 2).mean()
 
 
 def wavelet_loss(pred, target):
     """
     Haar wavelet decomposition loss.
-    Penalises LL structure, LH/HL edges, and HH texture separately.
     """
     def haar_2d(x):
         ll = (x[:, :, 0::2, 0::2] + x[:, :, 0::2, 1::2] +
@@ -244,8 +218,10 @@ def wavelet_loss(pred, target):
 
 
 def spectral_consistency_loss(pred, target, cutoff_frac=0.3):
-    """FFT magnitude consistency in the LF band."""
-    B, C, H, W = pred.shape
+    """
+    FFT magnitude consistency in a low-frequency band.
+    """
+    _, C, H, W = pred.shape
     cy, cx = H // 2, W // 2
     r_max = min(cy, cx)
 
@@ -270,13 +246,16 @@ def spectral_consistency_loss(pred, target, cutoff_frac=0.3):
 # ─────────────────────────── perceptual loss ──────────────────────────────────
 
 class VGGPerceptual(torch.nn.Module):
-    """VGG16 perceptual loss with resize to 224 for feature-scale stability."""
+    """
+    Multi-block VGG16 perceptual feature extractor.
+    """
 
     _CUT = [4, 9, 16, 23]
     _WEIGHTS = [0.1, 0.2, 0.4, 0.3]
 
     def __init__(self, resize_to_224=True):
         super().__init__()
+
         vgg = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features.eval()
         for p in vgg.parameters():
             p.requires_grad_(False)
@@ -288,6 +267,7 @@ class VGGPerceptual(torch.nn.Module):
             torch.nn.Sequential(*[vgg[i] for i in range(cuts[1] + 1, cuts[2] + 1)]),
             torch.nn.Sequential(*[vgg[i] for i in range(cuts[2] + 1, cuts[3] + 1)]),
         ])
+
         self.resize_to_224 = resize_to_224
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
@@ -308,7 +288,10 @@ class VGGPerceptual(torch.nn.Module):
 
 
 def perceptual_loss(vgg: VGGPerceptual, x01: torch.Tensor, y01: torch.Tensor) -> torch.Tensor:
-    """Multi-scale perceptual + CbCr chrominance."""
+    """
+    Perceptual feature loss + chroma consistency.
+    Inputs in [0,1].
+    """
     if vgg is None:
         return torch.tensor(0.0, device=x01.device)
 
@@ -332,27 +315,19 @@ def add_instance_noise(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return x + sigma * torch.randn_like(x)
 
 
-# ─────────────────────────── GAN input creation ───────────────────────────────
+# ─────────────────────────── make GAN training pair ───────────────────────────
 
 def make_gan_pair_from_stego(Hnet, Rnet, covers, secrets, device):
     """
-    Create GAN input/target pair using the modified stego_run.py.
+    Uses the modified stego_run.py forward_h_r() and reconstructs inside GAN phase.
 
-    Modified forward_h_r() returns:
-        container, _, _, rev_secret, None, _, lensless
-
-    Here:
-        rev_secret = recovered lensless signal from Rnet
-        lensless   = GT precomputed lensless .npy target
-
-    GAN input:
-        rev_partial = reconstruct(rev_secret)
-
-    GAN target:
-        clean_target = reconstruct(lensless)
+    Returns:
+      container
+      rev_secret      : recovered lensless signal
+      rev_partial     : reconstruction from recovered lensless
+      clean_target    : reconstruction from GT lensless
     """
     if hasattr(Rnet, "use_center_weight"):
-        # Match stego_run.py eval behavior exactly.
         Rnet.use_center_weight = True
 
     with torch.no_grad():
@@ -378,10 +353,7 @@ def make_gan_pair_from_stego(Hnet, Rnet, covers, secrets, device):
 
 def compute_curriculum(epoch, total):
     """
-    GAN curriculum.
-
-    Phase 1: reconstruction losses only.
-    Phase 2: adversarial and feature matching ramp in.
+    Two-phase GAN curriculum.
     """
     t = epoch / max(total - 1, 1)
     pivot = 0.20
@@ -406,11 +378,13 @@ def compute_curriculum(epoch, total):
 
 
 def compute_d_controls(epoch):
-    """D trains every 2 batches with mild noise."""
+    """
+    Mild discriminator schedule.
+    """
     return 2, 0.005
 
 
-# ─────────────────────────── training history ─────────────────────────────────
+# ─────────────────────────── history ──────────────────────────────────────────
 
 @dataclass
 class GanHistory:
@@ -466,7 +440,6 @@ def gan_train_epoch(
     Hnet.eval()
     Rnet.eval()
     if hasattr(Rnet, "use_center_weight"):
-        # Match stego_run.py validation/test grid behavior.
         Rnet.use_center_weight = True
     G.train()
     D.train()
@@ -601,7 +574,7 @@ def gan_train_epoch(
         writer.add_scalar("gan/fm_term", _scalar(fm), step)
 
     msg = f"[GAN Epoch {epoch}] G: {Gm.avg:.4f} | D: {Dm.avg:.4f}"
-    print_log(msg, logPath, debug=opt.debug)
+    print_log(msg, logPath, debug=getattr(opt, "debug", False))
     writer.add_scalar("gan/G_loss_avg", Gm.avg, epoch)
     writer.add_scalar("gan/D_loss_avg", Dm.avg, epoch)
 
@@ -620,58 +593,109 @@ def gan_train_epoch(
     }
 
 
-# ─────────────────────────── full eval/report ─────────────────────────────────
+# ─────────────────────────── grid plotting ────────────────────────────────────
 
-def _mean(values):
-    return float(np.mean(values)) if len(values) > 0 else 0.0
+def plot_grid_gan(
+    cover,
+    cont,
+    secret_clean,
+    rev_partial,
+    gan_out,
+    save_path,
+    n=6,
+    summary=None,
+):
+    """
+    Qualitative grid only.
 
+    Rows:
+      Cover
+      Container
+      GT Reconstructed
+      Recovered Reconstructed
+      GAN Output
 
-def _write_report_files(kind, epoch, outdir, summary, rows):
-    os.makedirs(outdir, exist_ok=True)
-
-    txt_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_report.txt")
-    csv_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_per_image_metrics.csv")
-
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write(f"GAN Evaluation Report — {kind} — epoch {epoch}\n")
-        f.write("=" * 72 + "\n\n")
-
-        f.write("Comparison target\n")
-        f.write("  GT reconstructed image = partial_reconstruct_tensor_rev_V7_128(GT lensless .npy)\n")
-        f.write("  Recovered reconstructed image = partial_reconstruct_tensor_rev_V7_128(Rnet(container))\n")
-        f.write("  GAN output = G(recovered reconstructed image)\n\n")
-
-        f.write("Baseline: recovered reconstructed vs GT reconstructed\n")
-        f.write(f"  PSNR  : {summary['base_psnr']:.4f} dB\n")
-        f.write(f"  SSIM  : {summary['base_ssim']:.4f}\n")
-        f.write(f"  RMSE  : {summary['base_rmse']:.6f}\n")
-        f.write(f"  LPIPS : {summary['base_lpips']:.6f}\n\n")
-
-        f.write("GAN: GAN output vs GT reconstructed\n")
-        f.write(f"  PSNR  : {summary['gan_psnr']:.4f} dB\n")
-        f.write(f"  SSIM  : {summary['gan_ssim']:.4f}\n")
-        f.write(f"  RMSE  : {summary['gan_rmse']:.6f}\n")
-        f.write(f"  LPIPS : {summary['gan_lpips']:.6f}\n\n")
-
-        f.write("Improvement: GAN - baseline\n")
-        f.write(f"  ΔPSNR  : {summary['gan_psnr'] - summary['base_psnr']:.4f} dB\n")
-        f.write(f"  ΔSSIM  : {summary['gan_ssim'] - summary['base_ssim']:.4f}\n")
-        f.write(f"  ΔRMSE  : {summary['gan_rmse'] - summary['base_rmse']:.6f}\n")
-        f.write(f"  ΔLPIPS : {summary['gan_lpips'] - summary['base_lpips']:.6f}\n")
-
-    fieldnames = [
-        "image_idx",
-        "base_psnr", "base_ssim", "base_rmse", "base_lpips",
-        "gan_psnr", "gan_ssim", "gan_rmse", "gan_lpips",
-        "delta_psnr", "delta_ssim", "delta_rmse", "delta_lpips",
+    No per-image metric boxes.
+    """
+    titles = [
+        "Cover",
+        "Container",
+        "GT Reconstructed",
+        "Recovered Reconstructed",
+        "GAN Output",
     ]
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    n = min(n, cover.size(0))
 
-    return txt_path, csv_path
+    def _to_128(t):
+        if t.shape[-1] != 128 or t.shape[-2] != 128:
+            return F.interpolate(t, size=(128, 128), mode="bilinear", align_corners=False)
+        return t
 
+    cover_128 = _to_128(cover.detach()).clamp(0, 1)
+    cont_128 = _to_128(cont.detach()).clamp(0, 1)
+    secret_128 = _to_128(secret_clean.detach()).clamp(0, 1)
+    partial_128 = _to_128(rev_partial.detach()).clamp(0, 1)
+    gan_128 = _to_128(gan_out.detach()).clamp(0, 1)
+
+    stacks = [cover_128, cont_128, secret_128, partial_128, gan_128]
+
+    rows = len(stacks)
+    fig, axes = plt.subplots(rows, n, figsize=(4 * n, 3 * rows), dpi=110)
+    fig.patch.set_facecolor("#f8f9fa")
+
+    if rows == 1:
+        axes = np.array([axes])
+    if n == 1:
+        axes = axes.reshape(rows, 1)
+
+    for i, (row_title, stack) in enumerate(zip(titles, stacks)):
+        for j in range(n):
+            ax = axes[i, j]
+            ax.axis("off")
+            ax.set_facecolor("#ffffff")
+            ax.imshow(_to_grid_img(stack[j]), interpolation="nearest")
+
+            if i == 0:
+                ax.set_title(f"#{j + 1}", fontsize=11)
+
+        axes[i, 0].annotate(
+            row_title,
+            xy=(0, 0.5),
+            xytext=(-42, 0),
+            xycoords="axes fraction",
+            textcoords="offset points",
+            ha="right",
+            va="center",
+            fontsize=10,
+            fontweight="bold",
+        )
+
+    if summary is None:
+        fig.suptitle(
+            "GAN Grid",
+            fontsize=14,
+            y=0.995,
+            fontweight="bold",
+        )
+    else:
+        fig.suptitle(
+            f"GAN Grid  |  "
+            f"Base PSNR {summary['base_psnr']:.2f} dB  "
+            f"Base LPIPS {summary['base_lpips']:.4f}  |  "
+            f"GAN PSNR {summary['gan_psnr']:.2f} dB  "
+            f"GAN LPIPS {summary['gan_lpips']:.4f}",
+            fontsize=13,
+            y=0.995,
+            fontweight="bold",
+        )
+
+    plt.tight_layout(pad=1.4, h_pad=1.0)
+    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+    plt.savefig(save_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ─────────────────────────── eval/report ──────────────────────────────────────
 
 def gan_eval_report(
     kind,
@@ -690,29 +714,31 @@ def gan_eval_report(
     """
     Full evaluation over a loader.
 
-    Reports:
-      Baseline: recovered reconstructed image vs GT reconstructed image
-      GAN:      GAN output vs GT reconstructed image
+    Computes only overall averages:
+      Baseline:
+        recovered reconstructed vs GT reconstructed
+        -> avg PSNR, avg LPIPS
 
-    Metrics:
-      PSNR, SSIM, RMSE, LPIPS
+      GAN:
+        GAN output vs GT reconstructed
+        -> avg PSNR, avg LPIPS
+
+    Always saves one qualitative grid from the first batch.
     """
     Hnet.eval()
     Rnet.eval()
     if hasattr(Rnet, "use_center_weight"):
-        # Match stego_run.py validation/test grid behavior.
         Rnet.use_center_weight = True
     G.eval()
 
     os.makedirs(outdir, exist_ok=True)
 
-    accum = {
-        "base_psnr": [], "base_ssim": [], "base_rmse": [], "base_lpips": [],
-        "gan_psnr": [], "gan_ssim": [], "gan_rmse": [], "gan_lpips": [],
-    }
-    rows = []
-    global_idx = 0
-    first_batch_saved = False
+    base_psnrs = []
+    base_lpips = []
+    gan_psnrs = []
+    gan_lpips = []
+
+    first_pack = None
 
     with torch.no_grad():
         for batch_i, (cb, sb) in enumerate(zip(cover_loader, secret_loader)):
@@ -732,75 +758,82 @@ def gan_eval_report(
             rev_partial = rev_partial.clamp(0, 1)
             gan_out = gan_out.clamp(0, 1)
 
-            base_mets = compute_metrics(clean_target, rev_partial)
-            gan_mets = compute_metrics(clean_target, gan_out)
+            # Baseline PSNR
+            mse_base = (rev_partial - clean_target).pow(2).flatten(1).mean(1)
+            psnr_base = -10.0 * torch.log10(mse_base + 1e-10)
+            base_psnrs.extend([float(v) for v in psnr_base.detach().cpu()])
 
-            base_lpips_vals = per_image_lpips(rev_partial, clean_target, device)
-            gan_lpips_vals = per_image_lpips(gan_out, clean_target, device)
+            # GAN PSNR
+            mse_gan = (gan_out - clean_target).pow(2).flatten(1).mean(1)
+            psnr_gan = -10.0 * torch.log10(mse_gan + 1e-10)
+            gan_psnrs.extend([float(v) for v in psnr_gan.detach().cpu()])
 
-            bs = covers.size(0)
-            for k in range(bs):
-                b = base_mets[k]
-                g = gan_mets[k]
-                b_lp = float(base_lpips_vals[k])
-                g_lp = float(gan_lpips_vals[k])
+            # LPIPS
+            base_lpips.extend(per_image_lpips(rev_partial, clean_target, device))
+            gan_lpips.extend(per_image_lpips(gan_out, clean_target, device))
 
-                row = {
-                    "image_idx": global_idx,
-                    "base_psnr": float(b["PSNR"]),
-                    "base_ssim": float(b["SSIM"]),
-                    "base_rmse": float(b["RMSE"]),
-                    "base_lpips": b_lp,
-                    "gan_psnr": float(g["PSNR"]),
-                    "gan_ssim": float(g["SSIM"]),
-                    "gan_rmse": float(g["RMSE"]),
-                    "gan_lpips": g_lp,
-                }
-                row["delta_psnr"] = row["gan_psnr"] - row["base_psnr"]
-                row["delta_ssim"] = row["gan_ssim"] - row["base_ssim"]
-                row["delta_rmse"] = row["gan_rmse"] - row["base_rmse"]
-                row["delta_lpips"] = row["gan_lpips"] - row["base_lpips"]
-                rows.append(row)
-
-                for key in accum:
-                    accum[key].append(row[key])
-
-                global_idx += 1
-
-            if not first_batch_saved:
-                save_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_b0.png")
-                plot_grid_gan(
-                    cover=covers,
-                    cont=container,
-                    secret_clean=clean_target,
-                    rev_partial=rev_partial,
-                    gan_out=gan_out,
-                    save_path=save_path,
-                    n=min(5, covers.size(0)),
+            # First batch for qualitative grid
+            if first_pack is None:
+                first_pack = (
+                    covers.detach().cpu(),
+                    container.detach().cpu(),
+                    clean_target.detach().cpu(),
+                    rev_partial.detach().cpu(),
+                    gan_out.detach().cpu(),
                 )
-                print_log(f"[GAN {kind}] wrote {save_path}", logPath, debug=False)
-                first_batch_saved = True
 
-    summary = {k: _mean(v) for k, v in accum.items()}
-    txt_path, csv_path = _write_report_files(kind, epoch, outdir, summary, rows)
+    summary = {
+        "base_psnr": float(np.mean(base_psnrs)) if len(base_psnrs) > 0 else 0.0,
+        "base_lpips": float(np.mean(base_lpips)) if len(base_lpips) > 0 else 0.0,
+        "gan_psnr": float(np.mean(gan_psnrs)) if len(gan_psnrs) > 0 else 0.0,
+        "gan_lpips": float(np.mean(gan_lpips)) if len(gan_lpips) > 0 else 0.0,
+    }
+
+    txt_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_report.txt")
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(f"GAN Evaluation Report — {kind} — epoch {epoch}\n")
+        f.write("=" * 60 + "\n\n")
+
+        f.write("Baseline: recovered reconstructed vs GT reconstructed\n")
+        f.write(f"  Avg PSNR  : {summary['base_psnr']:.4f} dB\n")
+        f.write(f"  Avg LPIPS : {summary['base_lpips']:.6f}\n\n")
+
+        f.write("GAN: GAN output vs GT reconstructed\n")
+        f.write(f"  Avg PSNR  : {summary['gan_psnr']:.4f} dB\n")
+        f.write(f"  Avg LPIPS : {summary['gan_lpips']:.6f}\n\n")
+
+        f.write("Improvement (GAN - Baseline)\n")
+        f.write(f"  ΔPSNR  : {summary['gan_psnr'] - summary['base_psnr']:.4f} dB\n")
+        f.write(f"  ΔLPIPS : {summary['gan_lpips'] - summary['base_lpips']:.6f}\n")
 
     if writer is not None:
         writer.add_scalar(f"gan_report/{kind}_base_psnr", summary["base_psnr"], epoch)
-        writer.add_scalar(f"gan_report/{kind}_base_ssim", summary["base_ssim"], epoch)
-        writer.add_scalar(f"gan_report/{kind}_base_rmse", summary["base_rmse"], epoch)
         writer.add_scalar(f"gan_report/{kind}_base_lpips", summary["base_lpips"], epoch)
         writer.add_scalar(f"gan_report/{kind}_gan_psnr", summary["gan_psnr"], epoch)
-        writer.add_scalar(f"gan_report/{kind}_gan_ssim", summary["gan_ssim"], epoch)
-        writer.add_scalar(f"gan_report/{kind}_gan_rmse", summary["gan_rmse"], epoch)
         writer.add_scalar(f"gan_report/{kind}_gan_lpips", summary["gan_lpips"], epoch)
 
+    if first_pack is not None:
+        covers_cpu, container_cpu, clean_cpu, partial_cpu, gan_cpu = first_pack
+        save_path = os.path.join(outdir, f"{kind}_GAN_epoch_{epoch}_b0.png")
+
+        plot_grid_gan(
+            cover=covers_cpu,
+            cont=container_cpu,
+            secret_clean=clean_cpu,
+            rev_partial=partial_cpu,
+            gan_out=gan_cpu,
+            save_path=save_path,
+            n=min(5, covers_cpu.size(0)),
+            summary=summary,
+        )
+
+        print_log(f"[GAN {kind}] wrote grid {save_path}", logPath, debug=False)
+
     print_log(
-        f"[GAN {kind}] epoch {epoch} report | "
-        f"BASE: PSNR {summary['base_psnr']:.2f} SSIM {summary['base_ssim']:.3f} "
-        f"RMSE {summary['base_rmse']:.4f} LPIPS {summary['base_lpips']:.4f} | "
-        f"GAN: PSNR {summary['gan_psnr']:.2f} SSIM {summary['gan_ssim']:.3f} "
-        f"RMSE {summary['gan_rmse']:.4f} LPIPS {summary['gan_lpips']:.4f} | "
-        f"report: {txt_path} | csv: {csv_path}",
+        f"[GAN {kind}] epoch {epoch} | "
+        f"BASE: PSNR {summary['base_psnr']:.2f} dB  LPIPS {summary['base_lpips']:.4f} | "
+        f"GAN: PSNR {summary['gan_psnr']:.2f} dB  LPIPS {summary['gan_lpips']:.4f} | "
+        f"report: {txt_path}",
         logPath,
         debug=False,
     )
@@ -808,14 +841,13 @@ def gan_eval_report(
     return summary
 
 
-# Backward-compatible one-batch/full-report wrapper.
 def gan_eval_once(kind, epoch, cover_loader, secret_loader,
                   Hnet, Rnet, G, device, outdir, logPath):
     """
-    Compatibility wrapper for old main.py.
+    Backward-compatible wrapper.
 
-    For val: runs report every REPORT_EVERY epochs, plus epoch 0.
-    For test: always runs report.
+    - test: always runs
+    - val: runs at epoch 0 and every REPORT_EVERY epochs
     """
     should_run = (kind.lower() == "test") or (epoch == 0) or ((epoch + 1) % REPORT_EVERY == 0)
     if not should_run:
@@ -836,140 +868,10 @@ def gan_eval_once(kind, epoch, cover_loader, secret_loader,
     )
 
 
-# ─────────────────────────── plotting ─────────────────────────────────────────
+# ─────────────────────────── training plot ────────────────────────────────────
 
-def plot_grid_gan(cover, cont, secret_clean, rev_partial, gan_out,
-                  save_path, n=6, crop_border: int = 0, force_range: str = None):
-
-    titles = ["Cover", "Container", "GT Reconstructed", "Recovered Reconstructed", "GAN Output"]
-    n = min(n, cover.size(0))
-
-    def _to_128(t):
-        if t.shape[-1] != 128 or t.shape[-2] != 128:
-            return F.interpolate(t, size=(128, 128), mode="bilinear", align_corners=False)
-        return t
-
-    cover_128 = _to_128(cover.detach())
-    cont_128 = _to_128(cont.detach())
-    secret_128 = _to_128(secret_clean.detach()).clamp(0, 1)
-    partial_128 = _to_128(rev_partial.detach()).clamp(0, 1)
-    gan_128 = _to_128(gan_out.detach()).clamp(0, 1)
-
-    stacks = [cover_128, cont_128, secret_128, partial_128, gan_128]
-
-    # GAN vs GT reconstructed
-    gan_mets = compute_metrics(secret_128[:n], gan_128[:n], crop_border=crop_border, force_range=force_range)
-    gan_psnrs = np.array([m["PSNR"] for m in gan_mets], dtype=float)
-    gan_ssims = np.array([m["SSIM"] for m in gan_mets], dtype=float)
-    gan_rmses = np.array([m["RMSE"] for m in gan_mets], dtype=float)
-    gan_lpips = np.array(per_image_lpips(gan_128[:n], secret_128[:n], secret_128.device), dtype=float)
-
-    # Baseline recovered reconstruction vs GT reconstructed
-    base_mets = compute_metrics(secret_128[:n], partial_128[:n], crop_border=crop_border, force_range=force_range)
-    base_psnrs = np.array([m["PSNR"] for m in base_mets], dtype=float)
-    base_ssims = np.array([m["SSIM"] for m in base_mets], dtype=float)
-    base_rmses = np.array([m["RMSE"] for m in base_mets], dtype=float)
-    base_lpips = np.array(per_image_lpips(partial_128[:n], secret_128[:n], secret_128.device), dtype=float)
-
-    r = len(stacks) + 1
-    fig, axes = plt.subplots(r, n, figsize=(4 * n, 3 * r), dpi=110)
-    fig.patch.set_facecolor("#f8f9fa")
-
-    if r == 1:
-        axes = np.array([axes])
-    if n == 1:
-        axes = axes.reshape(r, 1)
-
-    for i, (row_title, stack) in enumerate(zip(titles, stacks)):
-        for j in range(n):
-            ax = axes[i, j]
-            ax.axis("off")
-            ax.set_facecolor("#ffffff")
-            ax.imshow(_to_grid_img(stack[j]), interpolation="nearest")
-            if i == 0:
-                ax.set_title(f"#{j + 1}", fontsize=11)
-
-        axes[i, 0].annotate(
-            row_title,
-            xy=(0, 0.5),
-            xytext=(-42, 0),
-            xycoords="axes fraction",
-            textcoords="offset points",
-            ha="right",
-            va="center",
-            fontsize=10,
-            fontweight="bold",
-        )
-
-    i = r - 1
-    for j in range(n):
-        ax = axes[i, j]
-        ax.clear()
-        ax.axis("off")
-        ax.set_facecolor("#f8f9fa")
-
-        d_psnr = gan_psnrs[j] - base_psnrs[j]
-        d_ssim = gan_ssims[j] - base_ssims[j]
-        d_rmse = gan_rmses[j] - base_rmses[j]
-        d_lpips = gan_lpips[j] - base_lpips[j]
-
-        sign_psnr = "+" if d_psnr >= 0 else ""
-        sign_ssim = "+" if d_ssim >= 0 else ""
-        sign_rmse = "+" if d_rmse >= 0 else ""
-        sign_lpips = "+" if d_lpips >= 0 else ""
-
-        txt = (
-            f"GAN  PSNR : {gan_psnrs[j]:.2f} dB ({sign_psnr}{d_psnr:.2f})\n"
-            f"GAN  SSIM : {gan_ssims[j]:.3f} ({sign_ssim}{d_ssim:.3f})\n"
-            f"GAN  RMSE : {gan_rmses[j]:.4f} ({sign_rmse}{d_rmse:.4f})\n"
-            f"GAN  LPIPS: {gan_lpips[j]:.4f} ({sign_lpips}{d_lpips:.4f})\n"
-            f"Base PSNR : {base_psnrs[j]:.2f} dB\n"
-            f"Base SSIM : {base_ssims[j]:.3f}\n"
-            f"Base RMSE : {base_rmses[j]:.4f}\n"
-            f"Base LPIPS: {base_lpips[j]:.4f}"
-        )
-        ax.text(
-            0.03,
-            0.95,
-            txt,
-            transform=ax.transAxes,
-            va="top",
-            ha="left",
-            family="monospace",
-            fontsize=8.5,
-            linespacing=1.10,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#d9d9d9"),
-        )
-
-    axes[i, 0].annotate(
-        "Metrics\n(vs GT Recon)",
-        xy=(0, 0.5),
-        xytext=(-42, 0),
-        xycoords="axes fraction",
-        textcoords="offset points",
-        ha="right",
-        va="center",
-        fontsize=10,
-        fontweight="bold",
-    )
-
-    fig.suptitle(
-        f"GAN Grid — GAN PSNR {gan_psnrs.mean():.2f} dB  SSIM {gan_ssims.mean():.3f}  "
-        f"LPIPS {gan_lpips.mean():.4f}  |  "
-        f"Base PSNR {base_psnrs.mean():.2f} dB  SSIM {base_ssims.mean():.3f}  "
-        f"LPIPS {base_lpips.mean():.4f}",
-        fontsize=13,
-        y=0.995,
-        fontweight="bold",
-    )
-
-    plt.tight_layout(pad=1.6, h_pad=1.2)
-    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
-    plt.savefig(save_path, bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_gan_training(history, outdir, fname="gan_training_curves.png", keep_every_epoch=False, epoch=None):
+def plot_gan_training(history, outdir, fname="gan_training_curves.png",
+                      keep_every_epoch=False, epoch=None):
     mpl.rcParams.update({
         "font.size": 12,
         "font.family": "DejaVu Sans",
@@ -1038,7 +940,7 @@ def plot_gan_training(history, outdir, fname="gan_training_curves.png", keep_eve
     return save_path
 
 
-# ─────────────────────────── build ────────────────────────────────────────────
+# ─────────────────────────── build GAN ────────────────────────────────────────
 
 def build_gan(device, opt):
     G = ConditionalGenerator(base=64, style_dim=512).to(device)
