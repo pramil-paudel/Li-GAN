@@ -40,7 +40,7 @@ GAN_EPOCHS         = 100
 BATCH_SIZE         = 4
 LR                 = 1e-4
 BETA               = 0.50
-GAN_ONLY           = True
+GAN_ONLY           = False
 # ---- GAN ----
 GAN_LR             = 1e-4
 GAN_LAMBDA_L1      = 8.0

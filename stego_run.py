@@ -7,6 +7,11 @@
 #   - Original secret RGB images are preserved only for validation/test grid visualization.
 #   - No on-the-fly convert_into_lensless() during training/evaluation.
 #   - Reconstruction is used only for first-batch validation/test grid generation.
+#
+# Added:
+#   - Cover/container SSIM tracking.
+#   - Secret-lensless SSIM tracking.
+#   - Same PSNR/SSIM 2-panel plot style as the original HidingUNet/RevealNet baseline.
 
 import os
 from pathlib import Path
@@ -34,6 +39,14 @@ try:
     LPIPS_AVAILABLE = True
 except ImportError:
     LPIPS_AVAILABLE = False
+
+# Try importing SSIM backend (install: pip install pytorch-msssim)
+try:
+    from pytorch_msssim import ssim as msssim_ssim
+    SSIM_AVAILABLE = True
+except ImportError:
+    msssim_ssim = None
+    SSIM_AVAILABLE = False
 
 
 SECRET_SIZE = (128, 128)
@@ -78,6 +91,8 @@ class StegoHistory:
             "loss_total": [],
             "psnr_cover": [],
             "psnr_secret": [],
+            "ssim_cover": [],
+            "ssim_secret": [],
             "lpips_cover": [],
         }
 
@@ -86,12 +101,24 @@ class StegoHistory:
         self.train["loss_R"].append(loss_R)
         self.train["loss_total"].append(loss_total)
 
-    def append_val(self, loss_H, loss_R, loss_total, psnr_cover, psnr_secret, lpips_cover):
+    def append_val(
+        self,
+        loss_H,
+        loss_R,
+        loss_total,
+        psnr_cover,
+        psnr_secret,
+        ssim_cover,
+        ssim_secret,
+        lpips_cover,
+    ):
         self.val["loss_H"].append(loss_H)
         self.val["loss_R"].append(loss_R)
         self.val["loss_total"].append(loss_total)
         self.val["psnr_cover"].append(psnr_cover)
         self.val["psnr_secret"].append(psnr_secret)
+        self.val["ssim_cover"].append(ssim_cover)
+        self.val["ssim_secret"].append(ssim_secret)
         self.val["lpips_cover"].append(lpips_cover)
 
 
@@ -208,12 +235,84 @@ def plot_stego_training(history, save_dir):
             f"Latest Val  →  "
             f"PSNR(cov): {history.val['psnr_cover'][-1]:.2f} dB  |  "
             f"PSNR(sec-lensless): {history.val['psnr_secret'][-1]:.2f} dB  |  "
+            f"SSIM(cov): {history.val['ssim_cover'][-1]:.3f}  |  "
+            f"SSIM(sec): {history.val['ssim_secret'][-1]:.3f}  |  "
             f"LPIPS: {history.val['lpips_cover'][-1]:.4f}"
         )
         fig.text(0.5, 0.01, latest, ha="center", fontsize=10, color="#555", style="italic")
 
     plt.tight_layout(rect=[0, 0.03, 1, 0.96])
     save_path = os.path.join(save_dir, "stego_curves.png")
+    make_dirs(save_dir)
+    plt.savefig(save_path, bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def plot_stego_psnr_ssim_curves(history, save_dir):
+    """
+    Same style as original HidingUNet/RevealNet comparison plot.
+
+    Left:
+      Cover/Container PSNR
+      Lensless Secret PSNR
+
+    Right:
+      Cover/Container SSIM
+      Lensless Secret SSIM
+    """
+    if len(history.val["psnr_cover"]) == 0:
+        return None
+
+    epochs_v = range(1, len(history.val["psnr_cover"]) + 1)
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5), dpi=130)
+    fig.suptitle(
+        "Proposed Lensless-Aware H/R — LENSLESS secret",
+        fontsize=14,
+        fontweight="bold",
+    )
+
+    ax = axes[0]
+    ax.plot(
+        epochs_v,
+        history.val["psnr_cover"],
+        marker="o",
+        label="Container PSNR: container vs cover",
+    )
+    ax.plot(
+        epochs_v,
+        history.val["psnr_secret"],
+        marker="o",
+        label="Secret PSNR: recovered secret vs target secret",
+    )
+    ax.set_title("PSNR Curves")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("PSNR (dB)")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+
+    ax = axes[1]
+    ax.plot(
+        epochs_v,
+        history.val["ssim_cover"],
+        marker="o",
+        label="Container SSIM",
+    )
+    ax.plot(
+        epochs_v,
+        history.val["ssim_secret"],
+        marker="o",
+        label="Secret SSIM",
+    )
+    ax.set_title("SSIM Curves")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("SSIM")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+
+    plt.tight_layout()
+    save_path = os.path.join(save_dir, "psnr_ssim_curves_proposed_lensless.png")
     make_dirs(save_dir)
     plt.savefig(save_path, bbox_inches="tight")
     plt.close(fig)
@@ -238,9 +337,44 @@ def get_lpips_fn(device):
 
 def batch_psnr(pred, target):
     """Compute per-image PSNR. Both inputs should be in [0,1]."""
+    pred = pred.clamp(0, 1)
+    target = target.clamp(0, 1)
     mse = (pred - target).pow(2).flatten(1).mean(1)
     psnr = -10.0 * torch.log10(mse + 1e-10)
     return psnr.mean().item()
+
+
+def batch_ssim(pred, target):
+    """
+    Compute mean SSIM over batch. Inputs should be in [0,1].
+
+    Uses pytorch_msssim when available. If not installed, uses a lightweight
+    global SSIM-like fallback so curves can still be generated.
+    """
+    pred = pred.clamp(0, 1)
+    target = target.clamp(0, 1)
+
+    if SSIM_AVAILABLE and msssim_ssim is not None:
+        try:
+            return float(msssim_ssim(pred, target, data_range=1.0, size_average=True))
+        except Exception:
+            pass
+
+    # Fallback global SSIM-like estimate.
+    C1 = 0.01 ** 2
+    C2 = 0.03 ** 2
+
+    mu_x = pred.mean(dim=(2, 3), keepdim=True)
+    mu_y = target.mean(dim=(2, 3), keepdim=True)
+
+    sigma_x = ((pred - mu_x) ** 2).mean(dim=(2, 3), keepdim=True)
+    sigma_y = ((target - mu_y) ** 2).mean(dim=(2, 3), keepdim=True)
+    sigma_xy = ((pred - mu_x) * (target - mu_y)).mean(dim=(2, 3), keepdim=True)
+
+    ssim = ((2 * mu_x * mu_y + C1) * (2 * sigma_xy + C2)) / (
+        (mu_x ** 2 + mu_y ** 2 + C1) * (sigma_x + sigma_y + C2) + 1e-10
+    )
+    return float(ssim.mean())
 
 
 def batch_lpips(pred, target, device):
@@ -646,6 +780,8 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
     loss_R_avg = Avg()
     psnr_cover_avg = Avg()
     psnr_secret_avg = Avg()
+    ssim_cover_avg = Avg()
+    ssim_secret_avg = Avg()
     lpips_cover_avg = Avg()
 
     with torch.no_grad():
@@ -673,12 +809,14 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
             cover_01 = covers.clamp(0, 1)
             container_01 = to_01(container).clamp(0, 1)
             psnr_cover_avg.update(batch_psnr(container_01, cover_01), bs)
+            ssim_cover_avg.update(batch_ssim(container_01, cover_01), bs)
             lpips_cover_avg.update(batch_lpips(container_01, cover_01, device), bs)
 
             # Metrics: GT lensless vs recovered lensless
             lensless_01 = lensless.clamp(0, 1)
             rev_secret_01 = to_01(rev_secret).clamp(0, 1)
             psnr_secret_avg.update(batch_psnr(rev_secret_01, lensless_01), bs)
+            ssim_secret_avg.update(batch_ssim(rev_secret_01, lensless_01), bs)
 
             # Save grid for first batch only.
             # Reconstruction is used here only for visual validation.
@@ -725,7 +863,9 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
         f"R: {loss_R_avg.avg:.6f}  "
         f"Total: {total:.6f}  |  "
         f"PSNR(cov): {psnr_cover_avg.avg:.2f} dB  "
-        f"PSNR(sec-lensless): {psnr_secret_avg.avg:.2f} dB"
+        f"PSNR(sec-lensless): {psnr_secret_avg.avg:.2f} dB  "
+        f"SSIM(cov): {ssim_cover_avg.avg:.3f}  "
+        f"SSIM(sec-lensless): {ssim_secret_avg.avg:.3f}"
         f"{lpips_str}"
     )
     print_log(msg, logPath, debug=opt.debug)
@@ -736,6 +876,9 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
     writer.add_scalar(f"{kind}/psnr_cover", psnr_cover_avg.avg, epoch)
     writer.add_scalar(f"{kind}/psnr_secret", psnr_secret_avg.avg, epoch)
     writer.add_scalar(f"{kind}/psnr_secret_lensless", psnr_secret_avg.avg, epoch)
+    writer.add_scalar(f"{kind}/ssim_cover", ssim_cover_avg.avg, epoch)
+    writer.add_scalar(f"{kind}/ssim_secret", ssim_secret_avg.avg, epoch)
+    writer.add_scalar(f"{kind}/ssim_secret_lensless", ssim_secret_avg.avg, epoch)
 
     if LPIPS_AVAILABLE:
         writer.add_scalar(f"{kind}/lpips_cover", lpips_cover_avg.avg, epoch)
@@ -746,5 +889,7 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
         "loss_total": total,
         "psnr_cover": psnr_cover_avg.avg,
         "psnr_secret": psnr_secret_avg.avg,
+        "ssim_cover": ssim_cover_avg.avg,
+        "ssim_secret": ssim_secret_avg.avg,
         "lpips_cover": lpips_cover_avg.avg,
     }
