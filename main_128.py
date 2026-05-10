@@ -16,8 +16,8 @@ from new_gan_run_128 import (
     GanHistory, plot_gan_training, VGGPerceptual,
 )
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
-# from stego.SwinRevealNew128 import RevealNet128
-from stego.SwinReveal128 import RevealNet128
+from stego.SwinRevealNew128 import RevealNet128
+# from stego.SwinReveal128 import RevealNet128
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop,
     StegoHistory, plot_stego_training,
