@@ -246,20 +246,27 @@ def plot_stego_training(history, save_dir):
     make_dirs(save_dir)
     plt.savefig(save_path, bbox_inches="tight")
     plt.close(fig)
+
+    # Also save the exact comparison-style PSNR/SSIM plot.
+    plot_stego_psnr_ssim_curves(history, save_dir)
+
     return save_path
 
 
 def plot_stego_psnr_ssim_curves(history, save_dir):
     """
-    Same style as original HidingUNet/RevealNet comparison plot.
+    Exact same visual style as the original HidingUNet/RevealNet comparison plot.
+
+    Output:
+        save_dir/psnr_ssim_curves_proposed_lensless.png
 
     Left:
-      Cover/Container PSNR
-      Lensless Secret PSNR
+      Container PSNR: container vs cover
+      Secret PSNR: recovered secret vs target secret
 
     Right:
-      Cover/Container SSIM
-      Lensless Secret SSIM
+      Container SSIM
+      Secret SSIM
     """
     if len(history.val["psnr_cover"]) == 0:
         return None
@@ -273,43 +280,41 @@ def plot_stego_psnr_ssim_curves(history, save_dir):
         fontweight="bold",
     )
 
-    ax = axes[0]
-    ax.plot(
+    axes[0].plot(
         epochs_v,
         history.val["psnr_cover"],
         marker="o",
         label="Container PSNR: container vs cover",
     )
-    ax.plot(
+    axes[0].plot(
         epochs_v,
         history.val["psnr_secret"],
         marker="o",
         label="Secret PSNR: recovered secret vs target secret",
     )
-    ax.set_title("PSNR Curves")
-    ax.set_xlabel("Epoch")
-    ax.set_ylabel("PSNR (dB)")
-    ax.grid(True, alpha=0.3)
-    ax.legend()
+    axes[0].set_title("PSNR Curves")
+    axes[0].set_xlabel("Epoch")
+    axes[0].set_ylabel("PSNR (dB)")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend()
 
-    ax = axes[1]
-    ax.plot(
+    axes[1].plot(
         epochs_v,
         history.val["ssim_cover"],
         marker="o",
         label="Container SSIM",
     )
-    ax.plot(
+    axes[1].plot(
         epochs_v,
         history.val["ssim_secret"],
         marker="o",
         label="Secret SSIM",
     )
-    ax.set_title("SSIM Curves")
-    ax.set_xlabel("Epoch")
-    ax.set_ylabel("SSIM")
-    ax.grid(True, alpha=0.3)
-    ax.legend()
+    axes[1].set_title("SSIM Curves")
+    axes[1].set_xlabel("Epoch")
+    axes[1].set_ylabel("SSIM")
+    axes[1].grid(True, alpha=0.3)
+    axes[1].legend()
 
     plt.tight_layout()
     save_path = os.path.join(save_dir, "psnr_ssim_curves_proposed_lensless.png")
