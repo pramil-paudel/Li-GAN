@@ -79,15 +79,31 @@ def _scalar(v):
 
 
 def _to_grid_img(t):
-    """Display helper. Auto-normalizes each image only for visualization."""
+    """
+    Display helper matching stego_run.py behavior.
+
+    Important:
+      Do NOT min-max normalize each image here.
+      Per-image min-max normalization changes color/contrast and makes
+      the GAN grid look different from the stego_run validation grid.
+
+    Behavior:
+      - if tensor looks like [-1,1], convert to [0,1]
+      - otherwise assume [0,1]
+      - clip only for display
+    """
     a = t.detach().cpu()
     if a.ndim == 4 and a.size(1) in (1, 3):
         a = a[0]
     if a.ndim == 3 and a.size(0) in (1, 3):
         a = a.permute(1, 2, 0)
+
     a = a.numpy().astype(np.float32)
-    a = (a - a.min()) / (a.max() - a.min() + 1e-8)
-    return a
+
+    if a.min() < -0.05:
+        a = a * 0.5 + 0.5
+
+    return np.clip(a, 0, 1)
 
 
 def _batch_to_tensor(batch, device):
@@ -335,6 +351,10 @@ def make_gan_pair_from_stego(Hnet, Rnet, covers, secrets, device):
     GAN target:
         clean_target = reconstruct(lensless)
     """
+    if hasattr(Rnet, "use_center_weight"):
+        # Match stego_run.py eval behavior exactly.
+        Rnet.use_center_weight = True
+
     with torch.no_grad():
         container, _, _, rev_secret, _, _, lensless = forward_h_r(
             Hnet, Rnet, covers, secrets, device, stage_train=False
@@ -445,6 +465,9 @@ def gan_train_epoch(
 
     Hnet.eval()
     Rnet.eval()
+    if hasattr(Rnet, "use_center_weight"):
+        # Match stego_run.py validation/test grid behavior.
+        Rnet.use_center_weight = True
     G.train()
     D.train()
 
@@ -676,6 +699,9 @@ def gan_eval_report(
     """
     Hnet.eval()
     Rnet.eval()
+    if hasattr(Rnet, "use_center_weight"):
+        # Match stego_run.py validation/test grid behavior.
+        Rnet.use_center_weight = True
     G.eval()
 
     os.makedirs(outdir, exist_ok=True)
