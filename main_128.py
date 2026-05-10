@@ -16,8 +16,8 @@ from new_gan_run_128 import (
     GanHistory, plot_gan_training, VGGPerceptual,
 )
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
-from stego.SwinRevealNew128 import RevealNet128
-# from stego.SwinReveal128 import RevealNet128
+# from stego.SwinRevealNew128 import RevealNet128
+from stego.SwinReveal128 import RevealNet128
 from stego_run import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop,
     StegoHistory, plot_stego_training,
@@ -31,7 +31,7 @@ from stego_run import (
 EXPERIMENT_NAME    = "coco_swin_stego_v1"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 # DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
-PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/g017_Mar_31_2026_01-52-53_AM_test/"
+PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/"
 OUTPUT_ROOT        = "./training"
 
 # ---- Training ----
