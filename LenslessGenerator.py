@@ -77,7 +77,7 @@ def parse_args():
     p.add_argument(
         "--dataset",
         type=str,
-        default="STEN_DATA_COCO_SUBSET",
+        default="IMAGENET_STEGO_SUBSET",
         help="Dataset folder name",
     )
     p.add_argument(
