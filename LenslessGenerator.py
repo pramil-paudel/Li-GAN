@@ -77,7 +77,7 @@ def parse_args():
     p.add_argument(
         "--dataset",
         type=str,
-        default="DIV2K_STEN",
+        default="STEN_DATA_COCO_SUBSET",
         help="Dataset folder name",
     )
     p.add_argument(
