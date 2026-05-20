@@ -71,13 +71,13 @@ def parse_args():
     p.add_argument(
         "--dst_root",
         type=str,
-        default="/scratch/p522p287/DATA/STEN_DATA_LENSLESS",
+        default="/scratch/p522p287/DATA/STEN_DATA_LENSLESS_TWO",
         help="New STEN_DATA_LENSLESS root",
     )
     p.add_argument(
         "--dataset",
         type=str,
-        default="IMAGENET_STEGO_SUBSET",
+        default="DIV2K_STEN",
         help="Dataset folder name",
     )
     p.add_argument(
