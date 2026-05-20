@@ -6,6 +6,6 @@
 #SBATCH -o slurm-%j.out
 
 #SBATCH -p gpu
-#SBATCH --gres="gpu:a100:1"
+#SBATCH --gres="gpu:titanxp:1"
 #python3 LenslessQualityCheck.py
 python3 LenslessGenerator.py
