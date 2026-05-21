@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH -c 1
-#SBATCH --mem=64G
+#SBATCH --mem=32G
 #SBATCH --time=01:00:00
 #SBATCH -J CELEBA_LENS
 #SBATCH -o slurm-%j.out
