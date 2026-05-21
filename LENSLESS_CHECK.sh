@@ -8,4 +8,4 @@
 #SBATCH --gres="gpu:1"
 
 #python3 DiffHideTest.py --device cuda
-python3 main_128.py --device cuda
+python3 main_128.py
