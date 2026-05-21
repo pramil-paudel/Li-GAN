@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH -c 1
 #SBATCH --mem=212G
-#SBATCH --time=01:00:00
-#SBATCH -J CELEBA_LENS
+#SBATCH --time=48:00:00
+#SBATCH -J IMAGENET
 #SBATCH -o slurm-%j.out
 #SBATCH -p gpu
 #SBATCH --gres="gpu:1"
