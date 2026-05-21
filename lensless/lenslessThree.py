@@ -34,7 +34,7 @@ numScenePix = 128
 numSensorPix = 256
 numMaskPix = 127
 unitMask = 2
-unitSensor = 10
+unitSensor = 20
 d = 40000
 std = 0.02
 
