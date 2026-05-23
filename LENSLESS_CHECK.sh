@@ -2,7 +2,7 @@
 #SBATCH -c 1
 #SBATCH --mem=64G
 #SBATCH --time=01:00:00
-#SBATCH -J PROVABLE TEST
+#SBATCH -J PROVABLE_TEST
 #SBATCH -o slurm-%j.out
 #SBATCH -p gpu
 #SBATCH --gres="gpu:1"
