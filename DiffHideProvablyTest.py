@@ -5,6 +5,20 @@ test_stego.py
 
 Standalone test script for the Swin-Stego lensless pipeline.
 All paths hardcoded — just run: python test_stego.py
+
+Outputs:
+  {OUT_DIR}/
+    sample_000/ … sample_004/          — 8 images each
+    summary_grid.png                   — visual grid with per-sample metrics
+    test_metrics_per_sample.csv        — per-sample PSNR/SSIM/RMSE/LPIPS
+    test_aggregate_metrics.csv         — averaged over full test set
+    distributional_analysis/
+      fig_rgb_hist_overlap.{png,pdf}   — IEEE single-col standalone
+      fig_residual_hist.{png,pdf}
+      fig_fft_phase_hist.{png,pdf}
+      fig_combined_distributional.{png,pdf}  — IEEE double-col 3-panel
+      distributional_metrics.csv       — D_KL, D_JS, D_HPF, D_FFT-phase
+      distributional_metrics.tex       — copy-paste LaTeX table rows
 """
 
 import csv
@@ -13,6 +27,7 @@ from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -56,7 +71,7 @@ BETA            = 0.50
 DEVICE          = "auto"   # "auto", "cuda", or "cpu"
 # ══════════════════════════════════════════════════════════
 
-# ---- Provable-inspired distributional analysis ----
+# ---- Distributional analysis ----
 DIST_OUT_DIR = os.path.join(OUT_DIR, "distributional_analysis")
 
 RGB_BINS = np.linspace(0.0, 1.0, 257)
@@ -79,6 +94,61 @@ RNET_CFG = dict(
     embed_dim=128, depth=8, num_heads=8,
     window_size=8, mlp_ratio=4.0, scale_hpf=0.55,
 )
+
+
+# ══════════════════════════════════════════════════════════
+#  Publication-quality matplotlib (IEEE / Tier-1)
+# ══════════════════════════════════════════════════════════
+def set_pub_style():
+    """One-shot rcParams for IEEE-format figures."""
+    mpl.rcParams.update({
+        # --- Font ---
+        "font.family":         "serif",
+        "font.serif":          ["Times New Roman", "Times", "DejaVu Serif"],
+        "font.size":           9,
+        "axes.titlesize":      10,
+        "axes.labelsize":      9,
+        "xtick.labelsize":     8,
+        "ytick.labelsize":     8,
+        "legend.fontsize":     8,
+        # --- Lines ---
+        "lines.linewidth":     1.2,
+        "lines.markersize":    4,
+        # --- Axes ---
+        "axes.linewidth":      0.6,
+        "axes.grid":           False,
+        "axes.spines.top":     False,
+        "axes.spines.right":   False,
+        # --- Ticks ---
+        "xtick.direction":     "in",
+        "ytick.direction":     "in",
+        "xtick.major.width":   0.6,
+        "ytick.major.width":   0.6,
+        "xtick.major.size":    3,
+        "ytick.major.size":    3,
+        # --- Figure / save ---
+        "figure.dpi":          150,
+        "savefig.dpi":         600,
+        "savefig.bbox":        "tight",
+        "savefig.pad_inches":  0.02,
+        # --- Legend ---
+        "legend.frameon":      False,
+        "legend.borderpad":    0.3,
+        "legend.handlelength": 1.5,
+        # --- Math ---
+        "mathtext.fontset":    "stix",
+    })
+
+
+# IEEE column widths (inches)
+_COL1 = 3.5    # single column
+_COL2 = 7.16   # double column
+
+# Colourblind-safe palette
+_C_R   = "#D6604D"   # muted red
+_C_G   = "#4DAF4A"   # green
+_C_B   = "#377EB8"   # blue
+_C_BAR = "#4393C3"   # steel blue for bar charts
 
 
 # ──────────────────────────────────────────────────────────
@@ -134,7 +204,7 @@ def save_tensor_as_image(t, path, auto_norm=False):
 
 
 # ──────────────────────────────────────────────────────────
-#  Metrics
+#  Metrics  (PSNR, SSIM, RMSE, LPIPS)
 # ──────────────────────────────────────────────────────────
 _lpips_net = None
 
@@ -148,10 +218,19 @@ def get_lpips_fn(device):
 
 
 def batch_psnr(pred, target):
+    """Returns per-sample PSNR tensor of shape (B,)."""
     pred = pred.clamp(0, 1)
     target = target.clamp(0, 1)
     mse = (pred - target).pow(2).flatten(1).mean(1)
     return -10.0 * torch.log10(mse + 1e-10)
+
+
+def batch_rmse(pred, target):
+    """Returns per-sample RMSE tensor of shape (B,)."""
+    pred = pred.clamp(0, 1)
+    target = target.clamp(0, 1)
+    mse = (pred - target).pow(2).flatten(1).mean(1)
+    return torch.sqrt(mse + 1e-10)
 
 
 def batch_ssim(pred, target):
@@ -186,7 +265,7 @@ def batch_lpips(pred, target, device):
 
 
 # ──────────────────────────────────────────────────────────
-#  Provable-inspired distributional analysis
+#  Distributional analysis
 # ──────────────────────────────────────────────────────────
 def normalize_hist(h):
     h = h.astype(np.float64) + EPS
@@ -210,21 +289,13 @@ def js_divergence(p, q):
 
 
 def high_pass_batch(x):
-    """
-    x: NCHW tensor in [0,1]
-    returns grayscale Laplacian high-pass response.
-    """
+    """x: NCHW tensor in [0,1].  Returns grayscale Laplacian."""
     weights = torch.tensor([0.299, 0.587, 0.114], device=x.device, dtype=x.dtype).view(1, 3, 1, 1)
     gray = (x * weights).sum(dim=1, keepdim=True)
-
     kernel = torch.tensor(
-        [[0, -1, 0],
-         [-1, 4, -1],
-         [0, -1, 0]],
-        device=x.device,
-        dtype=x.dtype
+        [[0, -1, 0], [-1, 4, -1], [0, -1, 0]],
+        device=x.device, dtype=x.dtype,
     ).view(1, 1, 3, 3)
-
     return F.conv2d(gray, kernel, padding=1)
 
 
@@ -242,13 +313,6 @@ def init_dist_stats():
 
 
 def update_dist_stats(stats, cover_01, container_01):
-    """
-    Accumulates:
-      left   : cover vs container RGB histogram overlap
-      middle : residual histogram delta = S - C
-      right  : FFT phase-difference histogram
-      metrics: D_KL, D_JS, D_HPF, D_FFT-phase
-    """
     cover_np = cover_01.detach().cpu().numpy()
     cont_np = container_01.detach().cpu().numpy()
 
@@ -269,134 +333,182 @@ def update_dist_stats(stats, cover_01, container_01):
     hpf_c = high_pass_batch(cover_01)
     hpf_s = high_pass_batch(container_01)
     hpf_diff = torch.abs(hpf_s - hpf_c)
-
     stats["hpf_sum"] += float(hpf_diff.sum().item())
     stats["hpf_count"] += int(hpf_diff.numel())
 
     # FFT phase difference
     Fc = torch.fft.fft2(cover_01, dim=(-2, -1))
     Fs = torch.fft.fft2(container_01, dim=(-2, -1))
-
     phi_c = torch.angle(Fc)
     phi_s = torch.angle(Fs)
-
-    # wrapped difference in [-pi, pi]
     dphi = torch.atan2(torch.sin(phi_s - phi_c), torch.cos(phi_s - phi_c))
     dphi_abs = torch.abs(dphi)
-
     stats["phase_abs_sum"] += float(dphi_abs.sum().item())
     stats["phase_count"] += int(dphi_abs.numel())
-
-    dphi_np = dphi.detach().cpu().numpy().ravel()
-    stats["phase"] += np.histogram(dphi_np, bins=PHASE_BINS)[0]
-
-
-def save_distributional_plots(stats, out_dir):
-    os.makedirs(out_dir, exist_ok=True)
-
-    rgb_centers = 0.5 * (RGB_BINS[:-1] + RGB_BINS[1:])
-    residual_centers = 0.5 * (RESIDUAL_BINS[:-1] + RESIDUAL_BINS[1:])
-    phase_centers = 0.5 * (PHASE_BINS[:-1] + PHASE_BINS[1:])
-
-    cover_rgb = [normalize_hist(h) for h in stats["cover_rgb"]]
-    cont_rgb = [normalize_hist(h) for h in stats["cont_rgb"]]
-    residual_hist = normalize_hist(stats["residual"])
-    phase_hist = normalize_hist(stats["phase"])
-
-    colors = ["red", "green", "blue"]
-    labels = ["R", "G", "B"]
-
-    # Left: cover vs container RGB histogram overlap
-    plt.figure(figsize=(5, 4))
-    for ch in range(3):
-        plt.plot(
-            rgb_centers, cover_rgb[ch],
-            color=colors[ch], linestyle="-", linewidth=1.4,
-            label=f"Cover {labels[ch]}"
-        )
-        plt.plot(
-            rgb_centers, cont_rgb[ch],
-            color=colors[ch], linestyle="--", linewidth=1.4,
-            label=f"Container {labels[ch]}"
-        )
-    plt.xlabel("Normalized intensity")
-    plt.ylabel("Density")
-    plt.title("RGB Histogram Overlap")
-    plt.legend(fontsize=8)
-    plt.tight_layout()
-    plt.savefig(os.path.join(out_dir, "left_rgb_hist_overlap.png"), dpi=600, bbox_inches="tight")
-    plt.savefig(os.path.join(out_dir, "left_rgb_hist_overlap.pdf"), bbox_inches="tight")
-    plt.close()
-
-    # Middle: residual histogram delta = S - C
-    plt.figure(figsize=(5, 4))
-    width = residual_centers[1] - residual_centers[0]
-    plt.bar(residual_centers, residual_hist, width=width)
-    plt.xlabel(r"Residual value $(S-C)$")
-    plt.ylabel("Density")
-    plt.title(r"Residual Histogram: $\delta=S-C$")
-    plt.tight_layout()
-    plt.savefig(os.path.join(out_dir, "middle_residual_hist.png"), dpi=600, bbox_inches="tight")
-    plt.savefig(os.path.join(out_dir, "middle_residual_hist.pdf"), bbox_inches="tight")
-    plt.close()
-
-    # Right: FFT phase difference histogram
-    plt.figure(figsize=(5, 4))
-    width = phase_centers[1] - phase_centers[0]
-    plt.bar(phase_centers, phase_hist, width=width)
-    plt.xlabel("Wrapped phase difference (radians)")
-    plt.ylabel("Density")
-    plt.title("FFT Phase Difference")
-    plt.tight_layout()
-    plt.savefig(os.path.join(out_dir, "right_fft_phase_hist.png"), dpi=600, bbox_inches="tight")
-    plt.savefig(os.path.join(out_dir, "right_fft_phase_hist.pdf"), bbox_inches="tight")
-    plt.close()
-
-    # Combined 3-panel plot
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-
-    for ch in range(3):
-        axes[0].plot(
-            rgb_centers, cover_rgb[ch],
-            color=colors[ch], linestyle="-", linewidth=1.3,
-            label=f"Cover {labels[ch]}"
-        )
-        axes[0].plot(
-            rgb_centers, cont_rgb[ch],
-            color=colors[ch], linestyle="--", linewidth=1.3,
-            label=f"Container {labels[ch]}"
-        )
-    axes[0].set_title("(A) RGB Histogram Overlap")
-    axes[0].set_xlabel("Normalized intensity")
-    axes[0].set_ylabel("Density")
-    axes[0].legend(fontsize=7)
-
-    axes[1].bar(residual_centers, residual_hist, width=residual_centers[1] - residual_centers[0])
-    axes[1].set_title(r"(B) Residual Histogram: $\delta=S-C$")
-    axes[1].set_xlabel("Residual value")
-    axes[1].set_ylabel("Density")
-
-    axes[2].bar(phase_centers, phase_hist, width=phase_centers[1] - phase_centers[0])
-    axes[2].set_title("(C) FFT Phase Difference")
-    axes[2].set_xlabel("Wrapped phase difference (radians)")
-    axes[2].set_ylabel("Density")
-
-    plt.tight_layout()
-    plt.savefig(os.path.join(out_dir, "combined_distribution_analysis.png"), dpi=600, bbox_inches="tight")
-    plt.savefig(os.path.join(out_dir, "combined_distribution_analysis.pdf"), bbox_inches="tight")
-    plt.close(fig)
+    stats["phase"] += np.histogram(dphi.detach().cpu().numpy().ravel(), bins=PHASE_BINS)[0]
 
 
 def compute_dist_metrics(stats):
     cover_rgb_total = stats["cover_rgb"][0] + stats["cover_rgb"][1] + stats["cover_rgb"][2]
     cont_rgb_total = stats["cont_rgb"][0] + stats["cont_rgb"][1] + stats["cont_rgb"][2]
-
     d_kl = kl_divergence(cover_rgb_total, cont_rgb_total)
     d_js = js_divergence(cover_rgb_total, cont_rgb_total)
     d_hpf = stats["hpf_sum"] / max(stats["hpf_count"], 1)
     d_phase = stats["phase_abs_sum"] / max(stats["phase_count"], 1)
-
     return d_kl, d_js, d_hpf, d_phase
+
+
+# ──────────────────────────────────────────────────────────
+#  Save distributional metrics  (CSV + LaTeX)
+# ──────────────────────────────────────────────────────────
+def save_dist_metrics_csv(d_kl, d_js, d_hpf, d_phase, agg, out_dir):
+    """
+    Writes:
+      distributional_metrics.csv   — raw numbers
+      distributional_metrics.tex   — copy-paste LaTeX table rows
+    """
+    os.makedirs(out_dir, exist_ok=True)
+
+    # ---- CSV ----
+    csv_path = os.path.join(out_dir, "distributional_metrics.csv")
+    with open(csv_path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Metric", "Value"])
+        w.writerow(["D_KL (RGB)",   f"{d_kl:.8e}"])
+        w.writerow(["D_JS (RGB)",   f"{d_js:.8e}"])
+        w.writerow(["D_HPF",        f"{d_hpf:.8e}"])
+        w.writerow(["D_FFT_phase",  f"{d_phase:.8e}"])
+
+    # ---- LaTeX ----
+    tex_path = os.path.join(out_dir, "distributional_metrics.tex")
+    with open(tex_path, "w") as f:
+        f.write("%% Auto-generated — paste directly into your paper\n\n")
+        f.write("%% ---- Quality metrics row ----\n")
+        f.write("%% Columns: Dataset & PSNR$\\uparrow$ & SSIM$\\uparrow$ & RMSE$\\downarrow$ & LPIPS$\\downarrow$ \\\\\n")
+        f.write(
+            f"MS-COCO "
+            f"& {agg['psnr_cover']:.2f} "
+            f"& {agg['ssim_cover']:.4f} "
+            f"& {agg['rmse_cover']:.5f} "
+            f"& {agg['lpips_cover']:.4f} \\\\\n\n"
+        )
+        f.write("%% ---- Distributional metrics row ----\n")
+        f.write("%% Columns: Dataset & $D_{\\mathrm{KL}}$ & $D_{\\mathrm{JS}}$ & $D_{\\mathrm{HPF}}$ & $D_{\\phi}$ \\\\\n")
+        f.write(
+            f"MS-COCO "
+            f"& {d_kl:.4e} "
+            f"& {d_js:.4e} "
+            f"& {d_hpf:.4e} "
+            f"& {d_phase:.4e} \\\\\n"
+        )
+
+    return csv_path, tex_path
+
+
+# ──────────────────────────────────────────────────────────
+#  Publication-quality distributional plots
+# ──────────────────────────────────────────────────────────
+def save_distributional_plots(stats, out_dir):
+    set_pub_style()
+    os.makedirs(out_dir, exist_ok=True)
+
+    rgb_centers      = 0.5 * (RGB_BINS[:-1] + RGB_BINS[1:])
+    residual_centers = 0.5 * (RESIDUAL_BINS[:-1] + RESIDUAL_BINS[1:])
+    phase_centers    = 0.5 * (PHASE_BINS[:-1] + PHASE_BINS[1:])
+
+    cover_rgb = [normalize_hist(h) for h in stats["cover_rgb"]]
+    cont_rgb  = [normalize_hist(h) for h in stats["cont_rgb"]]
+    residual_hist = normalize_hist(stats["residual"])
+    phase_hist    = normalize_hist(stats["phase"])
+
+    ch_colors = [_C_R, _C_G, _C_B]
+    ch_labels = ["R", "G", "B"]
+
+    # ── (a) RGB histogram overlap — standalone ──
+    fig, ax = plt.subplots(figsize=(_COL1, 2.4))
+    for ch in range(3):
+        ax.plot(rgb_centers, cover_rgb[ch], color=ch_colors[ch],
+                linestyle="-", label=f"Cover {ch_labels[ch]}")
+        ax.plot(rgb_centers, cont_rgb[ch], color=ch_colors[ch],
+                linestyle="--", label=f"Container {ch_labels[ch]}")
+    ax.set_xlabel("Pixel intensity")
+    ax.set_ylabel("Density")
+    ax.set_xlim(0, 1)
+    ax.legend(ncol=2, loc="upper right")
+    fig.savefig(os.path.join(out_dir, "fig_rgb_hist_overlap.png"))
+    fig.savefig(os.path.join(out_dir, "fig_rgb_hist_overlap.pdf"))
+    plt.close(fig)
+
+    # ── (b) Residual histogram — standalone ──
+    fig, ax = plt.subplots(figsize=(_COL1, 2.4))
+    bw = residual_centers[1] - residual_centers[0]
+    ax.bar(residual_centers, residual_hist, width=bw, color=_C_BAR, edgecolor="none")
+    ax.axvline(0, color="#888888", linewidth=0.7, linestyle="--", label=r"$\delta=0$")
+    ax.set_xlabel(r"Residual $\delta = S - C$")
+    ax.set_ylabel("Density")
+    ax.set_xlim(RESIDUAL_BINS[0], RESIDUAL_BINS[-1])
+    ax.legend(loc="upper right")
+    fig.savefig(os.path.join(out_dir, "fig_residual_hist.png"))
+    fig.savefig(os.path.join(out_dir, "fig_residual_hist.pdf"))
+    plt.close(fig)
+
+    # ── (c) FFT phase difference — standalone ──
+    fig, ax = plt.subplots(figsize=(_COL1, 2.4))
+    bw = phase_centers[1] - phase_centers[0]
+    ax.bar(phase_centers, phase_hist, width=bw, color=_C_BAR, edgecolor="none")
+    ax.axvline(0, color="#888888", linewidth=0.7, linestyle="--", label=r"$\Delta\phi=0$")
+    ax.set_xlabel("Phase difference (rad)")
+    ax.set_ylabel("Density")
+    ax.set_xlim(-np.pi, np.pi)
+    ax.set_xticks([-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi])
+    ax.set_xticklabels([r"$-\pi$", r"$-\pi/2$", r"$0$", r"$\pi/2$", r"$\pi$"])
+    ax.legend(loc="upper right")
+    fig.savefig(os.path.join(out_dir, "fig_fft_phase_hist.png"))
+    fig.savefig(os.path.join(out_dir, "fig_fft_phase_hist.pdf"))
+    plt.close(fig)
+
+    # ── Combined 3-panel (double-column width) ──
+    fig, axes = plt.subplots(1, 3, figsize=(_COL2, 2.3))
+
+    # Panel (a)
+    ax = axes[0]
+    for ch in range(3):
+        ax.plot(rgb_centers, cover_rgb[ch], color=ch_colors[ch],
+                linestyle="-", label=f"Cover {ch_labels[ch]}")
+        ax.plot(rgb_centers, cont_rgb[ch], color=ch_colors[ch],
+                linestyle="--", label=f"Cont. {ch_labels[ch]}")
+    ax.set_xlabel("Pixel intensity")
+    ax.set_ylabel("Density")
+    ax.set_xlim(0, 1)
+    ax.set_title("(a) RGB histogram overlap", fontsize=9)
+    ax.legend(ncol=2, fontsize=6, loc="upper right")
+
+    # Panel (b)
+    ax = axes[1]
+    bw = residual_centers[1] - residual_centers[0]
+    ax.bar(residual_centers, residual_hist, width=bw, color=_C_BAR, edgecolor="none")
+    ax.axvline(0, color="#888888", linewidth=0.7, linestyle="--")
+    ax.set_xlabel(r"Residual $\delta = S - C$")
+    ax.set_ylabel("Density")
+    ax.set_xlim(RESIDUAL_BINS[0], RESIDUAL_BINS[-1])
+    ax.set_title(r"(b) Residual histogram", fontsize=9)
+
+    # Panel (c)
+    ax = axes[2]
+    bw = phase_centers[1] - phase_centers[0]
+    ax.bar(phase_centers, phase_hist, width=bw, color=_C_BAR, edgecolor="none")
+    ax.axvline(0, color="#888888", linewidth=0.7, linestyle="--")
+    ax.set_xlabel("Phase difference (rad)")
+    ax.set_ylabel("Density")
+    ax.set_xlim(-np.pi, np.pi)
+    ax.set_xticks([-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi])
+    ax.set_xticklabels([r"$-\pi$", r"$-\frac{\pi}{2}$", r"$0$", r"$\frac{\pi}{2}$", r"$\pi$"])
+    ax.set_title("(c) FFT phase difference", fontsize=9)
+
+    fig.tight_layout(w_pad=1.5)
+    fig.savefig(os.path.join(out_dir, "fig_combined_distributional.png"))
+    fig.savefig(os.path.join(out_dir, "fig_combined_distributional.pdf"))
+    plt.close(fig)
 
 
 # ──────────────────────────────────────────────────────────
@@ -524,9 +636,9 @@ def save_summary_grid(covers, containers, secret_lensless, rev_secrets,
         for j in range(min(n, len(metrics_list))):
             m = metrics_list[j]
             txt = (
-                f"PSNR(cov): {m['psnr_cover']:.2f}\n"
-                f"SSIM(cov): {m['ssim_cover']:.3f}\n"
-                f"PSNR(sec): {m['psnr_secret']:.2f}"
+                f"PSNR: {m['psnr_cover']:.2f} dB\n"
+                f"SSIM: {m['ssim_cover']:.4f}\n"
+                f"RMSE: {m['rmse_cover']:.5f}"
             )
             axes[-1, j].text(
                 0.5, -0.25, txt, ha="center", va="top",
@@ -607,13 +719,17 @@ def main():
     grid_diffs = []
     grid_metrics = []
 
-    psnr_cover_all = []
-    psnr_secret_all = []
-    ssim_cover_all = []
-    ssim_secret_all = []
-    lpips_cover_all = []
+    # Weighted accumulators (sample-level, not batch-mean)
+    total_samples = 0
+    sum_psnr_cover  = 0.0
+    sum_psnr_secret = 0.0
+    sum_rmse_cover  = 0.0
+    sum_rmse_secret = 0.0
+    sum_ssim_cover  = 0.0
+    sum_ssim_secret = 0.0
+    sum_lpips_cover = 0.0
 
-    # Provable-inspired distributional statistics
+    # Distributional statistics
     dist_stats = init_dist_stats()
 
     with torch.no_grad():
@@ -630,7 +746,7 @@ def main():
             rev_01 = to_01(rev_secret)
             diff = container_01 - cover_01
 
-            # Update provable-inspired distributional statistics
+            # Update distributional statistics
             update_dist_stats(dist_stats, cover_01, container_01)
 
             # Partial reconstructions
@@ -646,30 +762,38 @@ def main():
                 print(f"  [WARN] Recon from GT lensless failed: {e}")
                 gt_partial = None
 
-            # Per-sample metrics
+            # Per-sample metrics (tensors of shape (B,))
             psnr_cov = batch_psnr(container_01, cover_01)
             psnr_sec = batch_psnr(rev_01, lensless_01)
+            rmse_cov = batch_rmse(container_01, cover_01)
+            rmse_sec = batch_rmse(rev_01, lensless_01)
             ssim_cov_val = batch_ssim(container_01, cover_01)
             ssim_sec_val = batch_ssim(rev_01, lensless_01)
             lpips_cov_val = batch_lpips(container_01, cover_01, device)
 
-            psnr_cover_all.append(psnr_cov.mean().item())
-            psnr_secret_all.append(psnr_sec.mean().item())
-            ssim_cover_all.append(ssim_cov_val)
-            ssim_secret_all.append(ssim_sec_val)
-            lpips_cover_all.append(lpips_cov_val)
-
             bs = covers.size(0)
+
+            # Accumulate for proper weighted average
+            total_samples   += bs
+            sum_psnr_cover  += psnr_cov.sum().item()
+            sum_psnr_secret += psnr_sec.sum().item()
+            sum_rmse_cover  += rmse_cov.sum().item()
+            sum_rmse_secret += rmse_sec.sum().item()
+            sum_ssim_cover  += ssim_cov_val * bs
+            sum_ssim_secret += ssim_sec_val * bs
+            sum_lpips_cover += lpips_cov_val * bs
 
             for k in range(bs):
                 if saved_count >= NUM_SAVE:
                     break
 
                 sample_metrics = {
-                    "sample_id": saved_count,
-                    "psnr_cover": psnr_cov[k].item(),
+                    "sample_id":   saved_count,
+                    "psnr_cover":  psnr_cov[k].item(),
                     "psnr_secret": psnr_sec[k].item(),
-                    "ssim_cover": ssim_cov_val,
+                    "rmse_cover":  rmse_cov[k].item(),
+                    "rmse_secret": rmse_sec[k].item(),
+                    "ssim_cover":  ssim_cov_val,
                     "ssim_secret": ssim_sec_val,
                     "lpips_cover": lpips_cov_val,
                 }
@@ -705,6 +829,26 @@ def main():
             if (batch_idx + 1) % 10 == 0:
                 print(f"  Batch {batch_idx + 1} done")
 
+    # ── Compute weighted averages ──
+    N = max(total_samples, 1)
+    avg_psnr_cov  = sum_psnr_cover  / N
+    avg_psnr_sec  = sum_psnr_secret / N
+    avg_rmse_cov  = sum_rmse_cover  / N
+    avg_rmse_sec  = sum_rmse_secret / N
+    avg_ssim_cov  = sum_ssim_cover  / N
+    avg_ssim_sec  = sum_ssim_secret / N
+    avg_lpips_cov = sum_lpips_cover / N
+
+    agg = {
+        "psnr_cover":  avg_psnr_cov,
+        "psnr_secret": avg_psnr_sec,
+        "rmse_cover":  avg_rmse_cov,
+        "rmse_secret": avg_rmse_sec,
+        "ssim_cover":  avg_ssim_cov,
+        "ssim_secret": avg_ssim_sec,
+        "lpips_cover": avg_lpips_cov,
+    }
+
     # ── Save summary grid ──
     n_grid = min(NUM_SAVE, len(grid_covers))
     if n_grid > 0:
@@ -723,52 +867,58 @@ def main():
             n=n_grid,
         )
 
-    # ── Save metrics CSV ──
-    csv_path = os.path.join(OUT_DIR, "test_metrics.csv")
+    # ── Save per-sample metrics CSV ──
+    csv_path = os.path.join(OUT_DIR, "test_metrics_per_sample.csv")
     if all_metrics:
         with open(csv_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=all_metrics[0].keys())
             writer.writeheader()
             writer.writerows(all_metrics)
 
-    # ── Print aggregate metrics ──
-    avg_psnr_cov = np.mean(psnr_cover_all)
-    avg_psnr_sec = np.mean(psnr_secret_all)
-    avg_ssim_cov = np.mean(ssim_cover_all)
-    avg_ssim_sec = np.mean(ssim_secret_all)
-    avg_lpips_cov = np.mean(lpips_cover_all)
+    # ── Save aggregate metrics CSV ──
+    agg_csv_path = os.path.join(OUT_DIR, "test_aggregate_metrics.csv")
+    with open(agg_csv_path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Metric", "Cover-Container", "Secret-Lensless"])
+        w.writerow(["PSNR (dB)",   f"{avg_psnr_cov:.4f}",  f"{avg_psnr_sec:.4f}"])
+        w.writerow(["SSIM",        f"{avg_ssim_cov:.6f}",   f"{avg_ssim_sec:.6f}"])
+        w.writerow(["RMSE",        f"{avg_rmse_cov:.6f}",   f"{avg_rmse_sec:.6f}"])
+        w.writerow(["LPIPS",       f"{avg_lpips_cov:.6f}",  "N/A"])
+        w.writerow(["Num samples", f"{total_samples}",       f"{total_samples}"])
 
-    # ── Save distributional plots and compute metrics ──
+    # ── Save distributional plots + metrics ──
     save_distributional_plots(dist_stats, DIST_OUT_DIR)
     d_kl, d_js, d_hpf, d_phase = compute_dist_metrics(dist_stats)
+    dist_csv, dist_tex = save_dist_metrics_csv(d_kl, d_js, d_hpf, d_phase, agg, DIST_OUT_DIR)
 
+    # ── Print results ──
     print("\n" + "=" * 70)
-    print("TEST RESULTS (averaged over all batches)")
+    print(f"TEST RESULTS  ({total_samples} samples)")
     print("=" * 70)
-    print(f"  PSNR (cover vs container):       {avg_psnr_cov:.2f} dB")
-    print(f"  PSNR (secret lensless):          {avg_psnr_sec:.2f} dB")
-    print(f"  SSIM (cover vs container):       {avg_ssim_cov:.4f}")
-    print(f"  SSIM (secret lensless):          {avg_ssim_sec:.4f}")
-    print(f"  LPIPS (cover vs container):      {avg_lpips_cov:.4f}")
-    print("=" * 70)
-
-    print("\nPROVABLE-INSPIRED CONTAINER INDISTINGUISHABILITY")
-    print("=" * 70)
-    print(f"  D_KL (RGB histogram):            {d_kl:.6e}")
-    print(f"  D_JS (RGB histogram):            {d_js:.6e}")
-    print(f"  D_HPF:                           {d_hpf:.6e}")
-    print(f"  D_FFT-phase:                     {d_phase:.6e}")
+    print(f"  {'Metric':<32} {'Cover-Container':>16} {'Secret-Lensless':>16}")
+    print(f"  {'-'*32} {'-'*16} {'-'*16}")
+    print(f"  {'PSNR (dB)':<32} {avg_psnr_cov:>16.2f} {avg_psnr_sec:>16.2f}")
+    print(f"  {'SSIM':<32} {avg_ssim_cov:>16.4f} {avg_ssim_sec:>16.4f}")
+    print(f"  {'RMSE':<32} {avg_rmse_cov:>16.5f} {avg_rmse_sec:>16.5f}")
+    print(f"  {'LPIPS':<32} {avg_lpips_cov:>16.4f} {'N/A':>16}")
     print("=" * 70)
 
-    print("\nLaTeX row:")
-    print(
-        f"MS-COCO & {d_kl:.4e} & {d_js:.4e} & {d_hpf:.4e} & {d_phase:.4e} \\\\"
-    )
+    print("\n  DISTRIBUTIONAL INDISTINGUISHABILITY")
+    print("  " + "-" * 50)
+    print(f"  {'D_KL (RGB)':<32} {d_kl:.6e}")
+    print(f"  {'D_JS (RGB)':<32} {d_js:.6e}")
+    print(f"  {'D_HPF':<32} {d_hpf:.6e}")
+    print(f"  {'D_FFT-phase':<32} {d_phase:.6e}")
+    print("  " + "-" * 50)
 
-    print(f"\n  {saved_count} individual samples saved to: {OUT_DIR}/")
-    print(f"  Summary grid: {OUT_DIR}/summary_grid.png")
-    print(f"  Metrics CSV:  {csv_path}")
-    print(f"  Distributional plots: {DIST_OUT_DIR}/")
+    print(f"\n  Output files:")
+    print(f"    Samples:              {OUT_DIR}/sample_*/")
+    print(f"    Summary grid:         {OUT_DIR}/summary_grid.png")
+    print(f"    Per-sample metrics:   {csv_path}")
+    print(f"    Aggregate metrics:    {agg_csv_path}")
+    print(f"    Dist. metrics CSV:    {dist_csv}")
+    print(f"    Dist. metrics LaTeX:  {dist_tex}")
+    print(f"    Dist. plots:          {DIST_OUT_DIR}/")
     print("=" * 70)
 
 
