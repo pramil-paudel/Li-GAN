@@ -47,7 +47,7 @@ except ImportError:
 # ══════════════════════════════════════════════════════════
 DATA_ROOT       = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/STEN_DATA_COCO_SUBSET/"
 CKPT_DIR        = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/checkPoints"
-OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/output/differentPSF"
+OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/output/differentPSF2"
 BATCH_SIZE      = 4
 NUM_SAVE        = 5        # number of individual samples to save
 NUM_WORKERS     = 0
@@ -151,6 +151,17 @@ def metric_to_01(x):
     if x.detach().min().item() < -0.05:
         return x.clamp(-1, 1).add(1).mul(0.5)
     return x.clamp(0, 1)
+
+
+def align_for_metrics(pred, target):
+    """Resize target to pred size if needed, then keep both in [0, 1]."""
+    pred = metric_to_01(pred)
+    target = metric_to_01(target)
+    if pred is None or target is None:
+        return pred, target
+    if pred.shape[-2:] != target.shape[-2:]:
+        target = _resize(target, size=pred.shape[-2:])
+    return pred, target
 
 
 def batch_mse(pred, target):
@@ -467,8 +478,7 @@ def main():
             diff = container_01 - cover_01
             bs = covers.size(0)
 
-            # Partial reconstructions: this is where you can compare different
-            # lensless-camera parameters by running this script multiple times.
+            # Partial reconstructions from recovered and clean lensless payloads.
             try:
                 partial_rec = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
             except Exception as e:
@@ -483,6 +493,14 @@ def main():
 
             partial_rec_01 = metric_to_01(partial_rec) if partial_rec is not None else None
             gt_partial_01 = metric_to_01(gt_partial) if gt_partial is not None else None
+            gt_secret_01 = metric_to_01(gt_secret) if gt_secret is not None else None
+
+            # Align reconstruction tensors before metric computation.
+            # Comparison 1: recon(Rnet output) vs recon(GT lensless).
+            partial_vs_gtpartial_pred, partial_vs_gtpartial_tgt = align_for_metrics(partial_rec, gt_partial)
+
+            # Comparison 2: recon(Rnet output) vs true RGB ground truth.
+            partial_vs_gtsecret_pred, partial_vs_gtsecret_tgt = align_for_metrics(partial_rec, gt_secret)
 
             # Container metrics: cover vs container
             psnr_cov = batch_psnr(container_01, cover_01)
@@ -496,18 +514,32 @@ def main():
             rmse_lensless = batch_rmse(rev_01, lensless_01)
             lpips_lensless = batch_lpips_values(rev_01, lensless_01, device)
 
-            # Reconstruction metrics: recon(recovered lensless) vs recon(clean lensless)
-            # This gives PSNR/SSIM/RMSE/LPIPS right after the recovery->reconstruction step.
-            if partial_rec_01 is not None and gt_partial_01 is not None:
-                psnr_recon = batch_psnr(partial_rec_01, gt_partial_01)
-                ssim_recon = batch_ssim_values(partial_rec_01, gt_partial_01)
-                rmse_recon = batch_rmse(partial_rec_01, gt_partial_01)
-                lpips_recon = batch_lpips_values(partial_rec_01, gt_partial_01, device)
+            # Secret-domain comparison 1:
+            # recon(Rnet output) vs recon(GT lensless).
+            # You said this is less meaningful, but you still want it reported.
+            if partial_vs_gtpartial_pred is not None and partial_vs_gtpartial_tgt is not None:
+                psnr_recon_vs_recon_gt = batch_psnr(partial_vs_gtpartial_pred, partial_vs_gtpartial_tgt)
+                ssim_recon_vs_recon_gt = batch_ssim_values(partial_vs_gtpartial_pred, partial_vs_gtpartial_tgt)
+                rmse_recon_vs_recon_gt = batch_rmse(partial_vs_gtpartial_pred, partial_vs_gtpartial_tgt)
+                lpips_recon_vs_recon_gt = batch_lpips_values(partial_vs_gtpartial_pred, partial_vs_gtpartial_tgt, device)
             else:
-                psnr_recon = _nan_vec(bs, device)
-                ssim_recon = _nan_vec(bs, device)
-                rmse_recon = _nan_vec(bs, device)
-                lpips_recon = _nan_vec(bs, device)
+                psnr_recon_vs_recon_gt = _nan_vec(bs, device)
+                ssim_recon_vs_recon_gt = _nan_vec(bs, device)
+                rmse_recon_vs_recon_gt = _nan_vec(bs, device)
+                lpips_recon_vs_recon_gt = _nan_vec(bs, device)
+
+            # Secret-domain comparison 2:
+            # recon(Rnet output) vs true RGB ground truth.
+            if partial_vs_gtsecret_pred is not None and partial_vs_gtsecret_tgt is not None:
+                psnr_recon_vs_true_gt = batch_psnr(partial_vs_gtsecret_pred, partial_vs_gtsecret_tgt)
+                ssim_recon_vs_true_gt = batch_ssim_values(partial_vs_gtsecret_pred, partial_vs_gtsecret_tgt)
+                rmse_recon_vs_true_gt = batch_rmse(partial_vs_gtsecret_pred, partial_vs_gtsecret_tgt)
+                lpips_recon_vs_true_gt = batch_lpips_values(partial_vs_gtsecret_pred, partial_vs_gtsecret_tgt, device)
+            else:
+                psnr_recon_vs_true_gt = _nan_vec(bs, device)
+                ssim_recon_vs_true_gt = _nan_vec(bs, device)
+                rmse_recon_vs_true_gt = _nan_vec(bs, device)
+                lpips_recon_vs_true_gt = _nan_vec(bs, device)
 
             # Store metrics for EVERY sample, not only NUM_SAVE images.
             for k in range(bs):
@@ -524,18 +556,19 @@ def main():
                 secret_rows.append({
                     "sample_id": sid,
 
-                    # Payload recovery: \xlensless{} vs. \xhatlensless{}
-                    "psnr_lensless": _item(psnr_lensless[k]),
-                    "ssim_lensless": _item(ssim_lensless[k]),
-                    "rmse_lensless": _item(rmse_lensless[k]),
-                    "lpips_lensless": _item(lpips_lensless[k]),
+                    # Secret-domain comparison 1:
+                    # Reconstructed Rnet output vs reconstructed GT lensless.
+                    "psnr_recon_rnet_vs_recon_gt": _item(psnr_recon_vs_recon_gt[k]),
+                    "ssim_recon_rnet_vs_recon_gt": _item(ssim_recon_vs_recon_gt[k]),
+                    "rmse_recon_rnet_vs_recon_gt": _item(rmse_recon_vs_recon_gt[k]),
+                    "lpips_recon_rnet_vs_recon_gt": _item(lpips_recon_vs_recon_gt[k]),
 
-                    # Reconstruction after recovery:
-                    # recon(\xhatlensless{}) vs. recon(\xlensless{})
-                    "psnr_recon": _item(psnr_recon[k]),
-                    "ssim_recon": _item(ssim_recon[k]),
-                    "rmse_recon": _item(rmse_recon[k]),
-                    "lpips_recon": _item(lpips_recon[k]),
+                    # Secret-domain comparison 2:
+                    # Reconstructed Rnet output vs true RGB ground truth.
+                    "psnr_recon_rnet_vs_true_gt": _item(psnr_recon_vs_true_gt[k]),
+                    "ssim_recon_rnet_vs_true_gt": _item(ssim_recon_vs_true_gt[k]),
+                    "rmse_recon_rnet_vs_true_gt": _item(rmse_recon_vs_true_gt[k]),
+                    "lpips_recon_rnet_vs_true_gt": _item(lpips_recon_vs_true_gt[k]),
                 })
 
             # Save only NUM_SAVE visual examples, as before.
@@ -553,10 +586,14 @@ def main():
                     "ssim_secret": _item(ssim_lensless[k]),
                     "rmse_secret": _item(rmse_lensless[k]),
                     "lpips_secret": _item(lpips_lensless[k]),
-                    "psnr_recon": _item(psnr_recon[k]),
-                    "ssim_recon": _item(ssim_recon[k]),
-                    "rmse_recon": _item(rmse_recon[k]),
-                    "lpips_recon": _item(lpips_recon[k]),
+                    "psnr_recon_vs_recon_gt": _item(psnr_recon_vs_recon_gt[k]),
+                    "ssim_recon_vs_recon_gt": _item(ssim_recon_vs_recon_gt[k]),
+                    "rmse_recon_vs_recon_gt": _item(rmse_recon_vs_recon_gt[k]),
+                    "lpips_recon_vs_recon_gt": _item(lpips_recon_vs_recon_gt[k]),
+                    "psnr_recon_vs_true_gt": _item(psnr_recon_vs_true_gt[k]),
+                    "ssim_recon_vs_true_gt": _item(ssim_recon_vs_true_gt[k]),
+                    "rmse_recon_vs_true_gt": _item(rmse_recon_vs_true_gt[k]),
+                    "lpips_recon_vs_true_gt": _item(lpips_recon_vs_true_gt[k]),
                 }
                 all_metrics.append(sample_metrics)
 
@@ -610,18 +647,7 @@ def main():
             n=n_grid,
         )
 
-    # ── Save metrics CSV ──
-    # Old preview CSV is kept, but it contains only NUM_SAVE visual examples.
-    csv_path = os.path.join(OUT_DIR, "test_metrics.csv")
-    write_metrics_csv(csv_path, all_metrics)
-
-    # New full-dataset metric CSV files requested.
-    container_csv_path = os.path.join(OUT_DIR, "container_metrics.csv")
-    secret_csv_path = os.path.join(OUT_DIR, "secret_metrics.csv")
-    write_metrics_csv(container_csv_path, container_rows)
-    write_metrics_csv(secret_csv_path, secret_rows)
-
-    # ── Print aggregate metrics over ALL samples ──
+    # ── Compute aggregate metrics over ALL samples ──
     avg_container = {
         "psnr": mean_metric(container_rows, "psnr"),
         "ssim": mean_metric(container_rows, "ssim"),
@@ -629,19 +655,78 @@ def main():
         "lpips": mean_metric(container_rows, "lpips"),
     }
 
-    avg_lensless = {
-        "psnr": mean_metric(secret_rows, "psnr_lensless"),
-        "ssim": mean_metric(secret_rows, "ssim_lensless"),
-        "rmse": mean_metric(secret_rows, "rmse_lensless"),
-        "lpips": mean_metric(secret_rows, "lpips_lensless"),
+    avg_recon_vs_recon_gt = {
+        "psnr": mean_metric(secret_rows, "psnr_recon_rnet_vs_recon_gt"),
+        "ssim": mean_metric(secret_rows, "ssim_recon_rnet_vs_recon_gt"),
+        "rmse": mean_metric(secret_rows, "rmse_recon_rnet_vs_recon_gt"),
+        "lpips": mean_metric(secret_rows, "lpips_recon_rnet_vs_recon_gt"),
     }
 
-    avg_recon = {
-        "psnr": mean_metric(secret_rows, "psnr_recon"),
-        "ssim": mean_metric(secret_rows, "ssim_recon"),
-        "rmse": mean_metric(secret_rows, "rmse_recon"),
-        "lpips": mean_metric(secret_rows, "lpips_recon"),
+    avg_recon_vs_true_gt = {
+        "psnr": mean_metric(secret_rows, "psnr_recon_rnet_vs_true_gt"),
+        "ssim": mean_metric(secret_rows, "ssim_recon_rnet_vs_true_gt"),
+        "rmse": mean_metric(secret_rows, "rmse_recon_rnet_vs_true_gt"),
+        "lpips": mean_metric(secret_rows, "lpips_recon_rnet_vs_true_gt"),
     }
+
+    # Add an AVG row to the two requested detailed CSVs.
+    container_rows_with_avg = container_rows + [{
+        "sample_id": "AVG",
+        "psnr": avg_container["psnr"],
+        "ssim": avg_container["ssim"],
+        "rmse": avg_container["rmse"],
+        "lpips": avg_container["lpips"],
+    }]
+
+    secret_rows_with_avg = secret_rows + [{
+        "sample_id": "AVG",
+        "psnr_recon_rnet_vs_recon_gt": avg_recon_vs_recon_gt["psnr"],
+        "ssim_recon_rnet_vs_recon_gt": avg_recon_vs_recon_gt["ssim"],
+        "rmse_recon_rnet_vs_recon_gt": avg_recon_vs_recon_gt["rmse"],
+        "lpips_recon_rnet_vs_recon_gt": avg_recon_vs_recon_gt["lpips"],
+        "psnr_recon_rnet_vs_true_gt": avg_recon_vs_true_gt["psnr"],
+        "ssim_recon_rnet_vs_true_gt": avg_recon_vs_true_gt["ssim"],
+        "rmse_recon_rnet_vs_true_gt": avg_recon_vs_true_gt["rmse"],
+        "lpips_recon_rnet_vs_true_gt": avg_recon_vs_true_gt["lpips"],
+    }]
+
+    # Also save a compact average-only CSV for quick paper-table reading.
+    average_rows = [
+        {
+            "comparison": "cover_vs_container",
+            "psnr": avg_container["psnr"],
+            "ssim": avg_container["ssim"],
+            "rmse": avg_container["rmse"],
+            "lpips": avg_container["lpips"],
+        },
+        {
+            "comparison": "recon_rnet_output_vs_recon_gt_lensless",
+            "psnr": avg_recon_vs_recon_gt["psnr"],
+            "ssim": avg_recon_vs_recon_gt["ssim"],
+            "rmse": avg_recon_vs_recon_gt["rmse"],
+            "lpips": avg_recon_vs_recon_gt["lpips"],
+        },
+        {
+            "comparison": "recon_rnet_output_vs_true_rgb_gt",
+            "psnr": avg_recon_vs_true_gt["psnr"],
+            "ssim": avg_recon_vs_true_gt["ssim"],
+            "rmse": avg_recon_vs_true_gt["rmse"],
+            "lpips": avg_recon_vs_true_gt["lpips"],
+        },
+    ]
+
+    # ── Save metrics CSV ──
+    # Old preview CSV is kept, but it contains only NUM_SAVE visual examples.
+    csv_path = os.path.join(OUT_DIR, "test_metrics.csv")
+    write_metrics_csv(csv_path, all_metrics)
+
+    # Full-dataset metric CSV files requested.
+    container_csv_path = os.path.join(OUT_DIR, "container_metrics.csv")
+    secret_csv_path = os.path.join(OUT_DIR, "secret_metrics.csv")
+    average_csv_path = os.path.join(OUT_DIR, "average_metrics.csv")
+    write_metrics_csv(container_csv_path, container_rows_with_avg)
+    write_metrics_csv(secret_csv_path, secret_rows_with_avg)
+    write_metrics_csv(average_csv_path, average_rows)
 
     print("\n" + "=" * 70)
     print("TEST RESULTS (averaged over ALL samples)")
@@ -654,24 +739,26 @@ def main():
     print(f"    RMSE:  {avg_container['rmse']:.8f}")
     print(f"    LPIPS: {avg_container['lpips']:.6f}")
     print("-" * 70)
-    print("  SECRET PAYLOAD: lensless vs recovered lensless")
-    print(f"    PSNR:  {avg_lensless['psnr']:.4f} dB")
-    print(f"    SSIM:  {avg_lensless['ssim']:.6f}")
-    print(f"    RMSE:  {avg_lensless['rmse']:.8f}")
-    print(f"    LPIPS: {avg_lensless['lpips']:.6f}")
+    print("  SECRET DOMAIN 1:")
+    print("  recon(Rnet output) vs recon(GT lensless)")
+    print(f"    PSNR:  {avg_recon_vs_recon_gt['psnr']:.4f} dB")
+    print(f"    SSIM:  {avg_recon_vs_recon_gt['ssim']:.6f}")
+    print(f"    RMSE:  {avg_recon_vs_recon_gt['rmse']:.8f}")
+    print(f"    LPIPS: {avg_recon_vs_recon_gt['lpips']:.6f}")
     print("-" * 70)
-    print("  RECONSTRUCTION AFTER RECOVERY:")
-    print("  recon(recovered lensless) vs recon(clean lensless)")
-    print(f"    PSNR:  {avg_recon['psnr']:.4f} dB")
-    print(f"    SSIM:  {avg_recon['ssim']:.6f}")
-    print(f"    RMSE:  {avg_recon['rmse']:.8f}")
-    print(f"    LPIPS: {avg_recon['lpips']:.6f}")
+    print("  SECRET DOMAIN 2:")
+    print("  recon(Rnet output) vs true RGB ground truth")
+    print(f"    PSNR:  {avg_recon_vs_true_gt['psnr']:.4f} dB")
+    print(f"    SSIM:  {avg_recon_vs_true_gt['ssim']:.6f}")
+    print(f"    RMSE:  {avg_recon_vs_true_gt['rmse']:.8f}")
+    print(f"    LPIPS: {avg_recon_vs_true_gt['lpips']:.6f}")
     print("=" * 70)
     print(f"\n  {saved_count} individual samples saved to: {OUT_DIR}/")
     print(f"  Summary grid:           {OUT_DIR}/summary_grid.png")
     print(f"  Preview metrics CSV:    {csv_path}")
     print(f"  Container metrics CSV:  {container_csv_path}")
     print(f"  Secret metrics CSV:     {secret_csv_path}")
+    print(f"  Average metrics CSV:    {average_csv_path}")
     print("=" * 70)
 
 
