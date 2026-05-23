@@ -33,8 +33,12 @@ from scipy.signal import max_len_seq
 numScenePix = 128
 numSensorPix = 256
 numMaskPix = 127
-unitMask = 2
-unitSensor = 20
+#Genral Setting
+# unitMask = 2
+# unitSensor = 20
+#Setting Two
+unitMask = 4
+unitSensor = 2
 d = 40000
 std = 0.02
 

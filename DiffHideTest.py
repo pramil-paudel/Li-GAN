@@ -47,7 +47,7 @@ except ImportError:
 # ══════════════════════════════════════════════════════════
 DATA_ROOT       = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/STEN_DATA_COCO_SUBSET/"
 CKPT_DIR        = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/checkPoints"
-OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/output/test"
+OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/output/differentPSF"
 BATCH_SIZE      = 4
 NUM_SAVE        = 5        # number of individual samples to save
 NUM_WORKERS     = 0
@@ -139,21 +139,55 @@ def get_lpips_fn(device):
     return _lpips_net
 
 
-def batch_psnr(pred, target):
+def metric_to_01(x):
+    """
+    Robust metric normalization:
+      - network outputs/reconstructions may be in [-1, 1]
+      - image tensors are usually already in [0, 1]
+    """
+    if x is None:
+        return None
+    x = x.float()
+    if x.detach().min().item() < -0.05:
+        return x.clamp(-1, 1).add(1).mul(0.5)
+    return x.clamp(0, 1)
+
+
+def batch_mse(pred, target):
     pred = pred.clamp(0, 1)
     target = target.clamp(0, 1)
-    mse = (pred - target).pow(2).flatten(1).mean(1)
+    return (pred - target).pow(2).flatten(1).mean(1)
+
+
+def batch_rmse(pred, target):
+    return torch.sqrt(batch_mse(pred, target) + 1e-10)
+
+
+def batch_psnr(pred, target):
+    mse = batch_mse(pred, target)
     return -10.0 * torch.log10(mse + 1e-10)
 
 
-def batch_ssim(pred, target):
+def batch_ssim_values(pred, target):
+    """
+    Returns one SSIM value per sample.
+    If pytorch_msssim is unavailable/fails, uses the same simple fallback as before,
+    but keeps per-sample values instead of one batch average.
+    """
     pred = pred.clamp(0, 1)
     target = target.clamp(0, 1)
+
     if SSIM_AVAILABLE and msssim_ssim is not None:
         try:
-            return float(msssim_ssim(pred, target, data_range=1.0, size_average=True))
+            vals = msssim_ssim(pred, target, data_range=1.0, size_average=False)
+            if not torch.is_tensor(vals):
+                vals = torch.tensor([vals], device=pred.device, dtype=pred.dtype)
+            vals = vals.reshape(-1)
+            if vals.numel() == pred.size(0):
+                return vals.detach()
         except Exception:
             pass
+
     C1, C2 = 0.01 ** 2, 0.03 ** 2
     mu_x = pred.mean(dim=(2, 3), keepdim=True)
     mu_y = target.mean(dim=(2, 3), keepdim=True)
@@ -163,18 +197,48 @@ def batch_ssim(pred, target):
     ssim_val = ((2 * mu_x * mu_y + C1) * (2 * sigma_xy + C2)) / (
         (mu_x ** 2 + mu_y ** 2 + C1) * (sigma_x + sigma_y + C2) + 1e-10
     )
-    return float(ssim_val.mean())
+    return ssim_val.mean(dim=(1, 2, 3)).detach()
 
 
-def batch_lpips(pred, target, device):
+def batch_ssim(pred, target):
+    return float(batch_ssim_values(pred, target).mean().item())
+
+
+def batch_lpips_values(pred, target, device):
     fn = get_lpips_fn(device)
     if fn is None:
-        return 0.0
+        return torch.zeros(pred.size(0), device=pred.device)
     pred_m11 = pred.clamp(0, 1).mul(2).sub(1)
     target_m11 = target.clamp(0, 1).mul(2).sub(1)
     with torch.no_grad():
         score = fn(pred_m11, target_m11)
-    return score.mean().item()
+    return score.view(score.size(0), -1).mean(dim=1).detach()
+
+
+def batch_lpips(pred, target, device):
+    return float(batch_lpips_values(pred, target, device).mean().item())
+
+
+def _item(x):
+    return float(x.detach().cpu().item())
+
+
+def _nan_vec(bs, device):
+    return torch.full((bs,), float("nan"), device=device)
+
+
+def write_metrics_csv(path, rows):
+    if not rows:
+        return
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def mean_metric(rows, key):
+    vals = [r[key] for r in rows if r.get(key) is not None and not np.isnan(r[key])]
+    return float(np.mean(vals)) if vals else float("nan")
 
 
 # ──────────────────────────────────────────────────────────
@@ -372,8 +436,11 @@ def main():
 
     # ── Run inference ──
     print("\nRunning inference...")
-    all_metrics = []
+    all_metrics = []              # kept for the old small preview CSV / grid
+    container_rows = []           # ALL samples: cover vs container
+    secret_rows = []              # ALL samples: lensless recovery + reconstruction metrics
     saved_count = 0
+    sample_id = 0
 
     grid_covers = []
     grid_containers = []
@@ -384,12 +451,6 @@ def main():
     grid_gt_partial = []
     grid_diffs = []
     grid_metrics = []
-
-    psnr_cover_all = []
-    psnr_secret_all = []
-    ssim_cover_all = []
-    ssim_secret_all = []
-    lpips_cover_all = []
 
     with torch.no_grad():
         for batch_idx, (cb, sb) in enumerate(zip(cover_loader, secret_loader)):
@@ -404,8 +465,10 @@ def main():
             lensless_01 = lensless_secret.clamp(0, 1)
             rev_01 = to_01(rev_secret)
             diff = container_01 - cover_01
+            bs = covers.size(0)
 
-            # Partial reconstructions
+            # Partial reconstructions: this is where you can compare different
+            # lensless-camera parameters by running this script multiple times.
             try:
                 partial_rec = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
             except Exception as e:
@@ -418,32 +481,82 @@ def main():
                 print(f"  [WARN] Recon from GT lensless failed: {e}")
                 gt_partial = None
 
-            # Per-sample metrics
+            partial_rec_01 = metric_to_01(partial_rec) if partial_rec is not None else None
+            gt_partial_01 = metric_to_01(gt_partial) if gt_partial is not None else None
+
+            # Container metrics: cover vs container
             psnr_cov = batch_psnr(container_01, cover_01)
-            psnr_sec = batch_psnr(rev_01, lensless_01)
-            ssim_cov_val = batch_ssim(container_01, cover_01)
-            ssim_sec_val = batch_ssim(rev_01, lensless_01)
-            lpips_cov_val = batch_lpips(container_01, cover_01, device)
+            ssim_cov = batch_ssim_values(container_01, cover_01)
+            rmse_cov = batch_rmse(container_01, cover_01)
+            lpips_cov = batch_lpips_values(container_01, cover_01, device)
 
-            psnr_cover_all.append(psnr_cov.mean().item())
-            psnr_secret_all.append(psnr_sec.mean().item())
-            ssim_cover_all.append(ssim_cov_val)
-            ssim_secret_all.append(ssim_sec_val)
-            lpips_cover_all.append(lpips_cov_val)
+            # Secret/payload metrics: recovered lensless vs original lensless
+            psnr_lensless = batch_psnr(rev_01, lensless_01)
+            ssim_lensless = batch_ssim_values(rev_01, lensless_01)
+            rmse_lensless = batch_rmse(rev_01, lensless_01)
+            lpips_lensless = batch_lpips_values(rev_01, lensless_01, device)
 
-            bs = covers.size(0)
+            # Reconstruction metrics: recon(recovered lensless) vs recon(clean lensless)
+            # This gives PSNR/SSIM/RMSE/LPIPS right after the recovery->reconstruction step.
+            if partial_rec_01 is not None and gt_partial_01 is not None:
+                psnr_recon = batch_psnr(partial_rec_01, gt_partial_01)
+                ssim_recon = batch_ssim_values(partial_rec_01, gt_partial_01)
+                rmse_recon = batch_rmse(partial_rec_01, gt_partial_01)
+                lpips_recon = batch_lpips_values(partial_rec_01, gt_partial_01, device)
+            else:
+                psnr_recon = _nan_vec(bs, device)
+                ssim_recon = _nan_vec(bs, device)
+                rmse_recon = _nan_vec(bs, device)
+                lpips_recon = _nan_vec(bs, device)
 
+            # Store metrics for EVERY sample, not only NUM_SAVE images.
+            for k in range(bs):
+                sid = sample_id + k
+
+                container_rows.append({
+                    "sample_id": sid,
+                    "psnr": _item(psnr_cov[k]),
+                    "ssim": _item(ssim_cov[k]),
+                    "rmse": _item(rmse_cov[k]),
+                    "lpips": _item(lpips_cov[k]),
+                })
+
+                secret_rows.append({
+                    "sample_id": sid,
+
+                    # Payload recovery: \xlensless{} vs. \xhatlensless{}
+                    "psnr_lensless": _item(psnr_lensless[k]),
+                    "ssim_lensless": _item(ssim_lensless[k]),
+                    "rmse_lensless": _item(rmse_lensless[k]),
+                    "lpips_lensless": _item(lpips_lensless[k]),
+
+                    # Reconstruction after recovery:
+                    # recon(\xhatlensless{}) vs. recon(\xlensless{})
+                    "psnr_recon": _item(psnr_recon[k]),
+                    "ssim_recon": _item(ssim_recon[k]),
+                    "rmse_recon": _item(rmse_recon[k]),
+                    "lpips_recon": _item(lpips_recon[k]),
+                })
+
+            # Save only NUM_SAVE visual examples, as before.
             for k in range(bs):
                 if saved_count >= NUM_SAVE:
                     break
 
                 sample_metrics = {
-                    "sample_id": saved_count,
-                    "psnr_cover": psnr_cov[k].item(),
-                    "psnr_secret": psnr_sec[k].item(),
-                    "ssim_cover": ssim_cov_val,
-                    "ssim_secret": ssim_sec_val,
-                    "lpips_cover": lpips_cov_val,
+                    "sample_id": sample_id + k,
+                    "psnr_cover": _item(psnr_cov[k]),
+                    "ssim_cover": _item(ssim_cov[k]),
+                    "rmse_cover": _item(rmse_cov[k]),
+                    "lpips_cover": _item(lpips_cov[k]),
+                    "psnr_secret": _item(psnr_lensless[k]),
+                    "ssim_secret": _item(ssim_lensless[k]),
+                    "rmse_secret": _item(rmse_lensless[k]),
+                    "lpips_secret": _item(lpips_lensless[k]),
+                    "psnr_recon": _item(psnr_recon[k]),
+                    "ssim_recon": _item(ssim_recon[k]),
+                    "rmse_recon": _item(rmse_recon[k]),
+                    "lpips_recon": _item(lpips_recon[k]),
                 }
                 all_metrics.append(sample_metrics)
 
@@ -474,6 +587,8 @@ def main():
                 grid_diffs.append(diff[k])
                 grid_metrics.append(sample_metrics)
 
+            sample_id += bs
+
             if (batch_idx + 1) % 10 == 0:
                 print(f"  Batch {batch_idx + 1} done")
 
@@ -496,32 +611,67 @@ def main():
         )
 
     # ── Save metrics CSV ──
+    # Old preview CSV is kept, but it contains only NUM_SAVE visual examples.
     csv_path = os.path.join(OUT_DIR, "test_metrics.csv")
-    if all_metrics:
-        with open(csv_path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=all_metrics[0].keys())
-            writer.writeheader()
-            writer.writerows(all_metrics)
+    write_metrics_csv(csv_path, all_metrics)
 
-    # ── Print aggregate metrics ──
-    avg_psnr_cov = np.mean(psnr_cover_all)
-    avg_psnr_sec = np.mean(psnr_secret_all)
-    avg_ssim_cov = np.mean(ssim_cover_all)
-    avg_ssim_sec = np.mean(ssim_secret_all)
-    avg_lpips_cov = np.mean(lpips_cover_all)
+    # New full-dataset metric CSV files requested.
+    container_csv_path = os.path.join(OUT_DIR, "container_metrics.csv")
+    secret_csv_path = os.path.join(OUT_DIR, "secret_metrics.csv")
+    write_metrics_csv(container_csv_path, container_rows)
+    write_metrics_csv(secret_csv_path, secret_rows)
+
+    # ── Print aggregate metrics over ALL samples ──
+    avg_container = {
+        "psnr": mean_metric(container_rows, "psnr"),
+        "ssim": mean_metric(container_rows, "ssim"),
+        "rmse": mean_metric(container_rows, "rmse"),
+        "lpips": mean_metric(container_rows, "lpips"),
+    }
+
+    avg_lensless = {
+        "psnr": mean_metric(secret_rows, "psnr_lensless"),
+        "ssim": mean_metric(secret_rows, "ssim_lensless"),
+        "rmse": mean_metric(secret_rows, "rmse_lensless"),
+        "lpips": mean_metric(secret_rows, "lpips_lensless"),
+    }
+
+    avg_recon = {
+        "psnr": mean_metric(secret_rows, "psnr_recon"),
+        "ssim": mean_metric(secret_rows, "ssim_recon"),
+        "rmse": mean_metric(secret_rows, "rmse_recon"),
+        "lpips": mean_metric(secret_rows, "lpips_recon"),
+    }
 
     print("\n" + "=" * 70)
-    print("TEST RESULTS (averaged over all batches)")
+    print("TEST RESULTS (averaged over ALL samples)")
     print("=" * 70)
-    print(f"  PSNR (cover vs container):       {avg_psnr_cov:.2f} dB")
-    print(f"  PSNR (secret lensless):          {avg_psnr_sec:.2f} dB")
-    print(f"  SSIM (cover vs container):       {avg_ssim_cov:.4f}")
-    print(f"  SSIM (secret lensless):          {avg_ssim_sec:.4f}")
-    print(f"  LPIPS (cover vs container):      {avg_lpips_cov:.4f}")
+    print(f"  Samples evaluated:                     {len(container_rows)}")
+    print("-" * 70)
+    print("  CONTAINER: cover vs container")
+    print(f"    PSNR:  {avg_container['psnr']:.4f} dB")
+    print(f"    SSIM:  {avg_container['ssim']:.6f}")
+    print(f"    RMSE:  {avg_container['rmse']:.8f}")
+    print(f"    LPIPS: {avg_container['lpips']:.6f}")
+    print("-" * 70)
+    print("  SECRET PAYLOAD: lensless vs recovered lensless")
+    print(f"    PSNR:  {avg_lensless['psnr']:.4f} dB")
+    print(f"    SSIM:  {avg_lensless['ssim']:.6f}")
+    print(f"    RMSE:  {avg_lensless['rmse']:.8f}")
+    print(f"    LPIPS: {avg_lensless['lpips']:.6f}")
+    print("-" * 70)
+    print("  RECONSTRUCTION AFTER RECOVERY:")
+    print("  recon(recovered lensless) vs recon(clean lensless)")
+    print(f"    PSNR:  {avg_recon['psnr']:.4f} dB")
+    print(f"    SSIM:  {avg_recon['ssim']:.6f}")
+    print(f"    RMSE:  {avg_recon['rmse']:.8f}")
+    print(f"    LPIPS: {avg_recon['lpips']:.6f}")
     print("=" * 70)
     print(f"\n  {saved_count} individual samples saved to: {OUT_DIR}/")
-    print(f"  Summary grid: {OUT_DIR}/summary_grid.png")
-    print(f"  Metrics CSV:  {csv_path}")
+    print(f"  Summary grid:           {OUT_DIR}/summary_grid.png")
+    print(f"  Preview metrics CSV:    {csv_path}")
+    print(f"  Container metrics CSV:  {container_csv_path}")
+    print(f"  Secret metrics CSV:     {secret_csv_path}")
     print("=" * 70)
 
 
