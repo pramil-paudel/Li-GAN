@@ -52,7 +52,7 @@ def parse_args():
     p.add_argument(
         "--dst_dir",
         type=str,
-        default="/scratch/p522p287/DATA/CELEB_A_SUBSET/test_celeb_a_lensless",
+        default="/scratch/p522p287/DATA/CELEB_A_SUBSET/test_celeb_a_lensless_set_2",
         help="Output directory for lensless .npy files",
     )
     p.add_argument(
