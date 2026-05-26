@@ -44,7 +44,7 @@ numMaskPix = 127
 # unitSensor = 15
 #setting 4
 unitMask = 2
-unitSensor = 10
+unitSensor = 15
 d = 40000
 std = 0.02
 
