@@ -51,7 +51,8 @@ std = 0.02
 # Adaptive Wiener regularization parameter.
 # Controls reconstruction quality: higher = smoother but blurrier,
 # lower = sharper but noisier. Range: 0.0005 - 0.01
-WIENER_FRACTION = 0.003
+# WIENER_FRACTION = 0.003
+WIENER_FRACTION = 0.001
 
 z2a = lambda z: (1 - d / z)
 a2z = lambda a: d / (1 - a)
