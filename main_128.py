@@ -28,10 +28,10 @@ from stego_run import (
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "imageNet_stego_v1"
-DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
-# DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
-PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_imageNet_stego_v1/"
+EXPERIMENT_NAME    = "div2k_abalation_beta0.3"
+# DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
+DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
+PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/"
 OUTPUT_ROOT        = "./training"
 
 # ---- Training ----
@@ -39,7 +39,10 @@ STEGO_EPOCHS       = 100
 GAN_EPOCHS         = 100
 BATCH_SIZE         = 4
 LR                 = 1e-4
-BETA               = 0.50
+# Solution
+# BETA               = 0.50
+# Abalation Testing
+BETA               = 0.30
 GAN_ONLY           = False
 # ---- GAN ----
 GAN_LR             = 1e-4
