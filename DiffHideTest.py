@@ -431,7 +431,7 @@ def main():
         transform=_make_transform(IMAGE_SIZE),
     )
     secret_ds = LenslessNPYSecretDataset(
-        lensless_root=os.path.join(DATA_ROOT, "test_celeb_a_lensless"),
+        lensless_root=os.path.join(DATA_ROOT, "test_celeb_a_lensless_set_2"),
         gt_secret_root=os.path.join(DATA_ROOT, "test_celeb_a"),
         secret_size=IMAGE_SIZE,
     )

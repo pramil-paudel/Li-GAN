@@ -8,7 +8,7 @@
 #SBATCH --gres="gpu:1"
 
 
-python3 make_celeba_lensless.py --device cuda
-#python3 DiffHideTest.py --device cuda
+#python3 make_celeba_lensless.py --device cuda
+python3 DiffHideTest.py --device cuda
 #python3 DiffHideProvablyTest.py --device cuda
 #python3 main_128.py
