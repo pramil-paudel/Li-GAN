@@ -44,7 +44,7 @@ numMaskPix = 127
 # unitSensor = 15
 #setting 4
 unitMask = 2
-unitSensor = 2
+unitSensor = 10
 d = 40000
 std = 0.02
 
@@ -312,8 +312,6 @@ def reconstruct_an_image(image):
         xhat = (xhat - xhat.min()) / max(xhat.max() - xhat.min(), eps)
     xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
     return (xhat * 255.0).clip(0, 255).transpose(1, 2, 0).astype(np.uint8)
-
-
 # ═══════════════════════════════════════════════════════════
 #  V7 Postprocess: Center 128 → Reconstruct
 # ═══════════════════════════════════════════════════════════
@@ -326,15 +324,23 @@ def partial_reconstruct_tensor_rev_V7_128(
 
     Pipeline per image:
       1. Use center 128 patch as scene, forward to get full 256 lensless estimate
-      2. Paste original patch into center (feathered blend)
-      3. Reconstruct using adaptive Wiener filter
+      2. Paste original patch into center (Tukey cosine taper, alpha=0.4)
+      3. Reconstruct using adaptive Wiener filter (per-channel normalization)
       4. Return 128×128 scene
     """
+    from scipy.signal.windows import tukey as tukey_window
+
     assert lensless_center_batch.dim() == 4 and lensless_center_batch.size(1) == 3
     device = lensless_center_batch.device
     B = lensless_center_batch.size(0)
     outs = []
     eps = 1e-8
+    pad_w = (numSensorPix - numScenePix) // 2  # 64
+
+    # Precompute Tukey 2D window (alpha=0.4)
+    ty = tukey_window(numScenePix, 0.4).astype(np.float32)
+    tx = tukey_window(numScenePix, 0.4).astype(np.float32)
+    tukey_2d = (ty[:, None] * tx[None, :])[..., None]  # (128,128,1)
 
     with torch.no_grad():
         for b in range(B):
@@ -351,14 +357,18 @@ def partial_reconstruct_tensor_rev_V7_128(
             patch_hwc_u8 = np.transpose(patch_u8, (1, 2, 0))
 
             # Full lensless estimate from patch
-            y_est_full_u8 = convert_image_to_lensless_full(
+            y_full_u8 = convert_image_to_lensless_full(
                 Image.fromarray(patch_hwc_u8, "RGB")
             )
 
-            # Paste original patch into center (feathered)
-            y_fused_u8 = paste_center_hwc_feather(
-                y_est_full_u8.copy(), patch_hwc_u8,
+            # Paste original patch into center (Tukey blend)
+            y_full_f32 = y_full_u8.astype(np.float32)
+            patch_f32 = patch_hwc_u8.astype(np.float32)
+            region = y_full_f32[pad_w:pad_w+numScenePix, pad_w:pad_w+numScenePix, :]
+            y_full_f32[pad_w:pad_w+numScenePix, pad_w:pad_w+numScenePix, :] = (
+                tukey_2d * patch_f32 + (1 - tukey_2d) * region
             )
+            y_fused_u8 = y_full_f32.clip(0, 255).astype(np.uint8)
 
             if renorm_after_paste:
                 y01 = y_fused_u8.astype(np.float32) / 255.0
@@ -367,11 +377,36 @@ def partial_reconstruct_tensor_rev_V7_128(
                 y01 = (y01 - cmin) / np.maximum(cmax - cmin, eps)
                 y_fused_u8 = (y01 * 255.0).round().clip(0, 255).astype(np.uint8)
 
-            # Reconstruct (now uses adaptive Wiener)
-            rec_u8 = reconstruct_an_image(y_fused_u8)
-            rec01 = rec_u8.astype(np.float32) / 255.0
+            # Reconstruct with per-channel normalization
+            image = y_fused_u8.transpose(2, 0, 1).astype(np.float32)
+            cache = _get_psf_fft()
+            psf_fft = cache["psf_fft"]
+            full_len = cache["full_len"]
+            wiener_denom = cache["wiener_denom"]
+            crop_img = make_center_cropper(numScenePix, full_len)
+
+            xhat_fft = (
+                np.conjugate(psf_fft)
+                * np.fft.fft2(image, s=(full_len, full_len), axes=(1, 2))
+            ) / wiener_denom
+
+            xhat = crop_img(
+                np.fft.fftshift(
+                    np.fft.ifft2(xhat_fft, axes=(1, 2)).real,
+                    axes=(1, 2),
+                )
+            )
+
+            # Per-channel normalization
+            for c in range(3):
+                ch = xhat[c]
+                ch_min, ch_max = ch.min(), ch.max()
+                xhat[c] = (ch - ch_min) / max(ch_max - ch_min, eps)
+
+            xhat = np.nan_to_num(xhat, nan=0.0, posinf=1.0, neginf=0.0)
+            rec01 = xhat.clip(0, 1).astype(np.float32)
             rec_chw = torch.from_numpy(
-                np.transpose(rec01, (2, 0, 1))
+                np.transpose(rec01, (0, 1, 2))
             ).contiguous()
             outs.append(rec_chw)
 
