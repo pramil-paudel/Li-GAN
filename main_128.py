@@ -28,7 +28,7 @@ from stego_run import (
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "div2k_abalation_beta0.3"
+EXPERIMENT_NAME    = "div2k_abalation_beta0.7"
 # DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/"
@@ -42,7 +42,7 @@ LR                 = 1e-4
 # Solution
 # BETA               = 0.50
 # Abalation Testing
-BETA               = 0.30
+BETA               = 0.70
 GAN_ONLY           = False
 # ---- GAN ----
 GAN_LR             = 1e-4
