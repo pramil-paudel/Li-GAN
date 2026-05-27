@@ -46,8 +46,8 @@ except ImportError:
 #  CONFIG — edit these paths as needed
 # ══════════════════════════════════════════════════════════
 DATA_ROOT       = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
-CKPT_DIR        = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/checkPoints"
-OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/output/div2k_test"
+CKPT_DIR        = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.7/checkPoints"
+OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.7/output/div2k_test"
 BATCH_SIZE      = 4
 NUM_SAVE        = 5        # number of individual samples to save
 NUM_WORKERS     = 0
