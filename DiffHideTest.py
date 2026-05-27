@@ -45,9 +45,9 @@ except ImportError:
 # ══════════════════════════════════════════════════════════
 #  CONFIG — edit these paths as needed
 # ══════════════════════════════════════════════════════════
-DATA_ROOT       = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/STEN_DATA_COCO_SUBSET/"
-CKPT_DIR        = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/checkPoints"
-OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/coco_swin_stego_v1/output/coco_test"
+DATA_ROOT       = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
+CKPT_DIR        = "/home/p522p287/scratch/CODE/Li-GAN/training/imageNet_stego_v1/checkPoints"
+OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/imageNet_stego_v1/output/imagenet_test"
 BATCH_SIZE      = 4
 NUM_SAVE        = 5        # number of individual samples to save
 NUM_WORKERS     = 0
