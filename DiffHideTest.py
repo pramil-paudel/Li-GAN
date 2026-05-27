@@ -45,7 +45,7 @@ except ImportError:
 # ══════════════════════════════════════════════════════════
 #  CONFIG — edit these paths as needed
 # ══════════════════════════════════════════════════════════
-DATA_ROOT       = "/home/p522p287/scratch/p522p287/DATA/STEN_DATA_LENSLESS/"
+DATA_ROOT       = "/home/p522p287/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN"
 CKPT_DIR        = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_swin_stego_v1/checkPoints"
 OUT_DIR         = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_swin_stego_v1/output/test"
 BATCH_SIZE      = 4
