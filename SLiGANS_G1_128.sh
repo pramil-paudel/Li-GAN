@@ -7,4 +7,5 @@
 
 #SBATCH -p gpu
 #SBATCH --gres="gpu:a100:1"
-python3 main_128.py
+#python3 main_128.
+python3 test/generate_steganalysis_data.py
