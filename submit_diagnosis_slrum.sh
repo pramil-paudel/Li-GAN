@@ -7,4 +7,5 @@
 #SBATCH --time=48:00:00
 #SBATCH -J diagnosis
 #SBATCH -o slurm-%j.out
-python3 diagnose_quantization.py
+#python3 diagnose_quantization.py
+python3 test/generate_steganalysis_data.py
