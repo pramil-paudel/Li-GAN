@@ -76,7 +76,7 @@ from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
 #  CONFIG
 # ══════════════════════════════════════════════════════════
 DATA_ROOT   = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
-CKPT_DIR    = "home/p522p287/scratch/CODE/Li-GAN/training/imageNet_stego_v1/checkPoints/"
+CKPT_DIR    = "/home/p522p287/scratch/CODE/Li-GAN/training/imageNet_stego_v1/checkPoints/"
 OUT_ROOT    = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/STEGANALYSIS/imagenet_diffhide"
 
 # Which split subdirectories to read from DATA_ROOT.
