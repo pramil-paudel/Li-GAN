@@ -66,7 +66,9 @@ from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets
 from torchvision import transforms as tvT
 from torchvision.transforms import InterpolationMode
-
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from stego.HidingNetwork128 import SwinHidingNet6Ch_Secret128
 
 
