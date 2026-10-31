@@ -73,17 +73,14 @@ they become a result).
 """
 
 import argparse
+import importlib
 import json
 import os
+import sys
 from math import log10, sqrt
 from pathlib import Path
 
 import numpy as np
-
-try:
-    import torch
-except ImportError:
-    raise SystemExit("torch is required (the reconstruction is a torch module).")
 
 # ──────────────────────────────────────────────────────────────────
 #  Locate the converter.
@@ -94,11 +91,19 @@ except ImportError:
 #  plausible roots before importing, so the script works from anywhere
 #  without the caller having to set PYTHONPATH.
 # ──────────────────────────────────────────────────────────────────
+import os, sys                      # noqa: E401 -- deliberately repeated here
+from pathlib import Path            # so this block stands alone if moved
+
 _HERE = Path(__file__).resolve().parent
 for _cand in (Path.cwd(), _HERE, _HERE.parent, _HERE.parent.parent):
     _s = str(_cand)
     if _s not in sys.path:
         sys.path.insert(0, _s)
+
+try:
+    import torch
+except ImportError:
+    raise SystemExit("torch is required (the reconstruction is a torch module).")
 
 lenslessConverter = None
 _tried = ["lensless.lenslessThree", "lensless.LenslessConverterThree",
