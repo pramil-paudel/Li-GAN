@@ -85,13 +85,53 @@ try:
 except ImportError:
     raise SystemExit("torch is required (the reconstruction is a torch module).")
 
-try:
-    import lensless.lenslessThree as lenslessConverter
-except ImportError as e:
+# ──────────────────────────────────────────────────────────────────
+#  Locate the converter.
+#
+#  Running `python3 data_preprocessing/test_noise_sensitivity.py` puts
+#  data_preprocessing/ on sys.path, NOT the current directory -- so a
+#  `lensless/` package at the repo root is invisible. Prepend the
+#  plausible roots before importing, so the script works from anywhere
+#  without the caller having to set PYTHONPATH.
+# ──────────────────────────────────────────────────────────────────
+_HERE = Path(__file__).resolve().parent
+for _cand in (Path.cwd(), _HERE, _HERE.parent, _HERE.parent.parent):
+    _s = str(_cand)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
+
+lenslessConverter = None
+_tried = ["lensless.lenslessThree", "lensless.LenslessConverterThree",
+          "lenslessThree", "LenslessConverterThree"]
+for _name in _tried:
+    try:
+        lenslessConverter = importlib.import_module(_name)
+        break
+    except ImportError:
+        continue
+
+if lenslessConverter is None:
+    found = [str(p.parent) for c in (Path.cwd(), _HERE, _HERE.parent)
+             for p in c.glob("**/lensless/__init__.py")][:3]
     raise SystemExit(
-        f"could not import lensless.lenslessThree ({e}).\n"
-        "Run this from the same directory you run make_sten_data_lensless.py."
+        "could not import the lensless converter.\n"
+        f"  tried module names: {', '.join(_tried)}\n"
+        f"  searched roots:     {', '.join(str(p) for p in (Path.cwd(), _HERE, _HERE.parent))}\n"
+        + (f"  a lensless package exists under: {', '.join(found)}\n"
+           "  -> run from there, or: PYTHONPATH=<that path> python3 "
+           + os.path.relpath(__file__) + "\n" if found else
+           "  no lensless package found nearby.\n"
+           "  -> run from the directory you run make_sten_data_lensless.py from.\n")
     )
+
+for _fn in ("partial_reconstruct_tensor_rev_V7_128", "convert_into_lensless"):
+    if not hasattr(lenslessConverter, _fn):
+        raise SystemExit(
+            f"imported {lenslessConverter.__name__} but it has no {_fn}().\n"
+            "That is not the converter this script expects."
+        )
+print(f"using converter: {lenslessConverter.__name__} "
+      f"({getattr(lenslessConverter, '__file__', '?')})")
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -368,12 +408,24 @@ def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
         def mean(lst, k):
             return float(np.mean([s[k] for s in lst]))
 
+        def sem(lst, k):
+            """
+            Standard error of the mean across images. This is what says
+            whether the split is large enough: if the gap between the two
+            payloads is not several times the SEM, the result is noise and
+            no amount of interpretation will fix it.
+            """
+            v = np.asarray([s[k] for s in lst], dtype=np.float64)
+            return float(v.std(ddof=1)/sqrt(len(v))) if len(v) > 1 else 0.0
+
         rows.append({
             "level": float(lv),
             "rgb_psnr": mean(rgb_s, "psnr"), "rgb_vm": mean(rgb_s, "vm"),
             "rgb_contrast": mean(rgb_s, "contrast"),
+            "rgb_vm_sem": sem(rgb_s, "vm"),
             "lens_psnr": mean(lens_s, "psnr"), "lens_vm": mean(lens_s, "vm"),
             "lens_contrast": mean(lens_s, "contrast"),
+            "lens_vm_sem": sem(lens_s, "vm"),
         })
         print(f"    {unit} = {lv:<8g} done")
 
@@ -388,19 +440,28 @@ def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
     print()
     print(f"  reference = {ref['level']:g} {unit}; each path measured against itself")
     print()
-    hdr = (f"  {unit:>22} | {'RGB dPSNR':>9} {'dVM':>7} {'contr':>6} "
-           f"| {'lens dPSNR':>10} {'dVM':>7} {'contr':>6}")
+    hdr = (f"  {unit:>18} | {'RGB dVM':>8} {'+/-':>6} {'contr':>6} "
+           f"| {'lens dVM':>9} {'+/-':>6} {'contr':>6} | {'gap/SEM':>8}")
     print(hdr)
     print("  " + "-"*(len(hdr)-2))
     for r in rows:
-        print(f"  {r['level']:>22g} | {r['rgb_dpsnr']:>9.2f} {r['rgb_dvm']:>7.2f} "
-              f"{r['rgb_contrast']:>6.3f} | {r['lens_dpsnr']:>10.2f} "
-              f"{r['lens_dvm']:>7.2f} {r['lens_contrast']:>6.3f}")
+        gap = abs(r["rgb_dvm"] - r["lens_dvm"])
+        pooled = sqrt(r["rgb_vm_sem"]**2 + r["lens_vm_sem"]**2)
+        ratio = gap/pooled if pooled > 1e-9 else float("inf")
+        flag = "" if ratio >= 3 or r["level"] == ref["level"] else "  <- noise"
+        print(f"  {r['level']:>18g} | {r['rgb_dvm']:>8.2f} {r['rgb_vm_sem']:>6.2f} "
+              f"{r['rgb_contrast']:>6.3f} | {r['lens_dvm']:>9.2f} "
+              f"{r['lens_vm_sem']:>6.2f} {r['lens_contrast']:>6.3f} "
+              f"| {ratio:>8.1f}{flag}")
     print()
-    print("  dPSNR = quality lost (best affine fit) -- gameable by collapse")
-    print("  dVM   = same, output rescaled to the original's contrast first")
-    print("          -- NOT gameable; this is the number to quote")
-    print("  contr = std(recovered)/std(original); near 0 = washed out")
+    print("  dVM     = quality lost, output rescaled to the original's contrast")
+    print("            first so a washed-out result is penalised, not rewarded.")
+    print("            This is the number to quote.")
+    print("  +/-     = standard error of the mean across images")
+    print("  contr   = std(recovered)/std(original); near 0 = washed out")
+    print("  gap/SEM = how many standard errors separate the two payloads.")
+    print("            Below 3 the difference is not resolvable with this many")
+    print("            images -- use a larger split or pool splits.")
 
     last = rows[-1]
     flat = last["lens_dpsnr"] < 0.5*last["rgb_dpsnr"]
@@ -413,6 +474,16 @@ def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
           f"lensless lost {last['lens_dvm']:.2f} dB  (variance-matched)")
     print(f"  Contrast at max noise  RGB {last['rgb_contrast']:.3f}, "
           f"lensless {last['lens_contrast']:.3f}")
+    _gap = abs(last["rgb_dvm"] - last["lens_dvm"])
+    _p = sqrt(last["rgb_vm_sem"]**2 + last["lens_vm_sem"]**2)
+    _sep = _gap/_p if _p > 1e-9 else float("inf")
+    print(f"  Separation             {_sep:.1f} standard errors "
+          f"over {len(pairs)} images")
+    if _sep < 3:
+        print("  [WARN] under 3 SEM -- this difference is not resolvable with")
+        print("         this many images. Nothing is trained here, so there is")
+        print("         no leakage reason not to pool splits for a tighter")
+        print("         estimate: run --split validation and --split train too.")
     print()
     if flat and flat_vm and intact:
         print("  CLAIM HOLDS. Lensless is flatter, it survives variance")
