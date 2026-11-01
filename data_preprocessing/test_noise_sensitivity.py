@@ -3,12 +3,26 @@
 test_noise_sensitivity.py
 =========================
 
-Runs the noise-sensitivity comparison over the STEN_DATA_LENSLESS test
-split, using the measurements ALREADY ON DISK rather than recomputing
-them -- so what is tested is the actual stored artifact.
+Converts each test image to a lensless measurement IN THIS SCRIPT, then
+applies the same noise to both payloads and compares how fast each one
+degrades.
 
-    test_secret/class_0/*.png            the RGB payload (the scene)
-    test_secret_lensless/class_0/*.npy   the lensless payload
+    test_secret/class_0/*.png    the RGB payload (the scene)
+    -> convert_into_lensless()   the lensless payload, made here
+
+WHY IT CONVERTS RATHER THAN READING STORED .npy
+-----------------------------------------------
+An earlier version read the measurements from disk. That made the
+result depend on whether the stored dataset was generated with the same
+camera settings the module currently has -- and it was not: the check
+reported 25.9 LSB of disagreement, which meant the reconstruction was
+deconvolving with a PSF that did not match the forward model that made
+the data, and nothing in the lensless column could be trusted.
+
+Converting here removes that failure mode by construction. The PSF that
+creates the measurement and the PSF that inverts it are the same object
+in the same process. There is no dataset to keep in sync, no pairing to
+get wrong, and no verification step needed.
 
 THE QUESTION
 ------------
@@ -17,17 +31,17 @@ the same rate?
 
     hypothesis   lensless is FLAT (insensitive), RGB DEGRADES.
 
-Both payloads are stored as values in [0,1] that came from 8-bit data,
-so a perturbation in LSB units is identical for both by construction.
-Nothing has to be baseline-matched and there is nothing to argue about.
+Both payloads are 8-bit values in [0,1], so a perturbation in LSB units
+is identical for both by construction. Nothing has to be baseline
+matched and there is nothing to argue about.
 
-HOW dPSNR IS DEFINED
---------------------
+HOW dVM IS DEFINED
+------------------
 Measuring from zero noise does not work: the RGB path's no-noise PSNR
 is infinite, because the photo IS the payload. So both paths are
 referenced to the SAME lowest tested noise level:
 
-    dPSNR(level) = PSNR(level_ref) - PSNR(level)
+    d(level) = quality(level_ref) - quality(level)
 
 Each path is compared against itself, so the lensless inversion ceiling
 cancels and is never charged against it. The comparison is of SLOPE --
@@ -35,7 +49,7 @@ how fast each loses quality. Flat means robust.
 
 THE TRAP THIS GUARDS AGAINST
 ----------------------------
-A flat dPSNR curve has two possible causes:
+A flat curve has two possible causes:
 
    (a) the representation really is robust           <- the claim
    (b) the reconstruction COLLAPSED toward a uniform
@@ -44,32 +58,25 @@ A flat dPSNR curve has two possible causes:
 They are indistinguishable in PSNR. Two things separate them:
 
   contrast retention   std(recovered)/std(original). Near 1 means
-                       structure survived; near 0 is a gray rectangle
+                       structure survived; near 0 is a grey rectangle
                        that happens to score well.
 
   variance-matched     rescale the output to the original's contrast
-  PSNR (VM)            BEFORE scoring. A washed-out result gets its
-                       noise amplified back to full scale, so it is
-                       penalized instead of rewarded. This is the
-                       number to quote in a paper.
+  PSNR (dVM)           BEFORE scoring, so a washed-out result has its
+                       noise amplified back to full scale and is
+                       penalised instead of rewarded. Quote this one.
 
-An earlier version of this experiment reported a lensless "win" where
-the reconstruction retained 3.8% of the original contrast. SSIM did not
-catch it either -- on smooth scenes SSIM ROSE as corruption increased.
-Hence both guards, on every row.
+An earlier run reported a lensless "win" where the reconstruction kept
+3.8% of the original contrast. SSIM did not catch it either -- on
+smooth scenes SSIM ROSE as corruption increased. Hence both guards, on
+every row.
 
 USAGE
 -----
-    python test_noise_sensitivity.py \
-        --root /scratch/p522p287/DATA/STEN_DATA_LENSLESS_TWO \
-        --split test --model gaussian
+    python3 data_preprocessing/test_noise_sensitivity.py
 
-    # then, the realistic channel:
-    python test_noise_sensitivity.py --model lsb
-
-Add --verify to check that the stored .npy really is the forward model
-of its paired image (catches pairing or regeneration mistakes before
-they become a result).
+Runs all three noise models on the test split and writes a JSON and a
+PNG for each. No arguments needed.
 """
 
 import argparse
@@ -160,7 +167,6 @@ FLIP_PROB   = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05]
 LSB_PROB    = [0.02, 0.05, 0.10, 0.20, 0.35, 0.50]
 LSB_PLANES  = 2
 
-VERIFY      = True       # check the stored .npy matches the current converter
 MAKE_FIGURE = True
 
 SEED           = 0
@@ -176,46 +182,24 @@ INK, INK_2, INK_MUTED, SURFACE = "#0b0b0b", "#52514e", "#8a8882", "#fcfcfb"
 # ══════════════════════════════════════════════════════════════════
 #  Pairing
 # ══════════════════════════════════════════════════════════════════
-def pair_files(root, dataset, split, limit=0):
-    """
-    Match each stored .npy measurement to its source image by stem.
-
-    Pairing by stem rather than by sort order matters: the two folders
-    can hold different extensions and a sort-order assumption would
-    silently mis-pair and produce a plausible-looking wrong answer.
-    """
-    base = Path(root)/dataset
-    sec = base/f"{split}_secret"
-    lens = base/f"{split}_secret_lensless"
-    for d in (sec, lens):
-        if not d.is_dir():
-            raise SystemExit(f"missing folder: {d}")
-
-    imgs = {}
-    for p in sec.rglob("*"):
-        if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
-            imgs.setdefault(p.stem, p)
-
-    pairs = []
-    missing = 0
-    for p in sorted(lens.rglob("*.npy")):
-        q = imgs.get(p.stem)
-        if q is None:
-            missing += 1
-            continue
-        pairs.append((q, p))
-
-    if missing:
-        print(f"  [warn] {missing} .npy files had no matching source image")
-    if not pairs:
-        raise SystemExit("no matched pairs found")
-    if limit:
-        pairs = pairs[:limit]
-    return pairs
+def list_scenes(root, dataset, split, limit=0):
+    """Every image in {split}_secret. No .npy, no pairing, nothing to mis-match."""
+    sec = Path(root)/dataset/f"{split}_secret"
+    if not sec.is_dir():
+        raise SystemExit(f"missing folder: {sec}")
+    files = sorted(p for p in sec.rglob("*")
+                   if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+    if not files:
+        raise SystemExit(f"no images found under {sec}")
+    return files[:limit] if limit else files
 
 
 def load_scene(path, size):
-    """Must match make_sten_data_lensless.py exactly: BICUBIC resize, ToTensor."""
+    """
+    Identical to make_sten_data_lensless.py's SecretImageDataset:
+    BICUBIC resize then ToTensor. Kept the same so the measurement this
+    script produces is the one that pipeline would have produced.
+    """
     from PIL import Image
     from torchvision import transforms as tvT
     from torchvision.transforms import InterpolationMode
@@ -226,13 +210,28 @@ def load_scene(path, size):
     return tf(Image.open(path).convert("RGB")).numpy().astype(np.float64)
 
 
-def load_measurement(path):
-    a = np.load(path).astype(np.float64)
-    if a.ndim == 4:
-        a = a[0]
-    if a.shape[0] != 3 and a.shape[-1] == 3:
-        a = a.transpose(2, 0, 1)
-    return a
+def make_measurements(scenes, device, batch_size):
+    """
+    Scene -> lensless measurement, using the same converter that will
+    reconstruct it moments later.
+
+    This is the whole point of converting in-script: the forward PSF and
+    the inverse PSF are the same object in the same process, so they
+    cannot disagree. Reading measurements from disk reintroduced that
+    risk and it had already bitten once (25.9 LSB of disagreement with
+    the stored dataset).
+    """
+    out = []
+    for i0 in range(0, len(scenes), batch_size):
+        batch = np.stack(scenes[i0:i0 + batch_size])
+        t = torch.from_numpy(batch).float().to(device)
+        with torch.no_grad():
+            m = lenslessConverter.convert_into_lensless(t)
+        out.extend(m.detach().cpu().numpy().astype(np.float64))
+        print(f"    converted {min(i0+batch_size, len(scenes))}/{len(scenes)}",
+              end="\r", flush=True)
+    print(" " * 56)          # clear the progress line and move on
+    return out
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -305,14 +304,11 @@ def main():
     ap.add_argument("--max_images", type=int, default=MAX_IMAGES)
     ap.add_argument("--batch_size", type=int, default=BATCH_SIZE)
     ap.add_argument("--device", default="auto")
-    ap.add_argument("--no_verify", action="store_true",
-                    help="skip the check that each .npy matches the converter")
     ap.add_argument("--out_prefix", default=OUT_PREFIX)
     ap.add_argument("--no_figure", action="store_true")
     args = ap.parse_args()
 
     models = [args.model] if args.model else list(NOISE_MODELS)
-    do_verify = VERIFY and not args.no_verify
     do_figure = MAKE_FIGURE and not args.no_figure
 
     device = torch.device("cuda" if (args.device == "auto" and
@@ -323,43 +319,45 @@ def main():
     print(f"  NOISE SENSITIVITY -- {args.split} split")
     print(f"  models: {', '.join(models)}")
     print("="*78)
-    pairs = pair_files(args.root, args.dataset, args.split, args.max_images)
-    print(f"  matched pairs: {len(pairs)}     device: {device}")
 
-    scenes = [load_scene(q, SECRET_SIZE) for q, _ in pairs]
-    meas = [load_measurement(p) for _, p in pairs]
+    # The camera is printed, not verified: the measurement is generated
+    # below by this same module, so there is no stored dataset that could
+    # disagree with it. Recording the settings keeps the output
+    # self-documenting.
+    for _attr in ("unitMask", "unitSensor", "numMaskPix", "numSensorPix",
+                  "d", "WIENER_FRACTION"):
+        if hasattr(lenslessConverter, _attr):
+            print(f"  {_attr:>16} = {getattr(lenslessConverter, _attr)}")
 
-    # ---- sanity on the stored payload ----
+    files = list_scenes(args.root, args.dataset, args.split, args.max_images)
+    print(f"\n  images: {len(files)}     device: {device}")
+
+    scenes = [load_scene(p, SECRET_SIZE) for p in files]
+    print("  converting to lensless ...")
+    meas = make_measurements(scenes, device, args.batch_size)
+
     lv_count = len(np.unique(np.round(meas[0]*255)))
     detail = float(np.mean([np.abs(np.diff(x, axis=2)).mean() for x in scenes]))
-    print(f"  stored measurement: range [{min(m.min() for m in meas):.4f}, "
+    print(f"  measurement: range [{min(m.min() for m in meas):.4f}, "
           f"{max(m.max() for m in meas):.4f}], "
-          f"{lv_count} distinct levels in the first file")
+          f"{lv_count} distinct levels in the first")
     print(f"  scene detail (mean |horizontal gradient|): {detail:.4f}")
     if detail < 0.02:
         print("  [warn] scenes are very smooth; a collapsed reconstruction")
         print("         can score well. Read the contrast column carefully.")
 
-    if do_verify:
-        print("\n  verifying stored .npy against the forward model ...")
-        n = min(8, len(pairs))
-        t = torch.from_numpy(np.stack(scenes[:n])).float().to(device)
-        with torch.no_grad():
-            regen = lenslessConverter.convert_into_lensless(t)
-        regen = regen.detach().cpu().numpy().astype(np.float64)
-        err = float(np.sqrt(np.mean((regen - np.stack(meas[:n]))**2)))*255
-        print(f"  mean |stored - regenerated| = {err:.4f} LSB over {n} files")
-        if err > 1.0:
-            print("  [WARN] stored measurements do not match the current")
-            print("         converter settings. Regenerate, or the comparison")
-            print("         is measuring two different cameras.")
-        else:
-            print("  OK -- stored measurements match the current converter.")
+    # A round-trip floor: reconstruct the clean measurement. If this is
+    # already poor, every later row inherits it, and a flat curve may be
+    # a floor effect rather than robustness.
+    clean = reconstruct_batch(meas[:min(8, len(meas))], device)
+    cs = [score(r, x) for r, x in zip(clean, scenes)]
+    print(f"  clean round-trip: {np.mean([c['psnr'] for c in cs]):.2f} dB, "
+          f"contrast {np.mean([c['contrast'] for c in cs]):.3f}")
 
     summary = []
     for model in models:
         summary.append(
-            run_model(model, scenes, meas, pairs, device, args,
+            run_model(model, scenes, meas, files, device, args,
                       detail, do_figure))
 
     # ---- one line per model, so three runs are comparable at a glance ----
@@ -379,7 +377,7 @@ def main():
     print("="*78)
 
 
-def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
+def run_model(model, scenes, meas, files, device, args, detail, do_figure):
     levels = {"gaussian": GAUSS_LSB, "bitflip": FLIP_PROB,
               "lsb": LSB_PROB}[model]
     unit = {"gaussian": "sigma (LSB)", "bitflip": "flip prob / bit",
@@ -393,7 +391,7 @@ def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
     rows = []
     for lv in levels:
         rgb_s, lens_s = [], []
-        for i0 in range(0, len(pairs), args.batch_size):
+        for i0 in range(0, len(scenes), args.batch_size):
             sl = slice(i0, i0 + args.batch_size)
             bx, bm = scenes[sl], meas[sl]
 
@@ -483,7 +481,7 @@ def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
     _p = sqrt(last["rgb_vm_sem"]**2 + last["lens_vm_sem"]**2)
     _sep = _gap/_p if _p > 1e-9 else float("inf")
     print(f"  Separation             {_sep:.1f} standard errors "
-          f"over {len(pairs)} images")
+          f"over {len(scenes)} images")
     if _sep < 3:
         print("  [WARN] under 3 SEM -- this difference is not resolvable with")
         print("         this many images. Nothing is trained here, so there is")
@@ -514,7 +512,7 @@ def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
     print("="*78)
 
     out = {"split": args.split, "model": model, "unit": unit,
-           "n_pairs": len(pairs), "scene_detail": detail, "rows": rows}
+           "n_images": len(scenes), "scene_detail": detail, "rows": rows}
     jp = f"{args.out_prefix}_{args.split}_{model}.json"
     with open(jp, "w") as f:
         json.dump(out, f, indent=2)
@@ -523,7 +521,7 @@ def run_model(model, scenes, meas, pairs, device, args, detail, do_figure):
     if do_figure:
         figure(rows, unit, last, flat, flat_vm, intact,
                f"{args.out_prefix}_{args.split}_{model}.png",
-               args.split, model, len(pairs))
+               args.split, model, len(scenes))
 
     if flat and flat_vm and intact:
         verdict = "holds"
@@ -601,7 +599,7 @@ def figure(rows, unit, last, flat, flat_vm, intact, path, split, model, n):
         v = "no advantage"
     fig.suptitle(f"Same noise, both payloads  -  {v}",
                  x=0.08, y=0.95, ha="left", fontsize=12, color=INK)
-    fig.text(0.08, 0.875, f"{split} split, {n} image pairs, {model} noise. "
+    fig.text(0.08, 0.875, f"{split} split, {n} images, {model} noise. "
              "Each path referenced to its own lowest noise level, so the "
              "lensless inversion ceiling is not charged against it.",
              ha="left", fontsize=8.5, color=INK_2)
