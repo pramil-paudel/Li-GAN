@@ -2,8 +2,8 @@
 hiding_reveal_v2.py
 ===================
 
-Modified HNet and RevealNet addressing three structural findings in the
-current architecture. Every change is behind a flag defaulting to the
+Modified HNet and RevealNet addressing four structural findings in the
+current architecture, plus the frequency losses. Every change is behind a flag defaulting to the
 ORIGINAL behaviour, so each can be ablated independently -- turning on
 several at once makes a bad result uninterpretable.
 
@@ -103,6 +103,29 @@ way, but the inductive bias is gone.
   lattice bias does not.
 
 -----------------------------------------------------------------------
+FINDING 4 -- the spatial payload never reaches the transformer
+-----------------------------------------------------------------------
+The spatial secret enters at fuse64/fuse128, after the Swin blocks. The
+transformer sees the payload only through FiLM.
+
+  FIX: cross_attn=True -- cover tokens attend to payload tokens before
+  the Swin blocks. Replaces FiLM. See CrossAttentionFusion.
+
+-----------------------------------------------------------------------
+FREQUENCY LOSSES  (see the bottom of this file)
+-----------------------------------------------------------------------
+lowband_match_loss    HiNet's L_freq (ICCV 2021, Eq. 5): the LL wavelet
+                      subband of the stego image must match the cover's.
+                      Pushes the payload into high-frequency subbands.
+                      Their ablation: SRNet detection 75.42% -> 55.86%.
+spectrum_match_loss   alternative: match the full magnitude spectrum.
+
+Note for this codebase: your residual is already ~99% high-frequency,
+so lowband_match_loss alone may move little. HiNet's high-frequency
+residual is spread across wavelet subbands; yours is a period-2
+lattice. Run it WITH full_res_write, and as its own arm.
+
+-----------------------------------------------------------------------
 SUGGESTED ORDER
 -----------------------------------------------------------------------
 Baseline first (all flags False) to confirm you reproduce the current
@@ -179,6 +202,197 @@ class FiLM(nn.Module):
 
 
 # =====================================================
+#   Cross-attention fusion -- the payload reaches the transformer
+# =====================================================
+class CrossAttentionFusion(nn.Module):
+    """
+    Cover tokens are queries; payload tokens are keys and values.
+
+    WHY THIS EXISTS
+    ---------------
+    In the original forward pass the spatial payload never reaches the
+    transformer. It enters at `fuse128`/`fuse64`, AFTER the Swin blocks,
+    so all joint cover-payload spatial reasoning is done by the last two
+    convolutions. The transformer is a cover-only feature extractor with
+    a global secret bias from FiLM (2C scalars).
+
+    Attention over cover positions, keyed by payload content, is a
+    LEARNED placement map: the weights decide which cover locations
+    carry which payload content. That is the same mechanism as the
+    hand-built EmbeddabilityMap in adaptive_stego.py, derived from the
+    loss instead of from HILL cost. Run them as separate arms first --
+    the hand-built map is the reliable one, this one may not find the
+    same structure without loss pressure pointing that way.
+
+    LAYERSCALE INITIALIZATION
+    -------------------------
+    gamma_attn and gamma_mlp start at zero, so at init this module
+    returns q_tokens unchanged. The arm therefore begins at exactly the
+    baseline's behaviour and departs from it only as training finds the
+    attention useful. Without this, a randomly-initialized attention
+    block injects noise into the fused tensor from step 0 and the early
+    hiding loss spikes.
+
+    COST
+    ----
+    At patch_size=4 on 128x128 input the token grid is 32x32 = 1024, so
+    attention is 1024x1024 per head. F.scaled_dot_product_attention
+    never materializes that matrix (flash/mem-efficient kernels), so the
+    memory cost is roughly one extra RSTB. Expect ~15-20% step time.
+
+    One block at the front is deliberate. Interleaving a second between
+    Swin groups is the natural extension, but adds a second thing to
+    attribute in the ablation -- measure one first.
+
+    WHY CROSS AND NOT SELF  (kv_includes_cover settles it empirically)
+    -----------------------------------------------------------------
+    The Swin blocks are already self-attention, so "add self-attention"
+    is not available -- there are eight blocks of it. Two things make it
+    the wrong operator for this job:
+
+      1. WINDOWED. win=8 means a token attends only inside its 8x8
+         window. A lensless measurement is globally multiplexed: every
+         sensor pixel carries contributions from the whole scene. A
+         windowed operator is structurally unable to see that. Cross
+         attention here is global.
+
+      2. SYMMETRIC. Self-attention over the concatenated sequence
+         [cover; payload] is the genuine alternative -- joint/early
+         fusion. It costs 2Nx2N instead of NxN_kv, and half its output
+         tokens (the payload half) are discarded, so you pay 2x for
+         information you throw away. Its one extra capability is
+         payload-to-payload mixing, which `shallow_secret`'s convs
+         already do far more cheaply.
+
+    The task is asymmetric -- the output lives on the cover grid and the
+    payload is a source, not a destination -- so the operator should be
+    too.
+
+    That said, global COVER-to-COVER context might help, and pure cross
+    attention gives none. kv_includes_cover=True sets
+    kv = [cover; payload], which is global self-attention and cross
+    attention in one block, keeping N outputs at Nx2N cost. Three rows:
+
+      kv = payload           cross only, Nx N     (default)
+      kv = [cover; payload]  cross + global self, Nx2N
+      baseline               no block at all
+
+    Row 2 minus row 1 is the answer to "why not self-attention,"
+    measured rather than asserted.
+    """
+
+    def __init__(self, dim: int, num_heads: int = 6, mlp_ratio: float = 4.0,
+                 drop: float = 0.0, layerscale_init: float = 0.0,
+                 kv_includes_cover: bool = False):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(f"dim {dim} must be divisible by num_heads {num_heads}")
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = dim // num_heads
+        self.kv_includes_cover = bool(kv_includes_cover)
+
+        self.norm_q = nn.LayerNorm(dim)
+        self.norm_kv = nn.LayerNorm(dim)
+        self.to_q = nn.Linear(dim, dim, bias=True)
+        self.to_kv = nn.Linear(dim, dim * 2, bias=True)
+        self.proj = nn.Linear(dim, dim)
+        self.proj_drop = nn.Dropout(drop)
+
+        hidden = int(dim * mlp_ratio)
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, hidden), nn.GELU(), nn.Dropout(drop),
+            nn.Linear(hidden, dim), nn.Dropout(drop),
+        )
+
+        # LayerScale: zero means identity at initialization.
+        self.gamma_attn = nn.Parameter(torch.full((dim,), float(layerscale_init)))
+        self.gamma_mlp = nn.Parameter(torch.full((dim,), float(layerscale_init)))
+
+    def _heads(self, t):
+        B, N, _ = t.shape
+        return t.view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+
+    def forward(self, q_tokens, kv_tokens):
+        """
+        q_tokens:  (B, N_q, C) cover tokens
+        kv_tokens: (B, N_kv, C) payload tokens
+        returns:   (B, N_q, C)
+        """
+        B, N_q, C = q_tokens.shape
+
+        # kv_includes_cover makes this global self-attention AND cross
+        # attention in one block. LayerNorm is per-token, so sharing
+        # norm_kv across the two sources is safe despite their differing
+        # statistics.
+        kv_src = torch.cat([q_tokens, kv_tokens], dim=1) \
+            if self.kv_includes_cover else kv_tokens
+
+        q = self._heads(self.to_q(self.norm_q(q_tokens)))
+        kv = self.to_kv(self.norm_kv(kv_src))
+        k, v = kv.chunk(2, dim=-1)
+        k = self._heads(k)
+        v = self._heads(v)
+
+        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = attn.transpose(1, 2).reshape(B, N_q, C)
+        attn = self.proj_drop(self.proj(attn))
+
+        x = q_tokens + self.gamma_attn * attn
+        x = x + self.gamma_mlp * self.mlp(self.norm_mlp(x))
+        return x
+
+    @torch.no_grad()
+    def attention_map(self, q_tokens, kv_tokens):
+        """
+        Diagnostic only -- materializes the attention matrix explicitly,
+        which forward() deliberately avoids. Call on a small eval batch.
+
+        The question it answers: did the mechanism engage? Uniform
+        attention means the block learned nothing and the arm is a null
+        result, not a failed idea. Compare `entropy_frac` against 1.0
+        (uniform) -- anything below ~0.9 means placement is being
+        decided by content.
+        """
+        N_q = q_tokens.shape[1]
+        kv_src = torch.cat([q_tokens, kv_tokens], dim=1) \
+            if self.kv_includes_cover else kv_tokens
+
+        q = self._heads(self.to_q(self.norm_q(q_tokens)))
+        kv = self.to_kv(self.norm_kv(kv_src))
+        k, _ = kv.chunk(2, dim=-1)
+        k = self._heads(k)
+
+        logits = (q @ k.transpose(-2, -1)) / (self.head_dim ** 0.5)
+        w = logits.softmax(dim=-1)                       # (B, H, N_q, N_kv)
+
+        n_kv = w.shape[-1]
+        ent = -(w.clamp_min(1e-12).log() * w).sum(-1)    # (B, H, N_q)
+        max_ent = torch.log(torch.tensor(float(n_kv), device=w.device))
+
+        out = {
+            "entropy_frac": (ent / max_ent).mean().item(),
+            "top1_weight": w.max(dim=-1).values.mean().item(),
+            "uniform_weight": 1.0 / n_kv,
+            "layerscale_attn": self.gamma_attn.abs().mean().item(),
+            "layerscale_mlp": self.gamma_mlp.abs().mean().item(),
+        }
+
+        if self.kv_includes_cover:
+            # How the block splits its attention between global
+            # self-attention (the cover half) and cross-attention (the
+            # payload half). Near 0 for payload_mass means the self part
+            # is doing all the work and pure cross attention was the
+            # wrong call; near 1 means the cover half is dead weight and
+            # kv_includes_cover is not worth its 2x cost.
+            out["cover_mass"] = w[..., :N_q].sum(-1).mean().item()
+            out["payload_mass"] = w[..., N_q:].sum(-1).mean().item()
+
+        return out
+
+
+# =====================================================
 #   Learned upsample for the deep path
 # =====================================================
 class LearnedUpsample(nn.Module):
@@ -209,13 +423,31 @@ class LearnedUpsample(nn.Module):
 # =====================================================
 class SwinHidingNet6Ch_Secret128_V2(nn.Module):
     """
-    All three flags False reproduces the original network exactly.
+    All flags False reproduces the original network exactly.
 
     spatial_film     (finding 1): FiLM keeps spatial structure.
     learned_upsample (finding 2): deep path upsampled by a learned
                                   module instead of bilinear.
     full_res_write   (finding 3): residual written at 128x128 by a
                                   convolution; no PixelShuffle lattice.
+    cross_attn       (finding 4): the payload reaches the transformer.
+                                  Replaces FiLM -- use_film is forced
+                                  False, and film/gate are not built.
+    xattn_kv_includes_cover:      cross attention also attends over the
+                                  cover tokens (global self + cross in
+                                  one block, 2x the attention cost).
+
+    NOTE on cross_attn and the late injection
+    -----------------------------------------
+    cross_attn ADDS a transformer-stage payload path; it does not
+    remove the late one (`secret128_to_mid`/`secret64_to_mid` before the
+    write). That is deliberate -- removing both at once would make the
+    arm unattributable. But it does mean the network can ignore the new
+    path and keep using the late one, since LayerScale starts at zero
+    while the late path already works. If the arm comes back null,
+    re-run with secret_inject_gain=0.0, which closes the late path and
+    makes cross attention the ONLY route the payload has. That is the
+    strict test, and no code change is needed for it.
     """
 
     def __init__(
@@ -239,11 +471,12 @@ class SwinHidingNet6Ch_Secret128_V2(nn.Module):
         spatial_film=False,
         learned_upsample=False,
         full_res_write=False,
+        cross_attn=False,
+        xattn_kv_includes_cover=False,
     ):
         super().__init__()
         self.pad = int(pad)
         self.patch_size = int(patch_size)
-        self.use_film = bool(use_film)
         self.res_scale = float(res_scale)
         self.no_clamp_train = bool(no_clamp_train)
         self.secret_inject_gain = float(secret_inject_gain)
@@ -251,6 +484,14 @@ class SwinHidingNet6Ch_Secret128_V2(nn.Module):
         self.spatial_film = bool(spatial_film)
         self.learned_upsample = bool(learned_upsample)
         self.full_res_write = bool(full_res_write)
+        self.cross_attn = bool(cross_attn)
+
+        # cross_attn REPLACES the shallow conditioning path -- it is the
+        # arm, not an addition to FiLM. Keeping both leaves two routes
+        # for the payload into the transformer and nothing in the
+        # ablation is attributable. film/gate are not constructed at
+        # all, so the parameter-count column stays honest.
+        self.use_film = bool(use_film) and not self.cross_attn
 
         self.shallow_cover = nn.Sequential(
             nn.ReflectionPad2d(self.pad) if self.pad > 0 else nn.Identity(),
@@ -267,9 +508,22 @@ class SwinHidingNet6Ch_Secret128_V2(nn.Module):
         self.film = FiLM(mid_channels, spatial=self.spatial_film) if self.use_film else None
         self.gate = nn.Sequential(
             nn.AdaptiveAvgPool2d(1), nn.Conv2d(mid_channels, mid_channels, 1), nn.Sigmoid()
-        ) if not self.use_film else None
+        ) if not (self.use_film or self.cross_attn) else None
 
         self.patch_embed = PatchEmbedding(mid_channels, mid_channels, patch_size=self.patch_size)
+
+        if self.cross_attn:
+            # A separate patch embedding for the payload: sharing
+            # patch_embed would force one projection to serve both a
+            # natural image and a lensless measurement.
+            self.patch_embed_secret = PatchEmbedding(
+                mid_channels, mid_channels, patch_size=self.patch_size)
+            self.xattn = CrossAttentionFusion(
+                mid_channels, num_heads=num_heads, mlp_ratio=mlp_ratio, drop=drop,
+                kv_includes_cover=bool(xattn_kv_includes_cover))
+        else:
+            self.patch_embed_secret = None
+            self.xattn = None
 
         self.transformer = nn.ModuleList([
             RSTB(embed_dim=mid_channels, num_layers=inner_layers, win=win,
@@ -313,12 +567,22 @@ class SwinHidingNet6Ch_Secret128_V2(nn.Module):
         fC = self.shallow_cover(cover_128)
         fS = self.shallow_secret(secret_u_128)
 
-        if self.use_film:
+        if self.cross_attn:
+            # No shallow fusion: the payload reaches the transformer in
+            # token space instead, so the Swin blocks operate on a
+            # tensor that actually contains it.
+            fused_shallow = fC
+        elif self.use_film:
             fused_shallow = self.film(fC, fS)
         else:
             fused_shallow = fC + self.gate(fS) * fS
 
         tokens, Ht, Wt = self.patch_embed(fused_shallow)
+
+        if self.cross_attn:
+            s_tokens, _, _ = self.patch_embed_secret(fS)
+            tokens = self.xattn(tokens, s_tokens)
+
         for grp in self.transformer:
             tokens, Ht, Wt = grp(tokens, Ht, Wt)
         tokens = self.norm(tokens)
@@ -356,6 +620,41 @@ class SwinHidingNet6Ch_Secret128_V2(nn.Module):
         if self.pad > 0:
             out = out[:, :, self.pad:-self.pad, self.pad:-self.pad]
         return out
+
+    @torch.no_grad()
+    def attention_statistics(self, cover_128, secret_128):
+        """
+        Did the cross-attention block engage, or is it still the
+        identity it was initialized as?
+
+        Returns None when cross_attn is off. Call on a small eval batch
+        -- it materializes the attention matrix, which forward() avoids.
+
+        Reading the numbers:
+          layerscale_attn ~ 0     the block is still the identity; the
+                                  network found no use for it, or the
+                                  late injection is covering for it
+                                  (try secret_inject_gain=0.0)
+          entropy_frac ~ 1.0      attention is uniform -- no placement
+                                  decision is being made, so the arm is
+                                  a null result rather than a failure
+          entropy_frac < ~0.9     placement is content-dependent, which
+                                  is the mechanism the arm is testing
+          payload_mass ~ 0        (kv_includes_cover only) the self half
+                                  does all the work
+        """
+        if not self.cross_attn:
+            return None
+
+        secret_u = F.pixel_unshuffle(secret_128, 2)
+        secret_u_128 = F.interpolate(secret_u, size=cover_128.shape[2:],
+                                      mode="bilinear", align_corners=False)
+        fC = self.shallow_cover(cover_128)
+        fS = self.shallow_secret(secret_u_128)
+
+        tokens, _, _ = self.patch_embed(fC)
+        s_tokens, _, _ = self.patch_embed_secret(fS)
+        return self.xattn.attention_map(tokens, s_tokens)
 
 
 # =====================================================
@@ -581,3 +880,66 @@ def phase_statistics(container: torch.Tensor, cover: torch.Tensor) -> dict:
         "spread": (max(stds) - min(stds)),
         "relative_spread": (max(stds) - min(stds)) / mean_std if mean_std > 0 else float("nan"),
     }
+
+
+# =====================================================
+#   Frequency losses
+# =====================================================
+def _haar_ll(x: torch.Tensor) -> torch.Tensor:
+    """LL subband of a one-level orthonormal Haar DWT: (sum of each 2x2 block)/2."""
+    return F.avg_pool2d(x, 2) * 2.0
+
+
+def lowband_match_loss(container: torch.Tensor, cover: torch.Tensor,
+                       weight: float = 1.0) -> torch.Tensor:
+    """
+    HiNet's L_freq (Jing et al., ICCV 2021, Eq. 5).
+
+    Penalises any difference between the LL subbands of stego and cover,
+    so the network must place the payload in the LH/HL/HH subbands.
+
+    HiNet's schedule: pre-train with this weight at 0, then enable it.
+    Their weights were lambda_con = 10, lambda_rev = 1, lambda_freq = 10,
+    i.e. the same weight as the cover-fidelity term. Scale to whatever
+    weight your hiding loss uses.
+
+        loss_H = beta * hiding_loss(container, cover)
+        loss_H = loss_H + lowband_match_loss(container, cover, beta)
+    """
+    return weight * F.mse_loss(_haar_ll(container), _haar_ll(cover))
+
+
+def spectrum_match_loss(container: torch.Tensor, cover: torch.Tensor,
+                        weight: float = 1.0) -> torch.Tensor:
+    """
+    Alternative: match the stego image's full magnitude spectrum to the
+    cover's. Log-magnitude so the DC/low-frequency terms do not dominate.
+    No published ablation behind this one; run it as a separate arm.
+    """
+    def logmag(x):
+        x = x - x.mean(dim=(-2, -1), keepdim=True)
+        return torch.log1p(torch.fft.rfft2(x, norm="ortho").abs())
+    return weight * F.l1_loss(logmag(container), logmag(cover))
+
+
+@torch.no_grad()
+def band_split(x: torch.Tensor) -> dict:
+    """
+    Fraction of AC energy in the low / mid / high thirds of the spectrum.
+    Call on (container - cover) and on cover to size the gap before
+    training:
+
+        band_split(container - cover)   vs   band_split(cover)
+    """
+    x = x - x.mean(dim=(-2, -1), keepdim=True)
+    P = torch.fft.fft2(x).abs() ** 2
+    H, W = P.shape[-2:]
+    fy = torch.fft.fftfreq(H, device=x.device).view(-1, 1)
+    fx = torch.fft.fftfreq(W, device=x.device).view(1, -1)
+    r = torch.sqrt(fy ** 2 + fx ** 2) / (0.5 * 2 ** 0.5)
+    tot = P.sum()
+    out = {}
+    for name, lo, hi in (("low", 0.0, 1/3), ("mid", 1/3, 2/3), ("high", 2/3, 1.01)):
+        m = (r >= lo) & (r < hi)
+        out[name] = float((P * m).sum() / tot)
+    return out

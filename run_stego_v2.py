@@ -24,17 +24,26 @@ CHANGES FROM THE ORIGINAL DRIVER
    network that reports no error.
 
 5. Optional per-epoch phase_statistics logging, the direct test of
-   finding 3 (the PixelShuffle lattice signature).
+   finding 3 (the PixelShuffle lattice signature), plus band_split of
+   the residual against the cover.
+
+6. Variants can carry a "loss" entry selecting a frequency loss
+   (HiNet's lowband_match_loss or spectrum_match_loss). It is passed to
+   train_epoch through opt -- see FREQ_LOSS at the bottom of this file.
+
+7. Arm settings are MERGED over HNET_CFG rather than passed alongside
+   it, so an arm can override a base value (cross_attn_only sets
+   secret_inject_gain=0.0) without a duplicate-keyword TypeError.
 
 WHAT STILL NEEDS EDITING ELSEWHERE
 ----------------------------------
 estimate_cover=True changes RevealNet's contract: the cover estimator
 must be supervised or it collapses to the identity and the branch does
 nothing. That supervision lives in train_epoch, inside stego_run.py,
-which this driver only calls. See the ESTIMATE_COVER note at the bottom
-of this file for the exact edit.
+which this driver only calls. The frequency losses live there too.
+See ESTIMATE_COVER and FREQ_LOSS at the bottom of this file.
 
-Every other flag works without touching stego_run.py.
+Every architecture flag works without touching stego_run.py.
 """
 
 import argparse
@@ -52,7 +61,7 @@ from new_gan_run_128 import (
     build_gan, gan_train_epoch, gan_eval_once,
     GanHistory, plot_gan_training, VGGPerceptual,
 )
-from stego_run import (
+from stego_run_two import (
     load_folders, make_dirs, print_log, train_epoch, eval_loop,
     StegoHistory, plot_stego_training,
 )
@@ -64,6 +73,7 @@ from hiding_reveal_v2 import (
     SwinHidingNet6Ch_Secret128_V2,
     RevealNet128_V2,
     phase_statistics,
+    band_split,
 )
 
 
@@ -116,7 +126,67 @@ VARIANTS = {
         hnet=dict(spatial_film=False, learned_upsample=False, full_res_write=False),
         rnet=dict(learnable_hpf=True, keep_unshuffle=True, estimate_cover=True),
     ),
+
+    # ---- Tier 1: frequency loss on top of full_res_write ----
+    # HiNet's L_freq: LL wavelet subband of stego must match the cover.
+    # Their ablation: SRNet detection 75.42% -> 55.86%.
+    # REQUIRES the train_epoch edits (ESTIMATE_COVER and FREQ_LOSS).
+    "full_res_lowband": dict(
+        hnet=dict(full_res_write=True),
+        rnet=dict(learnable_hpf=True, keep_unshuffle=False, estimate_cover=True),
+        loss=dict(freq="lowband", freq_weight=None),   # None = use beta
+    ),
+    # Full-spectrum match instead. No published ablation; own arm.
+    "full_res_spectrum": dict(
+        hnet=dict(full_res_write=True),
+        rnet=dict(learnable_hpf=True, keep_unshuffle=False, estimate_cover=True),
+        loss=dict(freq="spectrum", freq_weight=None),
+    ),
+    # The loss alone on the unchanged writer -- separates "removing the
+    # lattice" from "adding the loss" in the ablation table.
+    "lowband_only": dict(
+        hnet=dict(),
+        rnet=dict(),
+        loss=dict(freq="lowband", freq_weight=None),
+    ),
+
+    # ---- Tier 2: cross-attention (finding 4) ----
+    # Payload reaches the transformer. Replaces FiLM.
+    "cross_attn": dict(
+        hnet=dict(cross_attn=True),
+        rnet=dict(),
+    ),
+    # kv = [cover; payload]: global self-attention + cross-attention.
+    "cross_attn_self": dict(
+        hnet=dict(cross_attn=True, xattn_kv_includes_cover=True),
+        rnet=dict(),
+    ),
+    # Strict: late injection closed, attention is the only payload path.
+    # Run only if "cross_attn" comes back null.
+    "cross_attn_only": dict(
+        hnet=dict(cross_attn=True, secret_inject_gain=0.0),
+        rnet=dict(),
+    ),
 }
+
+# Defaults for any flag an arm does not mention, so every arm is fully
+# specified in the log.
+_HNET_FLAG_DEFAULTS = dict(spatial_film=False, learned_upsample=False,
+                           full_res_write=False, cross_attn=False,
+                           xattn_kv_includes_cover=False)
+_RNET_FLAG_DEFAULTS = dict(learnable_hpf=False, keep_unshuffle=True,
+                           estimate_cover=False)
+_LOSS_DEFAULTS      = dict(freq=None, freq_weight=None)
+
+
+def resolve_arm(variant: str) -> dict:
+    """Fill every unmentioned flag with its default."""
+    arm = VARIANTS[variant]
+    return dict(
+        hnet={**_HNET_FLAG_DEFAULTS, **arm.get("hnet", {})},
+        rnet={**_RNET_FLAG_DEFAULTS, **arm.get("rnet", {})},
+        loss={**_LOSS_DEFAULTS, **arm.get("loss", {})},
+    )
 
 # ---- Training ----
 STEGO_EPOCHS       = 100
@@ -128,6 +198,10 @@ LR                 = 1e-4
 # Abalation Testing
 BETA               = 0.70
 GAN_ONLY           = False
+
+# HiNet pre-trains with the frequency loss OFF, then enables it. Epochs
+# before this one train without it.
+FREQ_WARMUP_EPOCHS = 20
 
 # ---- GAN ----
 GAN_LR             = 1e-4
@@ -213,10 +287,13 @@ def build_networks(device, variant: str):
     """
     if variant not in VARIANTS:
         raise ValueError(f"Unknown variant '{variant}'. Options: {sorted(VARIANTS)}")
-    arm = VARIANTS[variant]
+    arm = resolve_arm(variant)
 
-    Hnet = SwinHidingNet6Ch_Secret128_V2(**HNET_CFG, **arm["hnet"]).to(device)
-    Rnet = RevealNet128_V2(**RNET_CFG, **arm["rnet"]).to(device)
+    # Merge, not **a, **b: an arm may override a base value (e.g.
+    # secret_inject_gain), which would otherwise raise a duplicate-keyword
+    # TypeError.
+    Hnet = SwinHidingNet6Ch_Secret128_V2(**{**HNET_CFG, **arm["hnet"]}).to(device)
+    Rnet = RevealNet128_V2(**{**RNET_CFG, **arm["rnet"]}).to(device)
     return Hnet, Rnet
 
 
@@ -279,6 +356,14 @@ def log_phase_stats(Hnet, loaders, device, log_file, epoch, debug=False):
             f"phases {['%.3f' % v for v in st['phase_std_lsb']]}",
             log_file, debug=debug,
         )
+        br = band_split(container - cover_m11)
+        bc = band_split(cover_m11)
+        print_log(
+            f"[band]  epoch {epoch}  residual low/mid/high "
+            f"{br['low']:.3f}/{br['mid']:.3f}/{br['high']:.3f}   "
+            f"cover {bc['low']:.3f}/{bc['mid']:.3f}/{bc['high']:.3f}",
+            log_file, debug=debug,
+        )
     except Exception as e:
         print_log(f"[phase] skipped: {e}", log_file, debug=debug)
     finally:
@@ -313,6 +398,8 @@ def main():
         test="" if not args.test_only else "test",
         workers=args.workers,
         gan_lr=GAN_LR, gan_lambda_l1=GAN_LAMBDA_L1, gan_perm_seed=GAN_PERM_SEED,
+        # read by train_epoch -- see FREQ_LOSS at the bottom of this file
+        freq_loss=None, freq_weight=None, freq_active=False,
     )
 
     # Data
@@ -332,7 +419,10 @@ def main():
 
     opt_H, opt_R, sched_H, sched_R = build_optimizers(Hnet, Rnet, args.lr)
 
-    arm = VARIANTS[args.variant]
+    arm = resolve_arm(args.variant)
+    opt.freq_loss = arm["loss"]["freq"]
+    opt.freq_weight = (arm["loss"]["freq_weight"]
+                       if arm["loss"]["freq_weight"] is not None else args.beta)
     n_params_h = sum(p.numel() for p in Hnet.parameters())
     n_params_r = sum(p.numel() for p in Rnet.parameters())
 
@@ -341,6 +431,8 @@ def main():
     print_log(f"Variant:    {args.variant}", log_file, debug=args.debug)
     print_log(f"  Hnet:     {arm['hnet']}", log_file, debug=args.debug)
     print_log(f"  Rnet:     {arm['rnet']}", log_file, debug=args.debug)
+    print_log(f"  loss:     freq={opt.freq_loss}  weight={opt.freq_weight}  "
+              f"warmup={FREQ_WARMUP_EPOCHS} epochs", log_file, debug=args.debug)
     print_log(f"  params:   Hnet {n_params_h:,}  Rnet {n_params_r:,}", log_file, debug=args.debug)
     print_log(f"Data:       {args.data}", log_file, debug=args.debug)
     print_log(f"Device:     {device}", log_file, debug=args.debug)
@@ -357,6 +449,13 @@ def main():
             "       ESTIMATE_COVER note at the bottom of this file.",
             log_file, debug=args.debug,
         )
+    if opt.freq_loss:
+        print_log(
+            f"[WARN] freq_loss={opt.freq_loss}. train_epoch must read opt.freq_loss\n"
+            "       or the loss is never applied and the run equals its parent arm.\n"
+            "       See the FREQ_LOSS note at the bottom of this file.",
+            log_file, debug=args.debug,
+        )
 
     # ── Phase 1: Stego Training ──
     history = StegoHistory()
@@ -364,6 +463,10 @@ def main():
     if not args.gan_only:
         if not args.test_only:
             for epoch in range(args.epochs):
+                opt.freq_active = bool(opt.freq_loss) and epoch >= FREQ_WARMUP_EPOCHS
+                if opt.freq_loss and epoch == FREQ_WARMUP_EPOCHS:
+                    print_log(f"[freq] enabling {opt.freq_loss} loss at epoch {epoch}",
+                              log_file, debug=args.debug)
                 t_H, t_R, t_total = train_epoch(
                     epoch,
                     loaders=(train_cover, train_secret),
@@ -482,4 +585,29 @@ if __name__ == "__main__":
 #
 #  Apply the same change in eval_loop only if you want the cover
 #  estimate logged; metrics do not need it.
+# ─────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  FREQ_LOSS -- the second edit in train_epoch
+# ─────────────────────────────────────────────────────────────────────
+#
+#  The driver sets three fields on opt:
+#      opt.freq_loss    None | "lowband" | "spectrum"
+#      opt.freq_weight  float (defaults to beta)
+#      opt.freq_active  False during the first FREQ_WARMUP_EPOCHS
+#
+#  In stego_run.py's train_epoch, where the hiding loss is built:
+#
+#      from stego.hiding_reveal_v2 import (lowband_match_loss,
+#                                          spectrum_match_loss)
+#
+#      loss_H = <hiding loss>(container, cover_m11)       # existing line
+#      if getattr(opt, "freq_active", False):
+#          fn = (lowband_match_loss if opt.freq_loss == "lowband"
+#                else spectrum_match_loss)
+#          loss_H = loss_H + fn(container, cover_m11, opt.freq_weight)
+#
+#  getattr keeps it safe for every arm and for older drivers. Like the
+#  cover-estimation line, add it once and leave it in.
 # ─────────────────────────────────────────────────────────────────────
