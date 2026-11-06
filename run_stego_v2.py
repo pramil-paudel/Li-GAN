@@ -90,7 +90,20 @@ OUTPUT_ROOT        = "./training"
 # ---- Architecture variant ----
 # One arm at a time. Turning on several at once makes a bad result
 # uninterpretable -- you cannot tell which change caused it.
-VARIANT = "baseline"
+VARIANT = "baseline"   # used only when RUN_SEQUENCE is empty
+
+# Arms run one after another, in this order, in a single invocation.
+# Each writes to its own folder and drops a DONE marker when it finishes,
+# so if the job is killed (e.g. SLURM time limit) and resubmitted, the
+# finished arms are skipped and the sequence resumes where it stopped.
+RUN_SEQUENCE = [
+    "baseline",
+    "full_res_write",
+    "full_res_lowband",
+    "lowband_only",
+]
+SKIP_DONE      = True    # skip arms whose DONE marker exists
+STOP_ON_ERROR  = False   # False: log the failure and continue to the next arm
 
 VARIANTS = {
     # Reproduces the current networks exactly.
@@ -134,7 +147,7 @@ VARIANTS = {
     "full_res_lowband": dict(
         hnet=dict(full_res_write=True),
         rnet=dict(learnable_hpf=True, keep_unshuffle=False, estimate_cover=True),
-        loss=dict(freq="lowband", freq_weight=None),   # None = use beta
+        loss=dict(freq="lowband", freq_weight=None),   # None = 1.0, same as cover term
     ),
     # Full-spectrum match instead. No published ablation; own arm.
     "full_res_spectrum": dict(
@@ -237,7 +250,9 @@ RNET_CFG = dict(
 def parse_args():
     p = argparse.ArgumentParser(description="Swin-Stego + GAN Training")
     p.add_argument("--name",       default=EXPERIMENT_NAME,  help="Experiment name")
-    p.add_argument("--variant",    default=VARIANT, choices=sorted(VARIANTS.keys()),
+    p.add_argument("--plot_only",  action="store_true",
+                   help="No training: rebuild diagnostic plots from existing logs")
+    p.add_argument("--variant",    default=None, choices=sorted(VARIANTS.keys()),
                    help="Architecture arm; appended to the experiment name")
     p.add_argument("--data",       default=DATA_DIR,         help="Dataset root")
     p.add_argument("--epochs",     type=int, default=STEGO_EPOCHS)
@@ -374,9 +389,9 @@ def log_phase_stats(Hnet, loaders, device, log_file, epoch, debug=False):
 # ──────────────────────────────────────────────────────────
 #  Main
 # ──────────────────────────────────────────────────────────
-def main():
-    args = parse_args()
-    device = get_device()
+def run_one(args, variant, device):
+    """One arm, start to finish. Was main(); args.variant is now `variant`."""
+    args.variant = variant
 
     # The variant is part of the run identity. Without this, two arms
     # write netH.pth to the same path and the second silently replaces
@@ -421,8 +436,10 @@ def main():
 
     arm = resolve_arm(args.variant)
     opt.freq_loss = arm["loss"]["freq"]
+    # train_epoch computes loss_H + beta*loss_R, so the cover-fidelity term
+    # has weight 1. HiNet weights L_freq equal to its cover term -> 1.0.
     opt.freq_weight = (arm["loss"]["freq_weight"]
-                       if arm["loss"]["freq_weight"] is not None else args.beta)
+                       if arm["loss"]["freq_weight"] is not None else 1.0)
     n_params_h = sum(p.numel() for p in Hnet.parameters())
     n_params_r = sum(p.numel() for p in Rnet.parameters())
 
@@ -441,21 +458,14 @@ def main():
     print_log(f"Output:     {root}", log_file, debug=args.debug)
     print_log(f"{'='*60}\n", log_file, debug=args.debug)
 
+    # Both are handled in stego_run.py's forward_h_r. Printed so the log
+    # records that the terms were active.
     if arm["rnet"]["estimate_cover"]:
-        print_log(
-            "[WARN] estimate_cover=True. The cover estimator must be supervised in\n"
-            "       train_epoch or it collapses to the identity and the branch is\n"
-            "       inert -- the run will look like the baseline. See the\n"
-            "       ESTIMATE_COVER note at the bottom of this file.",
-            log_file, debug=args.debug,
-        )
+        print_log("[info] estimate_cover=True: cover-estimation loss added to loss_R",
+                  log_file, debug=args.debug)
     if opt.freq_loss:
-        print_log(
-            f"[WARN] freq_loss={opt.freq_loss}. train_epoch must read opt.freq_loss\n"
-            "       or the loss is never applied and the run equals its parent arm.\n"
-            "       See the FREQ_LOSS note at the bottom of this file.",
-            log_file, debug=args.debug,
-        )
+        print_log(f"[info] freq_loss={opt.freq_loss}: added to loss_H from epoch "
+                  f"{FREQ_WARMUP_EPOCHS}", log_file, debug=args.debug)
 
     # ── Phase 1: Stego Training ──
     history = StegoHistory()
@@ -541,7 +551,216 @@ def main():
                       Hnet, Rnet, G, device, gan_out, log_file)
 
     writer.close()
+    p = plot_arm_diagnostics(root, variant)
+    if p:
+        print_log(f"[plot] {p}", log_file)
+    with open(os.path.join(root, "DONE"), "w") as f:
+        f.write(f"{run_name}\n")
     print_log(f"\nExperiment '{run_name}' complete!", log_file)
+
+
+# ──────────────────────────────────────────────────────────
+#  Diagnostic plots, built from training.log
+# ──────────────────────────────────────────────────────────
+# Parsed from the log rather than collected in memory, so the same code
+# works for runs made by older driver versions and for arms that were
+# skipped because they were already DONE.
+import re as _re
+
+_RE_VAL   = _re.compile(r"\[VAL\] Epoch (\d+).*?PSNR\(cov\): ([\d.]+) dB\s+"
+                        r"PSNR\(sec-lensless\): ([\d.]+) dB")
+_RE_PHASE = _re.compile(r"\[phase\] epoch (\d+)\s+mean ([\d.]+) LSB\s+"
+                        r"spread [\d.]+\s+relative ([\d.]+)")
+_RE_BAND  = _re.compile(r"\[band\]\s+epoch (\d+)\s+residual low/mid/high "
+                        r"([\d.]+)/([\d.]+)/([\d.]+)\s+cover ([\d.]+)/([\d.]+)/([\d.]+)")
+
+
+def parse_run_log(log_path):
+    """Per-epoch diagnostics from one arm's training.log, or None."""
+    if not os.path.exists(log_path):
+        return None
+    val, phase, band = {}, {}, {}
+    with open(log_path, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            m = _RE_VAL.search(line)
+            if m:
+                val[int(m.group(1))] = (float(m.group(2)), float(m.group(3)))
+            m = _RE_PHASE.search(line)
+            if m:
+                phase[int(m.group(1))] = (float(m.group(2)), float(m.group(3)))
+            m = _RE_BAND.search(line)
+            if m:
+                band[int(m.group(1))] = tuple(float(m.group(i)) for i in range(2, 8))
+    if not val:
+        return None
+    ep = sorted(val)
+    get = lambda d, i, e: d[e][i] if e in d else float("nan")
+    return {
+        "epoch":        ep,
+        "psnr_cover":   [val[e][0] for e in ep],
+        "psnr_secret":  [val[e][1] for e in ep],
+        "resid_lsb":    [get(phase, 0, e) for e in ep],
+        "phase_rel":    [get(phase, 1, e) for e in ep],
+        "resid_high":   [get(band, 2, e) for e in ep],
+        "resid_low":    [get(band, 0, e) for e in ep],
+        "cover_high":   [get(band, 5, e) for e in ep],
+    }
+
+
+_PANELS = [
+    ("psnr_cover",  "Cover PSNR (dB)",                 None),
+    ("psnr_secret", "Secret PSNR, lensless (dB)",      None),
+    ("resid_lsb",   "Residual std (LSB)",              0.5),   # rounding threshold
+    ("phase_rel",   "Lattice spread (relative)",       None),
+    ("resid_high",  "Residual energy in high band",    None),
+    ("resid_low",   "Residual energy in low band",     None),
+]
+
+
+def _panel_axes():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(2, 3, figsize=(13, 7), dpi=130)
+    return plt, fig, axes.ravel()
+
+
+def plot_arm_diagnostics(root, variant):
+    """Six panels for one arm, saved to <root>/diagnostics.png."""
+    d = parse_run_log(os.path.join(root, "trainingLogs", "training.log"))
+    if d is None:
+        return None
+    plt, fig, axes = _panel_axes()
+    for ax, (key, title, ref) in zip(axes, _PANELS):
+        ax.plot(d["epoch"], d[key], color="#2a78d6", lw=1.6)
+        if key == "resid_high" and any(v == v for v in d["cover_high"]):
+            ax.plot(d["epoch"], d["cover_high"], color="#8a8882", lw=1.2,
+                    ls="--", label="cover")
+            ax.legend(frameon=False, fontsize=8)
+        if ref is not None:
+            ax.axhline(ref, color="#8a8882", lw=0.9, ls=":")
+        ax.set_title(title, fontsize=10, loc="left")
+        ax.set_xlabel("epoch", fontsize=9)
+        ax.grid(alpha=0.25)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    fig.suptitle(f"{variant}: per-epoch diagnostics (validation)",
+                 x=0.01, ha="left", fontsize=12)
+    fig.tight_layout()
+    out = os.path.join(root, "diagnostics.png")
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+_ARM_COLORS = ["#2a78d6", "#eb6834", "#1f9e6e", "#8e5bd6",
+               "#d6a12a", "#d63a6a", "#4aa8c4", "#7a7a7a"]
+
+
+def plot_comparison(name, variants):
+    """
+    All arms on one figure, saved to <OUTPUT_ROOT>/<name>__comparison.png,
+    plus a final-epoch table printed and saved as CSV next to it.
+    """
+    runs = []
+    for v in variants:
+        root = os.path.join(OUTPUT_ROOT, f"{name}__{v}")
+        d = parse_run_log(os.path.join(root, "trainingLogs", "training.log"))
+        if d is not None:
+            runs.append((v, d))
+    if not runs:
+        print("[plot] no arm logs found, nothing to compare")
+        return None
+
+    plt, fig, axes = _panel_axes()
+    for ax, (key, title, ref) in zip(axes, _PANELS):
+        for (v, d), c in zip(runs, _ARM_COLORS):
+            ax.plot(d["epoch"], d[key], color=c, lw=1.5, label=v)
+        if ref is not None:
+            ax.axhline(ref, color="#8a8882", lw=0.9, ls=":")
+        ax.set_title(title, fontsize=10, loc="left")
+        ax.set_xlabel("epoch", fontsize=9)
+        ax.grid(alpha=0.25)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axes[0].legend(frameon=False, fontsize=8)
+    fig.suptitle(f"{name}: arm comparison (validation)", x=0.01, ha="left",
+                 fontsize=12)
+    fig.tight_layout()
+    out = os.path.join(OUTPUT_ROOT, f"{name}__comparison.png")
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+
+    # final-epoch table
+    cols = [k for k, _, _ in _PANELS]
+    csv_path = os.path.join(OUTPUT_ROOT, f"{name}__comparison.csv")
+    with open(csv_path, "w") as f:
+        f.write("arm,epochs," + ",".join(cols) + "\n")
+        print(f"\n{'arm':>20} {'ep':>4} " + " ".join(f"{c[:11]:>11}" for c in cols))
+        for v, d in runs:
+            last = [d[c][-1] for c in cols]
+            f.write(f"{v},{len(d['epoch'])}," + ",".join(f"{x:.4f}" for x in last) + "\n")
+            print(f"{v:>20} {len(d['epoch']):>4} " + " ".join(f"{x:>11.4f}" for x in last))
+    print(f"\n[plot] {out}\n[plot] {csv_path}")
+    return out
+
+
+def main():
+    args = parse_args()
+    device = get_device()
+
+    if args.variant:                       # explicit single arm from the CLI
+        sequence = [args.variant]
+    elif RUN_SEQUENCE:
+        sequence = list(RUN_SEQUENCE)
+    else:
+        sequence = [VARIANT]
+
+    if args.plot_only:
+        for v in sequence:
+            root = os.path.join(OUTPUT_ROOT, f"{args.name}__{v}")
+            p = plot_arm_diagnostics(root, v)
+            print(f"[plot] {v}: {p or 'no log yet'}")
+        plot_comparison(args.name, sequence)
+        return
+
+    unknown = [v for v in sequence if v not in VARIANTS]
+    if unknown:
+        raise ValueError(f"Unknown arms in RUN_SEQUENCE: {unknown}. "
+                         f"Options: {sorted(VARIANTS)}")
+
+    print(f"\nRun sequence ({len(sequence)} arms): {' -> '.join(sequence)}\n")
+    status = []
+    for i, variant in enumerate(sequence, 1):
+        root = os.path.join(OUTPUT_ROOT, f"{args.name}__{variant}")
+        if SKIP_DONE and os.path.exists(os.path.join(root, "DONE")):
+            print(f"[{i}/{len(sequence)}] {variant}: DONE marker found, skipping")
+            status.append((variant, "skipped (done)"))
+            continue
+
+        print(f"\n{'#'*60}\n[{i}/{len(sequence)}] {variant}\n{'#'*60}")
+        try:
+            run_one(args, variant, device)
+            status.append((variant, "ok"))
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            status.append((variant, f"FAILED: {type(e).__name__}: {e}"))
+            if STOP_ON_ERROR:
+                break
+        finally:
+            # Free GPU memory before the next arm builds its networks.
+            import gc
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    plot_comparison(args.name, sequence)
+
+    print(f"\n{'='*60}\nSequence summary")
+    for v, st in status:
+        print(f"  {v:>20}  {st}")
+    print('='*60)
 
 
 if __name__ == "__main__":
@@ -594,7 +813,7 @@ if __name__ == "__main__":
 #
 #  The driver sets three fields on opt:
 #      opt.freq_loss    None | "lowband" | "spectrum"
-#      opt.freq_weight  float (defaults to beta)
+#      opt.freq_weight  float (defaults to 1.0, the cover term's weight)
 #      opt.freq_active  False during the first FREQ_WARMUP_EPOCHS
 #
 #  In stego_run.py's train_epoch, where the hiding loss is built:
