@@ -81,7 +81,7 @@ from hiding_reveal_v2 import (
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "div2k_new_update"
+EXPERIMENT_NAME    = "div2k_testing_new_architecture"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/"
