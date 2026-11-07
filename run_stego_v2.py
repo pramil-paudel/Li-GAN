@@ -35,6 +35,14 @@ CHANGES FROM THE ORIGINAL DRIVER
    it, so an arm can override a base value (cross_attn_only sets
    secret_inject_gain=0.0) without a duplicate-keyword TypeError.
 
+8. "trpsteg" and "trpsteg_enc" arms run the TRPSteg networks (Wang et
+   al., Entropy 2022; see trpsteg.py) through this same driver: same
+   data, same losses, same metrics, same output folders. Only the
+   network differs from your baseline, so the comparison is about
+   architecture alone. Note this uses YOUR losses and beta, not the
+   paper's MSE with beta = 1 -- for the paper's own setting use
+   trpsteg_replicate.py.
+
 WHAT STILL NEEDS EDITING ELSEWHERE
 ----------------------------------
 estimate_cover=True changes RevealNet's contract: the cover estimator
@@ -75,13 +83,15 @@ from hiding_reveal_v2 import (
     phase_statistics,
     band_split,
 )
+# TRPSteg reimplementation; trpsteg.py must sit next to this file.
+from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 
 
 # ──────────────────────────────────────────────────────────
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "div2k_testing_new_architecture"
+EXPERIMENT_NAME    = "div2k_testing_trpsteg"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/"
@@ -96,7 +106,20 @@ VARIANT = "baseline"   # used only when RUN_SEQUENCE is empty
 # Each writes to its own folder and drops a DONE marker when it finishes,
 # so if the job is killed (e.g. SLURM time limit) and resubmitted, the
 # finished arms are skipped and the sequence resumes where it stopped.
+# This run: TRPSteg only. Uncomment arms to add them back.
 RUN_SEQUENCE = [
+    # "baseline",
+    # "full_res_write",
+    # "full_res_lowband",
+    # "lowband_only",
+    "trpsteg",
+    # "trpsteg_enc",      # same network, secret scrambled before hiding
+]
+
+# Arms that are NOT trained in this run but are drawn in the comparison
+# plot and table from their existing logs, so TRPSteg is shown against
+# them. Missing logs are skipped.
+COMPARE_WITH = [
     "baseline",
     "full_res_write",
     "full_res_lowband",
@@ -180,7 +203,20 @@ VARIANTS = {
         hnet=dict(cross_attn=True, secret_inject_gain=0.0),
         rnet=dict(),
     ),
+
+    # ---- Published Swin baseline: TRPSteg (Entropy 2022) ----
+    # Their network, your data and losses. hnet/rnet flags do not apply.
+    "trpsteg": dict(model="trpsteg", trp=dict(encrypt=False)),
+    # Same, with the paper's recursive permutation applied to the secret
+    # before hiding and undone after recovery.
+    "trpsteg_enc": dict(model="trpsteg", trp=dict(encrypt=True)),
 }
+
+# TRPSteg network settings. The paper does not state these; see the
+# assumptions list at the top of trpsteg.py.
+TRP_NET           = dict(dim=96, heads=6, window=8, mlp_ratio=2.0)
+TRP_HIDE_DEPTHS   = (2, 2, 2, 2)
+TRP_REVEAL_DEPTHS = (2, 2, 2)
 
 # Defaults for any flag an arm does not mention, so every arm is fully
 # specified in the log.
@@ -196,10 +232,46 @@ def resolve_arm(variant: str) -> dict:
     """Fill every unmentioned flag with its default."""
     arm = VARIANTS[variant]
     return dict(
+        model=arm.get("model", "v2"),
+        trp=arm.get("trp", {}),
         hnet={**_HNET_FLAG_DEFAULTS, **arm.get("hnet", {})},
         rnet={**_RNET_FLAG_DEFAULTS, **arm.get("rnet", {})},
         loss={**_LOSS_DEFAULTS, **arm.get("loss", {})},
     )
+
+
+# ──────────────────────────────────────────────────────────
+#  TRPSteg adapters
+# ──────────────────────────────────────────────────────────
+# Your pipeline passes [-1, 1] tensors and reads [-1, 1] back; TRPSteg
+# works in [0, 1]. These wrappers convert at the boundary and, for the
+# _enc arm, apply the permutation inside the networks, so stego_run.py
+# needs no changes and its losses see the decrypted secret.
+class TRPHideAdapter(nn.Module):
+    def __init__(self, encrypt_secret=False):
+        super().__init__()
+        self.encrypt_secret = encrypt_secret
+        self.net = TRPStegHide(depths=TRP_HIDE_DEPTHS, **TRP_NET)
+
+    def forward(self, cover_m11, secret_m11):
+        c = (cover_m11 + 1) / 2
+        s = (secret_m11 + 1) / 2
+        if self.encrypt_secret:
+            s = encrypt(s)
+        return self.net(c, s) * 2 - 1
+
+
+class TRPRevealAdapter(nn.Module):
+    def __init__(self, decrypt_secret=False):
+        super().__init__()
+        self.decrypt_secret = decrypt_secret
+        self.net = TRPStegReveal(depths=TRP_REVEAL_DEPTHS, **TRP_NET)
+
+    def forward(self, container_m11):
+        s = self.net((container_m11 + 1) / 2)
+        if self.decrypt_secret:
+            s = decrypt(s)
+        return s * 2 - 1
 
 # ---- Training ----
 STEGO_EPOCHS       = 100
@@ -303,6 +375,10 @@ def build_networks(device, variant: str):
     if variant not in VARIANTS:
         raise ValueError(f"Unknown variant '{variant}'. Options: {sorted(VARIANTS)}")
     arm = resolve_arm(variant)
+
+    if arm["model"] == "trpsteg":
+        enc = bool(arm["trp"].get("encrypt", False))
+        return (TRPHideAdapter(enc).to(device), TRPRevealAdapter(enc).to(device))
 
     # Merge, not **a, **b: an arm may override a base value (e.g.
     # secret_inject_gain), which would otherwise raise a duplicate-keyword
@@ -446,8 +522,13 @@ def run_one(args, variant, device):
     print_log(f"\n{'='*60}", log_file, debug=args.debug)
     print_log(f"Experiment: {run_name}", log_file, debug=args.debug)
     print_log(f"Variant:    {args.variant}", log_file, debug=args.debug)
-    print_log(f"  Hnet:     {arm['hnet']}", log_file, debug=args.debug)
-    print_log(f"  Rnet:     {arm['rnet']}", log_file, debug=args.debug)
+    if arm["model"] == "trpsteg":
+        print_log(f"  Model:    TRPSteg  encrypt={arm['trp'].get('encrypt', False)}  "
+                  f"net={TRP_NET}  hide={TRP_HIDE_DEPTHS}  reveal={TRP_REVEAL_DEPTHS}",
+                  log_file, debug=args.debug)
+    else:
+        print_log(f"  Hnet:     {arm['hnet']}", log_file, debug=args.debug)
+        print_log(f"  Rnet:     {arm['rnet']}", log_file, debug=args.debug)
     print_log(f"  loss:     freq={opt.freq_loss}  weight={opt.freq_weight}  "
               f"warmup={FREQ_WARMUP_EPOCHS} epochs", log_file, debug=args.debug)
     print_log(f"  params:   Hnet {n_params_h:,}  Rnet {n_params_r:,}", log_file, debug=args.debug)
@@ -716,12 +797,14 @@ def main():
     else:
         sequence = [VARIANT]
 
+    compare = list(dict.fromkeys(COMPARE_WITH + sequence))   # ordered, no repeats
+
     if args.plot_only:
         for v in sequence:
             root = os.path.join(OUTPUT_ROOT, f"{args.name}__{v}")
             p = plot_arm_diagnostics(root, v)
             print(f"[plot] {v}: {p or 'no log yet'}")
-        plot_comparison(args.name, sequence)
+        plot_comparison(args.name, compare)
         return
 
     unknown = [v for v in sequence if v not in VARIANTS]
@@ -755,7 +838,7 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    plot_comparison(args.name, sequence)
+    plot_comparison(args.name, compare)
 
     print(f"\n{'='*60}\nSequence summary")
     for v, st in status:
