@@ -19,24 +19,44 @@ FROM THE PAPER
 - Adam, lr 1e-4, 200 epochs, 144x144 images, ImageNet 45k/5k/5k.
 - Recursive permutation: logistic map x0 = 0.51, r = 3.7.
 
+FROM THE PAPER'S FIGURE 2
+-------------------------
+- Cover and secret are concatenated (144x144x6), then a 3x3 conv to 96
+  channels: embedding dimension 96.
+- Each RSTB has 6 Swin layers: [6,6,6,6] hiding (four RSTBs), [6,6,6]
+  extraction (three RSTBs). Revision 1 used [2,2,2,2] / [2,2,2].
+- The long shortcut is labeled "concat" but drawn as an addition and the
+  result stays at 96 channels, so it is an addition.
+
 NOT IN THE PAPER -- ASSUMED, ALL CONFIGURABLE
 ---------------------------------------------
-- How cover and secret enter the hiding network: concatenated, 6 channels.
-- Embedding dimension: 96. Window size: 8. MLP ratio: 2.
-- Layers per RSTB for TRPSteg_H1. Table 4 shows [4,4,4,4] scores lower
-  (42.25 dB) than H1 (45.19 dB), the text says the hiding network has four
-  RSTBs and the extraction network three, and layer counts must be even,
-  so the defaults are [2,2,2,2] hiding / [2,2,2] extraction.
+- Window size: 8. MLP ratio: 2 (SwinIR values).
 - Patch size 1 (one token per pixel), as in SwinIR, which the block design
-  follows.
+  follows. LayerNorm after the patch embedding (SwinIR patch_norm=True).
+- Long skip from the shallow conv to the end of the deep module (SwinIR).
+- Output layer: linear (SwinIR). The paper names no output activation.
+  out_act="sigmoid" reproduces the first run; a sigmoid saturates near 0
+  and 1, which makes exact cover pixels hard to reach at 40+ dB.
 - The container is predicted directly, as the paper describes, not as
   cover + residual.
 If the first run lands well short of Table 1, these are the knobs.
 
+REVISION 2 (checked against the paper's Algorithm 1)
+----------------------------------------------------
+- Permutation: each quadrant is recursively encrypted and THEN scrambled
+  again, before the whole region is scrambled (Algorithm 1). Revision 1
+  skipped the second per-quadrant scramble. double_scramble=False gives
+  the revision-1 map.
+- Added patch_norm and out_act (see above). patch_norm=False and
+  out_act="sigmoid" give the revision-1 network exactly.
+
 RECURSIVE PERMUTATION
 ---------------------
 Built once per image size as a single index map, so encryption is one
-gather and decryption is its exact inverse. Note that a pixel permutation
+gather and decryption is its exact inverse. Algorithm 2 sorts a chaotic
+sequence S of the region's length; regenerating the logistic sequence
+from x0 for each region equals taking the first n terms of one S. Note
+that a pixel permutation
 does not change PSNR: PSNR(decrypt(S'), S) == PSNR(S', encrypt(S)). The
 Enc row in Table 1 is lower only because a scrambled secret is harder to
 hide, not because decryption adds error.
@@ -160,11 +180,12 @@ class RSTB(nn.Module):
 class SwinNet(nn.Module):
     """Shallow conv -> RSTBs -> norm -> conv (+ shallow) -> output conv."""
 
-    def __init__(self, in_ch, out_ch=3, dim=96, depths=(2, 2, 2, 2), heads=6,
-                 window=8, mlp_ratio=2.0):
+    def __init__(self, in_ch, out_ch=3, dim=96, depths=(6, 6, 6, 6), heads=6,
+                 window=8, mlp_ratio=2.0, patch_norm=True):
         super().__init__()
         self.window = window
         self.shallow = nn.Conv2d(in_ch, dim, 3, padding=1)
+        self.embed_norm = nn.LayerNorm(dim) if patch_norm else nn.Identity()
         self.blocks = nn.ModuleList([RSTB(dim, d, heads, window, mlp_ratio)
                                      for d in depths])
         self.norm = nn.LayerNorm(dim)
@@ -177,7 +198,8 @@ class SwinNet(nn.Module):
         if ph or pw:
             x = F.pad(x, (0, pw, 0, ph), mode="reflect")
         f0 = self.shallow(x)
-        f = f0
+        # Patch embedding: tokens + LayerNorm. The long skip uses f0 (pre-norm).
+        f = self.embed_norm(f0.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
         for b in self.blocks:
             f = b(f)
         f = self.norm(f.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
@@ -185,26 +207,36 @@ class SwinNet(nn.Module):
         return y[..., :H, :W]
 
 
-class TRPStegHide(nn.Module):
-    """(cover, secret) in [0,1] -> container in [0,1]."""
+def _activate(y, out_act):
+    if out_act == "sigmoid":
+        return torch.sigmoid(y)
+    if out_act == "linear":
+        return y            # unclamped in training; metrics and PNG export clamp
+    raise ValueError(f"out_act must be 'linear' or 'sigmoid', got {out_act!r}")
 
-    def __init__(self, **kw):
+
+class TRPStegHide(nn.Module):
+    """(cover, secret) in [0,1] -> container, nominally [0,1]."""
+
+    def __init__(self, out_act="linear", **kw):
         super().__init__()
+        self.out_act = out_act
         self.net = SwinNet(in_ch=6, out_ch=3, **kw)
 
     def forward(self, cover, secret):
-        return torch.sigmoid(self.net(torch.cat([cover, secret], 1)))
+        return _activate(self.net(torch.cat([cover, secret], 1)), self.out_act)
 
 
 class TRPStegReveal(nn.Module):
-    """container in [0,1] -> recovered secret in [0,1]."""
+    """container -> recovered secret, nominally [0,1]."""
 
-    def __init__(self, **kw):
+    def __init__(self, out_act="linear", **kw):
         super().__init__()
+        self.out_act = out_act
         self.net = SwinNet(in_ch=3, out_ch=3, **kw)
 
     def forward(self, container):
-        return torch.sigmoid(self.net(container))
+        return _activate(self.net(container), self.out_act)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -220,13 +252,15 @@ def logistic_sequence(n, x0=0.51, r=3.7):
 
 
 @lru_cache(maxsize=8)
-def recursive_permutation(H, W, x0=0.51, r=3.7):
+def recursive_permutation(H, W, x0=0.51, r=3.7, double_scramble=True):
     """
     Flat index map P of length H*W such that encrypted.flat = image.flat[P].
 
-    Each region recurses into its four quadrants, then the whole region is
-    scrambled by argsort of a logistic sequence of the region's size.
+    Algorithm 1: for each quadrant (UL, LL, UR, LR), recurse into it, then
+    scramble it; finally scramble the whole region. A scramble is the
+    argsort of a logistic sequence of the region's size (Algorithm 2).
     Recursion stops when a half-size would be < 1.
+    double_scramble=False drops the per-quadrant scramble (revision 1).
     """
     idx = np.arange(H * W).reshape(H, W)
 
@@ -240,12 +274,13 @@ def recursive_permutation(H, W, x0=0.51, r=3.7):
         nh, nw = h // 2, w // 2
         if nh < 1 or nw < 1:
             return region
+        quad = (lambda q: scramble(rec(q))) if double_scramble else rec
         out = region.copy()
-        out[:nh, :nw] = rec(region[:nh, :nw])
-        out[nh:, :nw] = rec(region[nh:, :nw])
-        out[:nh, nw:] = rec(region[:nh, nw:])
-        out[nh:, nw:] = rec(region[nh:, nw:])
-        return scramble(out)
+        out[:nh, :nw] = quad(region[:nh, :nw])      # upper left
+        out[nh:, :nw] = quad(region[nh:, :nw])      # lower left
+        out[:nh, nw:] = quad(region[:nh, nw:])      # upper right
+        out[nh:, nw:] = quad(region[nh:, nw:])      # lower right
+        return scramble(out)                        # whole region
 
     P = rec(idx).reshape(-1)
     Pinv = np.empty_like(P)
@@ -253,17 +288,18 @@ def recursive_permutation(H, W, x0=0.51, r=3.7):
     return P, Pinv
 
 
-def encrypt(img, x0=0.51, r=3.7):
-    """(B,C,H,W) -> pixel-scrambled; the same permutation for all channels."""
+def encrypt(img, x0=0.51, r=3.7, double_scramble=True):
+    """(B,C,H,W) -> pixel-scrambled; the same permutation for all channels
+    (Algorithm 2 permutes rows of the flattened (w*h, 3) array)."""
     B, C, H, W = img.shape
-    P, _ = recursive_permutation(H, W, x0, r)
+    P, _ = recursive_permutation(H, W, x0, r, double_scramble)
     P = torch.as_tensor(P, device=img.device)
     return img.flatten(2)[:, :, P].view(B, C, H, W)
 
 
-def decrypt(img, x0=0.51, r=3.7):
+def decrypt(img, x0=0.51, r=3.7, double_scramble=True):
     B, C, H, W = img.shape
-    _, Pinv = recursive_permutation(H, W, x0, r)
+    _, Pinv = recursive_permutation(H, W, x0, r, double_scramble)
     Pinv = torch.as_tensor(Pinv, device=img.device)
     return img.flatten(2)[:, :, Pinv].view(B, C, H, W)
 

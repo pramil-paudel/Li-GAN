@@ -43,6 +43,17 @@ CHANGES FROM THE ORIGINAL DRIVER
    paper's MSE with beta = 1 -- for the paper's own setting use
    trpsteg_replicate.py.
 
+9. TRPSteg revision 2 (checked against the paper's Algorithm 1):
+   "trpsteg_v2" / "trpsteg_v2_enc" use the corrected permutation (second
+   per-quadrant scramble), a linear output layer instead of sigmoid,
+   LayerNorm after the patch embedding, 6 Swin layers per RSTB (paper
+   Figure 2; revision 1 used 2), Adam as in the paper, and a
+   cosine learning-rate schedule over TRP_EPOCHS (200, as in the paper)
+   instead of ReduceLROnPlateau, which drove the hiding net's rate to
+   ~0 by epoch 60 in the first run. The GAN phase is skipped for these
+   arms; it does not change TRPSteg's numbers. "trpsteg" / "trpsteg_enc"
+   keep the revision-1 settings so the first run stays reproducible.
+
 WHAT STILL NEEDS EDITING ELSEWHERE
 ----------------------------------
 estimate_cover=True changes RevealNet's contract: the cover estimator
@@ -63,7 +74,7 @@ import socket
 import torch
 import torch.nn as nn
 from tensorboardX import SummaryWriter
-from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau
+from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, ReduceLROnPlateau
 
 from new_gan_run_128 import (
     build_gan, gan_train_epoch, gan_eval_once,
@@ -91,7 +102,7 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "div2k_testing_trpsteg"
+EXPERIMENT_NAME    = "div2k_testing_new_architecture"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/"
@@ -112,8 +123,9 @@ RUN_SEQUENCE = [
     # "full_res_write",
     # "full_res_lowband",
     # "lowband_only",
-    "trpsteg",
-    # "trpsteg_enc",      # same network, secret scrambled before hiding
+    # "trpsteg",          # revision 1, already run
+    "trpsteg_v2",
+    # "trpsteg_v2_enc",   # same network, secret scrambled before hiding
 ]
 
 # Arms that are NOT trained in this run but are drawn in the comparison
@@ -124,9 +136,31 @@ COMPARE_WITH = [
     "full_res_write",
     "full_res_lowband",
     "lowband_only",
+    "trpsteg",
 ]
 SKIP_DONE      = True    # skip arms whose DONE marker exists
 STOP_ON_ERROR  = False   # False: log the failure and continue to the next arm
+
+# ---- TRPSteg training (revision 2 defaults) ----
+TRP_EPOCHS     = 200        # paper: 200
+TRP_GAN_EPOCHS = 0          # GAN phase does not change TRPSteg's numbers
+TRP_OPTIMIZER  = "adam"     # paper: Adam, lr 1e-4
+TRP_SCHEDULE   = "cosine"   # cosine decay to 0 over TRP_EPOCHS; "plateau" = your schedule
+
+_TRP_DEFAULTS = dict(
+    encrypt=False, out_act="linear", patch_norm=True, double_scramble=True,
+    # Paper Figure 2: 6 STLs per RSTB; 4 RSTBs hiding, 3 extraction.
+    hide_depths=(6, 6, 6, 6), reveal_depths=(6, 6, 6),
+    optimizer=TRP_OPTIMIZER, schedule=TRP_SCHEDULE,
+    epochs=TRP_EPOCHS, gan_epochs=TRP_GAN_EPOCHS,
+)
+# Revision 1: the settings of the first TRPSteg run. None = the driver's
+# STEGO_EPOCHS / GAN_EPOCHS.
+_TRP_REVISION_1 = dict(
+    out_act="sigmoid", patch_norm=False, double_scramble=False,
+    hide_depths=(2, 2, 2, 2), reveal_depths=(2, 2, 2),
+    optimizer="adamw", schedule="plateau", epochs=None, gan_epochs=None,
+)
 
 VARIANTS = {
     # Reproduces the current networks exactly.
@@ -206,17 +240,21 @@ VARIANTS = {
 
     # ---- Published Swin baseline: TRPSteg (Entropy 2022) ----
     # Their network, your data and losses. hnet/rnet flags do not apply.
-    "trpsteg": dict(model="trpsteg", trp=dict(encrypt=False)),
+    # Revision 2 (use these): corrected permutation, linear output,
+    # patch norm, Adam, cosine schedule, TRP_EPOCHS, no GAN phase.
+    "trpsteg_v2": dict(model="trpsteg", trp=dict(encrypt=False)),
     # Same, with the paper's recursive permutation applied to the secret
     # before hiding and undone after recovery.
-    "trpsteg_enc": dict(model="trpsteg", trp=dict(encrypt=True)),
+    "trpsteg_v2_enc": dict(model="trpsteg", trp=dict(encrypt=True)),
+    # Revision 1, kept so the first run (29.8 / 24.8 dB) is reproducible.
+    "trpsteg": dict(model="trpsteg", trp=dict(encrypt=False, **_TRP_REVISION_1)),
+    "trpsteg_enc": dict(model="trpsteg", trp=dict(encrypt=True, **_TRP_REVISION_1)),
 }
 
-# TRPSteg network settings. The paper does not state these; see the
-# assumptions list at the top of trpsteg.py.
+# TRPSteg network settings. dim=96 and heads=6 are from the paper
+# (Figure 2, Sec. 3); window and mlp_ratio are assumed (SwinIR values).
+# Layers per RSTB are per arm: hide_depths / reveal_depths above.
 TRP_NET           = dict(dim=96, heads=6, window=8, mlp_ratio=2.0)
-TRP_HIDE_DEPTHS   = (2, 2, 2, 2)
-TRP_REVEAL_DEPTHS = (2, 2, 2)
 
 # Defaults for any flag an arm does not mention, so every arm is fully
 # specified in the log.
@@ -233,7 +271,7 @@ def resolve_arm(variant: str) -> dict:
     arm = VARIANTS[variant]
     return dict(
         model=arm.get("model", "v2"),
-        trp=arm.get("trp", {}),
+        trp={**_TRP_DEFAULTS, **arm.get("trp", {})},
         hnet={**_HNET_FLAG_DEFAULTS, **arm.get("hnet", {})},
         rnet={**_RNET_FLAG_DEFAULTS, **arm.get("rnet", {})},
         loss={**_LOSS_DEFAULTS, **arm.get("loss", {})},
@@ -248,29 +286,33 @@ def resolve_arm(variant: str) -> dict:
 # _enc arm, apply the permutation inside the networks, so stego_run.py
 # needs no changes and its losses see the decrypted secret.
 class TRPHideAdapter(nn.Module):
-    def __init__(self, encrypt_secret=False):
+    def __init__(self, trp):
         super().__init__()
-        self.encrypt_secret = encrypt_secret
-        self.net = TRPStegHide(depths=TRP_HIDE_DEPTHS, **TRP_NET)
+        self.encrypt_secret = bool(trp["encrypt"])
+        self.double = bool(trp["double_scramble"])
+        self.net = TRPStegHide(depths=tuple(trp["hide_depths"]), out_act=trp["out_act"],
+                               patch_norm=trp["patch_norm"], **TRP_NET)
 
     def forward(self, cover_m11, secret_m11):
         c = (cover_m11 + 1) / 2
         s = (secret_m11 + 1) / 2
         if self.encrypt_secret:
-            s = encrypt(s)
+            s = encrypt(s, double_scramble=self.double)
         return self.net(c, s) * 2 - 1
 
 
 class TRPRevealAdapter(nn.Module):
-    def __init__(self, decrypt_secret=False):
+    def __init__(self, trp):
         super().__init__()
-        self.decrypt_secret = decrypt_secret
-        self.net = TRPStegReveal(depths=TRP_REVEAL_DEPTHS, **TRP_NET)
+        self.decrypt_secret = bool(trp["encrypt"])
+        self.double = bool(trp["double_scramble"])
+        self.net = TRPStegReveal(depths=tuple(trp["reveal_depths"]), out_act=trp["out_act"],
+                                 patch_norm=trp["patch_norm"], **TRP_NET)
 
     def forward(self, container_m11):
         s = self.net((container_m11 + 1) / 2)
         if self.decrypt_secret:
-            s = decrypt(s)
+            s = decrypt(s, double_scramble=self.double)
         return s * 2 - 1
 
 # ---- Training ----
@@ -377,8 +419,8 @@ def build_networks(device, variant: str):
     arm = resolve_arm(variant)
 
     if arm["model"] == "trpsteg":
-        enc = bool(arm["trp"].get("encrypt", False))
-        return (TRPHideAdapter(enc).to(device), TRPRevealAdapter(enc).to(device))
+        return (TRPHideAdapter(arm["trp"]).to(device),
+                TRPRevealAdapter(arm["trp"]).to(device))
 
     # Merge, not **a, **b: an arm may override a base value (e.g.
     # secret_inject_gain), which would otherwise raise a duplicate-keyword
@@ -388,13 +430,33 @@ def build_networks(device, variant: str):
     return Hnet, Rnet
 
 
-def build_optimizers(Hnet, Rnet, lr):
-    """Build AdamW optimizers and ReduceLROnPlateau schedulers."""
-    opt_H = torch.optim.AdamW(Hnet.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=1e-4)
-    opt_R = torch.optim.AdamW(Rnet.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=1e-4)
-    sched_H = ReduceLROnPlateau(opt_H, mode="min", factor=0.2, patience=5, verbose=True)
-    sched_R = ReduceLROnPlateau(opt_R, mode="min", factor=0.2, patience=5, verbose=True)
+def build_optimizers(Hnet, Rnet, lr, optimizer="adamw", schedule="plateau", epochs=None):
+    """
+    optimizer: "adamw" (your default) or "adam" (TRPSteg paper).
+    schedule:  "plateau" (ReduceLROnPlateau, your default) or "cosine"
+               (decays to 0 over `epochs`; stepped once per epoch, no metric).
+    """
+    def make_opt(params):
+        if optimizer == "adam":
+            return torch.optim.Adam(params, lr=lr)
+        return torch.optim.AdamW(params, lr=lr, betas=(0.9, 0.99), weight_decay=1e-4)
+
+    opt_H, opt_R = make_opt(Hnet.parameters()), make_opt(Rnet.parameters())
+    if schedule == "cosine":
+        sched_H = CosineAnnealingLR(opt_H, T_max=epochs)
+        sched_R = CosineAnnealingLR(opt_R, T_max=epochs)
+    else:
+        sched_H = ReduceLROnPlateau(opt_H, mode="min", factor=0.2, patience=5, verbose=True)
+        sched_R = ReduceLROnPlateau(opt_R, mode="min", factor=0.2, patience=5, verbose=True)
     return opt_H, opt_R, sched_H, sched_R
+
+
+def step_schedulers(sched_H, sched_R, val_metrics):
+    for s, key in ((sched_H, "loss_total"), (sched_R, "loss_R")):
+        if isinstance(s, ReduceLROnPlateau):
+            s.step(val_metrics[key])
+        else:
+            s.step()
 
 
 def load_pretrained(Hnet, Rnet, ckpt_dir, strict: bool = True):
@@ -474,13 +536,25 @@ def run_one(args, variant, device):
     # the first.
     run_name = f"{args.name}__{args.variant}"
 
+    # Per-arm training budget. TRPSteg arms may set their own; None or a
+    # non-TRPSteg arm uses the driver's values. Local, so later arms in the
+    # sequence are not affected.
+    arm = resolve_arm(variant)
+    is_trp = arm["model"] == "trpsteg"
+    trp = arm["trp"]
+    n_epochs = trp["epochs"] if (is_trp and trp["epochs"] is not None) else args.epochs
+    n_gan = (trp["gan_epochs"] if (is_trp and trp["gan_epochs"] is not None)
+             else args.gan_epochs)
+    optimizer_name = trp["optimizer"] if is_trp else "adamw"
+    schedule_name = trp["schedule"] if is_trp else "plateau"
+
     root, ckpt_dir, log_dir, int_out, gan_out = setup_dirs(run_name)
     log_file = os.path.join(log_dir, "training.log")
     writer = SummaryWriter(log_dir=os.path.join("runs", run_name))
 
     # Pack args into opt-like namespace (for compatibility with stego_run)
     opt = argparse.Namespace(
-        niter=args.epochs, gan_niter=args.gan_epochs,
+        niter=n_epochs, gan_niter=n_gan,
         batchSize=args.bs, lr=args.lr, beta=args.beta,
         ngpu=1, debug=args.debug, dataset=run_name,
         outPics=int_out, gan_outdir=gan_out,
@@ -508,9 +582,10 @@ def run_one(args, variant, device):
         Hnet = nn.DataParallel(Hnet).to(device)
         Rnet = nn.DataParallel(Rnet).to(device)
 
-    opt_H, opt_R, sched_H, sched_R = build_optimizers(Hnet, Rnet, args.lr)
+    opt_H, opt_R, sched_H, sched_R = build_optimizers(
+        Hnet, Rnet, args.lr, optimizer=optimizer_name,
+        schedule=schedule_name, epochs=n_epochs)
 
-    arm = resolve_arm(args.variant)
     opt.freq_loss = arm["loss"]["freq"]
     # train_epoch computes loss_H + beta*loss_R, so the cover-fidelity term
     # has weight 1. HiNet weights L_freq equal to its cover term -> 1.0.
@@ -522,10 +597,9 @@ def run_one(args, variant, device):
     print_log(f"\n{'='*60}", log_file, debug=args.debug)
     print_log(f"Experiment: {run_name}", log_file, debug=args.debug)
     print_log(f"Variant:    {args.variant}", log_file, debug=args.debug)
-    if arm["model"] == "trpsteg":
-        print_log(f"  Model:    TRPSteg  encrypt={arm['trp'].get('encrypt', False)}  "
-                  f"net={TRP_NET}  hide={TRP_HIDE_DEPTHS}  reveal={TRP_REVEAL_DEPTHS}",
-                  log_file, debug=args.debug)
+    if is_trp:
+        print_log(f"  Model:    TRPSteg  net={TRP_NET}", log_file, debug=args.debug)
+        print_log(f"  TRP cfg:  {trp}", log_file, debug=args.debug)
     else:
         print_log(f"  Hnet:     {arm['hnet']}", log_file, debug=args.debug)
         print_log(f"  Rnet:     {arm['rnet']}", log_file, debug=args.debug)
@@ -534,7 +608,9 @@ def run_one(args, variant, device):
     print_log(f"  params:   Hnet {n_params_h:,}  Rnet {n_params_r:,}", log_file, debug=args.debug)
     print_log(f"Data:       {args.data}", log_file, debug=args.debug)
     print_log(f"Device:     {device}", log_file, debug=args.debug)
-    print_log(f"Stego epochs: {args.epochs}  |  GAN epochs: {args.gan_epochs}", log_file, debug=args.debug)
+    print_log(f"Stego epochs: {n_epochs}  |  GAN epochs: {n_gan}  |  "
+              f"optimizer: {optimizer_name}  |  schedule: {schedule_name}",
+              log_file, debug=args.debug)
     print_log(f"Batch size: {args.bs}  |  LR: {args.lr}  |  Beta: {args.beta}", log_file, debug=args.debug)
     print_log(f"Output:     {root}", log_file, debug=args.debug)
     print_log(f"{'='*60}\n", log_file, debug=args.debug)
@@ -553,7 +629,7 @@ def run_one(args, variant, device):
 
     if not args.gan_only:
         if not args.test_only:
-            for epoch in range(args.epochs):
+            for epoch in range(n_epochs):
                 opt.freq_active = bool(opt.freq_loss) and epoch >= FREQ_WARMUP_EPOCHS
                 if opt.freq_loss and epoch == FREQ_WARMUP_EPOCHS:
                     print_log(f"[freq] enabling {opt.freq_loss} loss at epoch {epoch}",
@@ -580,8 +656,7 @@ def run_one(args, variant, device):
                     log_phase_stats(Hnet, (val_cover, val_secret), device,
                                     log_file, epoch, debug=args.debug)
 
-                sched_H.step(val_metrics["loss_total"])
-                sched_R.step(val_metrics["loss_R"])
+                step_schedulers(sched_H, sched_R, val_metrics)
 
                 torch.save(Hnet.state_dict(), os.path.join(ckpt_dir, "netH.pth"))
                 torch.save(Rnet.state_dict(), os.path.join(ckpt_dir, "netR.pth"))
@@ -599,18 +674,18 @@ def run_one(args, variant, device):
         )
 
     # ── Phase 2: GAN Refinement ──
-    if args.gan_epochs > 0:
+    if n_gan > 0:
         history = GanHistory()
         G, D, optG, optD = build_gan(device, opt)
 
-        g_sched = lambda e: 0.5 * (1 + math.cos(math.pi * min(1.0, e / max(1, args.gan_epochs - 1))))
-        d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, args.gan_epochs - 1)))) / 2.0
+        g_sched = lambda e: 0.5 * (1 + math.cos(math.pi * min(1.0, e / max(1, n_gan - 1))))
+        d_sched = lambda e: 0.7 + 0.3 * (1 + math.cos(math.pi * min(1.0, e / max(1, n_gan - 1)))) / 2.0
         schedG = LambdaLR(optG, lr_lambda=g_sched)
         schedD = LambdaLR(optD, lr_lambda=d_sched)
 
         vgg = VGGPerceptual(resize_to_224=True).to(device).eval()
 
-        for ge in range(args.gan_epochs):
+        for ge in range(n_gan):
             stats = gan_train_epoch(
                 ge,
                 cover_loader=train_cover, secret_loader=train_secret,
@@ -628,7 +703,7 @@ def run_one(args, variant, device):
             schedG.step()
             schedD.step()
 
-        gan_eval_once("test", args.gan_epochs, test_cover, test_secret,
+        gan_eval_once("test", n_gan, test_cover, test_secret,
                       Hnet, Rnet, G, device, gan_out, log_file)
 
     writer.close()
