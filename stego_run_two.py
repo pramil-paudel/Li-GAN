@@ -1,5 +1,6 @@
 # stego_run.py
-# Clean Stego (H/R) pipeline using precomputed lensless secrets saved as .npy.
+# Clean Stego (H/R) pipeline using precomputed lensless secrets saved as .npy,
+# or regular RGB secret images (SECRET_MODE, below the imports).
 #
 # Key idea:
 #   - Covers are loaded as normal RGB images.
@@ -64,6 +65,17 @@ except ImportError:
 
 SECRET_SIZE = (128, 128)
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+
+# ---- Secret type ----
+# "lensless": precomputed .npy from <split>_secret_lensless/
+# "rgb":      regular images (png/jpg) from <split>_secret/
+# "auto":     lensless if <split>_secret_lensless/ holds .npy files, else rgb
+# The mode actually used is printed by load_folders and stored in
+# ACTIVE_SECRET_MODE. In rgb mode the metrics labelled "sec-lensless" are
+# RGB-secret metrics (label kept so log parsers keep working), and the
+# lensless reconstruction in the validation grid is skipped.
+SECRET_MODE = "auto"
+ACTIVE_SECRET_MODE = None
 
 
 # ──────────────────────────────────────────────────────────
@@ -288,7 +300,7 @@ def plot_stego_psnr_ssim_curves(history, save_dir):
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5), dpi=130)
     fig.suptitle(
-        "Proposed Lensless-Aware H/R — LENSLESS secret",
+        f"Proposed Lensless-Aware H/R — {(ACTIVE_SECRET_MODE or 'lensless').upper()} secret",
         fontsize=14,
         fontweight="bold",
     )
@@ -497,14 +509,56 @@ class LenslessNPYSecretDataset(Dataset):
         return lensless, gt_secret
 
 
+class RGBSecretDataset(Dataset):
+    """
+    Regular secret images (png/jpg/...) from <split>_secret/, any depth.
+
+    Training returns:        secret
+    Validation/test returns: secret, secret   (same tensor as GT, so the
+                             return format matches LenslessNPYSecretDataset)
+    """
+
+    def __init__(self, root, secret_size=128, return_gt=False):
+        self.files = list_images_recursive(root)
+        if len(self.files) == 0:
+            raise RuntimeError(f"No images found in: {root}")
+        self.transform = _make_transform(secret_size, train=False)
+        self.return_gt = return_gt
+
+    def __len__(self):
+        return len(self.files)
+
+    def __getitem__(self, idx):
+        img = self.transform(Image.open(self.files[idx]).convert("RGB"))
+        return (img, img) if self.return_gt else img
+
+
+def _has_npy(folder):
+    p = Path(folder)
+    return p.is_dir() and any(p.rglob("*.npy"))
+
+
+def resolve_secret_mode(root, mode=None):
+    mode = (mode or SECRET_MODE).lower()
+    if mode == "auto":
+        mode = "lensless" if _has_npy(os.path.join(root, "train_secret")) else "rgb"
+    if mode not in ("lensless", "rgb"):
+        raise ValueError(f"SECRET_MODE must be 'auto', 'lensless' or 'rgb', got {mode!r}")
+    return mode
+
+
 def _paired_subsets(ds1, ds2):
     n = min(len(ds1), len(ds2))
     return Subset(ds1, list(range(n))), Subset(ds2, list(range(n))), n
 
 
-def load_folders(root, bs, workers, cover_size=128, secret_size=128):
+def load_folders(root, bs, workers, cover_size=128, secret_size=128, secret_mode=None):
     """
-    Load train/val/test cover + precomputed lensless-secret pairs.
+    Load train/val/test cover + secret pairs.
+
+    secret_mode: None uses SECRET_MODE ("auto" by default). "lensless"
+    reads the .npy folders; "rgb" reads regular images from <split>_secret/
+    and needs no _secret_lensless folders.
 
     Expected structure:
         root/train_cover/class_0/
@@ -542,17 +596,31 @@ def load_folders(root, bs, workers, cover_size=128, secret_size=128):
         ("test_cover", "test_secret_lensless", "test_secret", False, False, True),
     ]
 
+    global ACTIVE_SECRET_MODE
+    mode = resolve_secret_mode(root, secret_mode)
+    ACTIVE_SECRET_MODE = mode
+    print(f"[data] secret mode: {mode}  "
+          f"({'.npy from *_secret_lensless' if mode == 'lensless' else 'images from *_secret'})")
+
     loaders = []
     for cov_name, sec_lens_name, sec_gt_name, is_train, drop_last, return_gt in split_specs:
         cov_ds = cover_folder(os.path.join(root, cov_name), cover_size, is_train)
-        sec_ds = LenslessNPYSecretDataset(
-            lensless_root=os.path.join(root, sec_lens_name),
-            gt_secret_root=os.path.join(root, sec_gt_name),
-            secret_size=secret_size,
-            return_gt=return_gt,
-        )
+        if mode == "lensless":
+            sec_ds = LenslessNPYSecretDataset(
+                lensless_root=os.path.join(root, sec_lens_name),
+                gt_secret_root=os.path.join(root, sec_gt_name),
+                secret_size=secret_size,
+                return_gt=return_gt,
+            )
+        else:
+            sec_ds = RGBSecretDataset(
+                os.path.join(root, sec_gt_name),
+                secret_size=secret_size,
+                return_gt=return_gt,
+            )
 
         cov_ds, sec_ds, n = _paired_subsets(cov_ds, sec_ds)
+        print(f"[data] {cov_name.split('_')[0]:>10}: {n} pairs")
         sampler = SharedIndexSampler(n, shuffle=is_train)
 
         loaders.append(make_loader(cov_ds, sampler, drop_last))
@@ -892,17 +960,21 @@ def eval_loop(kind, loaders, Hnet, Rnet, opt, device, logPath, writer, out_dir, 
                 except Exception:
                     met = None
 
-                try:
-                    rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
-                except Exception as e:
-                    print_log(f"[WARN] Failed reconstruction from recovered lensless: {e}", logPath, debug=opt.debug)
-                    rev_partial = None
+                rev_partial = gt_partial = None
+                if ACTIVE_SECRET_MODE != "rgb":      # no reconstruction for RGB secrets
+                    try:
+                        rev_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(rev_secret).to(device)
+                    except Exception as e:
+                        print_log(f"[WARN] Failed reconstruction from recovered lensless: {e}", logPath, debug=opt.debug)
 
-                try:
-                    gt_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
-                except Exception as e:
-                    print_log(f"[WARN] Failed reconstruction from GT lensless: {e}", logPath, debug=opt.debug)
-                    gt_partial = None
+                    try:
+                        gt_partial = lenslessConverter.partial_reconstruct_tensor_rev_V7_128(lensless).to(device)
+                    except Exception as e:
+                        print_log(f"[WARN] Failed reconstruction from GT lensless: {e}", logPath, debug=opt.debug)
+
+                # In rgb mode GT secret == input secret; don't draw it twice.
+                if ACTIVE_SECRET_MODE == "rgb":
+                    secret_gt = None
 
                 plot_grid_triplet(
                     cover=covers,
