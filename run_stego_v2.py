@@ -102,9 +102,10 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "div2k_testing_trpsteg_new"
+EXPERIMENT_NAME    = "div2k_testing_trpsteg_new_regular"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
-DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
+# DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
+DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
 PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/"
 OUTPUT_ROOT        = "./training"
 
