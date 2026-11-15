@@ -119,7 +119,7 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 # is appended to the experiment name, so the two never share a folder.
 SECRET_TYPE        = "lensless"     # "lensless" | "rgb"
 
-BASE_NAME          = "new_hiding_and_revealing_network_3"
+BASE_NAME          = "new_hiding_and_revealing_network_4"
 EXPERIMENT_NAME    = f"{BASE_NAME}_{SECRET_TYPE}"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
@@ -203,7 +203,7 @@ V3_RNET_CFG = dict(
 # Cosine schedule; GAN phase off so the test is quick. epochs None = STEGO_EPOCHS.
 V3_TRAIN = dict(optimizer="adamw", schedule="cosine", epochs=None, gan_epochs=0)
 # First epochs train with the continuous (soft) container so the reveal net
-# gets a signal; afterwards exact 8-bit. Evaluation is always exact 8-bit.
+# gets a signal; afterwards exact 8-bit. Validation follows the same mode.
 V3_SOFT_WARMUP_EPOCHS = 5
 
 VARIANTS = {

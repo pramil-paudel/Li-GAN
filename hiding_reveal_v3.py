@@ -82,8 +82,9 @@ REVISION 3 (after the second run)
       * soft warm-up: while hard_forward is False, the training
         container uses the continuous expected step, so the reveal net
         gets a signal from the first batch. The driver sets
-        hard_forward = (epoch >= V3_SOFT_WARMUP_EPOCHS). Evaluation is
-        always exact 8-bit.
+        hard_forward = (epoch >= V3_SOFT_WARMUP_EPOCHS). During the
+        warm-up, evaluation also uses the soft container, so the grid
+        shows what training sees; from then on it is exact 8-bit.
 """
 
 import math
@@ -289,12 +290,14 @@ class HidingNetV3(nn.Module):
         probs = torch.softmax(logits / self.tau, dim=2)
         lv = self.levels.view(1, 1, K, 1, 1)
         hard = self.levels[probs.argmax(dim=2)]                      # (B,3,H,W)
-        if self.training:
-            soft = (probs * lv).sum(dim=2)
-            if self.hard_forward:
-                delta = soft + (hard - soft).detach()                # forward: integer
-            else:
-                delta = soft                                         # warm-up: continuous
+        soft = (probs * lv).sum(dim=2)
+        if not self.hard_forward:
+            # Warm-up: continuous step in training AND evaluation, so the
+            # validation grid shows what training sees. Not storable as
+            # 8-bit; the exact 8-bit container starts with hard_forward.
+            delta = soft
+        elif self.training:
+            delta = soft + (hard - soft).detach()                    # forward: integer
         else:
             delta = hard
 
