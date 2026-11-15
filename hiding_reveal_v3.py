@@ -254,6 +254,16 @@ class DropPath(nn.Module):
         return x * keep / (1.0 - self.p)
 
 
+def _attention(q, k, v):
+    """softmax(q k^T / sqrt(d)) v. Uses PyTorch's fused kernel when available
+    (PyTorch >= 2.0); otherwise computes it explicitly. At 1,024 tokens the
+    explicit matrix is 1,024 x 1,024 per head, which fits easily."""
+    if hasattr(F, "scaled_dot_product_attention"):
+        return F.scaled_dot_product_attention(q, k, v)
+    w = (q @ k.transpose(-2, -1)) * (q.shape[-1] ** -0.5)
+    return w.softmax(dim=-1) @ v
+
+
 class GlobalLayer(nn.Module):
     """Pre-norm transformer layer; every token attends to every token."""
 
@@ -274,7 +284,7 @@ class GlobalLayer(nn.Module):
         B, N, C = x.shape
         q, k, v = (self.qkv(self.n1(x)).view(B, N, 3, self.h, C // self.h)
                    .permute(2, 0, 3, 1, 4))
-        a = F.scaled_dot_product_attention(q, k, v)       # memory-efficient kernel
+        a = _attention(q, k, v)
         a = a.transpose(1, 2).reshape(B, N, C)
         x = x + self.dp(self.proj(a))
         return x + self.dp(self.mlp(self.n2(x)))
