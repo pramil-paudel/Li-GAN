@@ -108,6 +108,15 @@ REVISION 5 (after the fourth run)
     write_init="zero" gives the revision-4 behaviour.
   - stego_run.py adds two code losses (CODE_AE_WEIGHT, CODE_MATCH_WEIGHT):
     Rnet.decoder(z) ~ secret and z_hat ~ z.
+
+REVISION 6 (after the fifth run)
+--------------------------------
+  - Container changed by a flat ~0.01 LSB everywhere (PSNR ~88 dB): the
+    rate penalty (weight 1.0, starting excess 0.22) was ~100x the other
+    losses and drove every value to delta = 0 in the first batches. It
+    also counted p(+1) = p(-1) uncertainty as change during the warm-up.
+    Now the penalty is off while hard_forward is False and rate_weight
+    defaults to 0.1.
 """
 
 import math
@@ -230,7 +239,7 @@ class HidingNetV3(nn.Module):
         tau=1.0,             # softmax temperature for the straight-through gradient
         zero_bias=1.0,       # initial logit advantage of delta = 0 (4.0 never wrote)
         rate_target=0.2,     # allowed fraction of 8-bit values changed
-        rate_weight=1.0,     # weight of the hinge penalty above rate_target
+        rate_weight=0.1,     # weight of the hinge penalty above rate_target
         upsample="bilinear", # "bilinear" | "shuffle" (revision 1)
         write_init="default",# "default" | "zero" (zero deadlocked training)
     ):
@@ -338,7 +347,12 @@ class HidingNetV3(nn.Module):
 
         rate_soft = 1.0 - probs[:, :, self.max_step].mean()
         self.last_change_rate_soft = rate_soft
-        self.last_rate_loss = self.rate_weight * F.relu(rate_soft - self.rate_target)
+        if self.hard_forward:
+            self.last_rate_loss = self.rate_weight * F.relu(rate_soft - self.rate_target)
+        else:
+            # Off during the soft warm-up: there it counts uncertainty
+            # (p(+1) = p(-1)) as change and pushed every value to delta = 0.
+            self.last_rate_loss = rate_soft.new_zeros(())
         self.last_change_rate_hard = float((hard != 0).float().mean())
         return out
 

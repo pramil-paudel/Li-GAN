@@ -119,7 +119,7 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 # is appended to the experiment name, so the two never share a folder.
 SECRET_TYPE        = "lensless"     # "lensless" | "rgb"
 
-BASE_NAME          = "new_hiding_and_revealing_network"
+BASE_NAME          = "new_hiding_and_revealing_network_goodluck"
 EXPERIMENT_NAME    = f"{BASE_NAME}_{SECRET_TYPE}"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
@@ -193,7 +193,7 @@ V3_HNET_CFG = dict(
     zero_bias=1.0,        # 4.0 never wrote (container == cover)
     write_init="default", # "zero" deadlocked training (no secret info at start)
     rate_target=0.2,      # allowed fraction of 8-bit values changed (PSNR ~55 dB)
-    rate_weight=1.0,      # hinge penalty above the target
+    rate_weight=0.1,      # hinge penalty above the target; off during the warm-up
     upsample="bilinear",  # "shuffle" = revision 1 (striped residual)
 )
 V3_RNET_CFG = dict(
