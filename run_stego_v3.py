@@ -119,7 +119,7 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 # is appended to the experiment name, so the two never share a folder.
 SECRET_TYPE        = "lensless"     # "lensless" | "rgb"
 
-BASE_NAME          = "new_hiding_and_revealing_network_4"
+BASE_NAME          = "new_hiding_and_revealing_network_5"
 EXPERIMENT_NAME    = f"{BASE_NAME}_{SECRET_TYPE}"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
@@ -204,7 +204,10 @@ V3_RNET_CFG = dict(
 V3_TRAIN = dict(optimizer="adamw", schedule="cosine", epochs=None, gan_epochs=0)
 # First epochs train with the continuous (soft) container so the reveal net
 # gets a signal; afterwards exact 8-bit. Validation follows the same mode.
-V3_SOFT_WARMUP_EPOCHS = 5
+# During the warm-up the soft step is multiplied by a scale that falls
+# geometrically from V3_STEP_SCALE_START (steps up to +-16) to 1.
+V3_SOFT_WARMUP_EPOCHS = 10
+V3_STEP_SCALE_START   = 16.0
 
 VARIANTS = {
     # Reproduces the current networks exactly.
@@ -701,12 +704,18 @@ def run_one(args, variant, device):
             for epoch in range(n_epochs):
                 opt.freq_active = bool(opt.freq_loss) and epoch >= FREQ_WARMUP_EPOCHS
                 if is_v3:
+                    hn = getattr(Hnet, "module", Hnet)
                     hard = epoch >= V3_SOFT_WARMUP_EPOCHS
-                    getattr(Hnet, "module", Hnet).hard_forward = hard
-                    if epoch == 0 or epoch == V3_SOFT_WARMUP_EPOCHS:
-                        print_log(f"[v3] epoch {epoch}: training container is "
-                                  f"{'exact 8-bit' if hard else 'soft (warm-up)'}",
-                                  log_file, debug=args.debug)
+                    if hard:
+                        scale = 1.0
+                    else:
+                        frac = epoch / max(1, V3_SOFT_WARMUP_EPOCHS - 1)
+                        scale = V3_STEP_SCALE_START ** (1.0 - frac)
+                    hn.hard_forward = hard
+                    hn.step_scale = scale
+                    print_log(f"[v3] epoch {epoch}: container "
+                              f"{'exact 8-bit, +-1 steps' if hard else f'soft, step scale {scale:.2f}'}",
+                              log_file, debug=args.debug)
                 if opt.freq_loss and epoch == FREQ_WARMUP_EPOCHS:
                     print_log(f"[freq] enabling {opt.freq_loss} loss at epoch {epoch}",
                               log_file, debug=args.debug)

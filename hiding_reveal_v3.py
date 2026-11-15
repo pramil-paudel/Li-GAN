@@ -85,6 +85,16 @@ REVISION 3 (after the second run)
         hard_forward = (epoch >= V3_SOFT_WARMUP_EPOCHS). During the
         warm-up, evaluation also uses the soft container, so the grid
         shows what training sees; from then on it is exact 8-bit.
+
+REVISION 4 (after the third run)
+--------------------------------
+  - Even with the soft container nothing was written (PSNR ~151 dB):
+    one 8-bit step is 1/127.5 in [-1, 1], so the reveal net's gradient
+    to the write head was ~100x too small to move it. LiGAN's residual
+    starts large (up to 0.38) and shrinks; v3 started at the final size.
+    step_scale multiplies the soft step during the warm-up; the driver
+    lowers it geometrically from V3_STEP_SCALE_START to 1, then switches
+    to exact 8-bit +-1 steps.
 """
 
 import math
@@ -255,8 +265,10 @@ class HidingNetV3(nn.Module):
             b[:, self.max_step] = float(zero_bias)
             last.bias.copy_(b.view(-1))
 
-        # False during the soft warm-up (set by the driver each epoch).
+        # Set by the driver each epoch: False during the soft warm-up,
+        # and the warm-up amplitude multiplier (1 = final +-1 steps).
         self.hard_forward = True
+        self.step_scale = 1.0
 
         self.last_change_rate_hard = 0.0
         self.last_change_rate_soft = None
@@ -295,7 +307,7 @@ class HidingNetV3(nn.Module):
             # Warm-up: continuous step in training AND evaluation, so the
             # validation grid shows what training sees. Not storable as
             # 8-bit; the exact 8-bit container starts with hard_forward.
-            delta = soft
+            delta = soft * self.step_scale
         elif self.training:
             delta = soft + (hard - soft).detach()                    # forward: integer
         else:
