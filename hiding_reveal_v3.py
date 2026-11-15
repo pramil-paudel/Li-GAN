@@ -57,7 +57,20 @@ DIAGNOSTICS (set on every forward)
 ----------------------------------
   Hnet.last_change_rate_hard  fraction of values changed (argmax)
   Hnet.last_change_rate_soft  expected fraction (softmax), differentiable
+  Hnet.last_rate_loss         rate_weight * max(0, rate_soft - rate_target);
+                              stego_run.py adds it to loss_H
   Hnet.last_code, Rnet.last_code   z and z_hat, for a code-recovery check
+
+REVISION 2 (after the first run)
+--------------------------------
+  - The first run changed every 8-bit value by +-1 (PSNR 48.13 on every
+    image): a 1-LSB change costs ~1.5e-5 in the cover loss, so nothing
+    limited the change rate. rate_target / rate_weight add a hinge
+    penalty on the expected change rate above the target.
+  - The residual showed horizontal stripes, a content-independent
+    periodic pattern from the PixelShuffle(4) upsample. upsample=
+    "bilinear" (default) replaces it with bilinear x4 + convs;
+    upsample="shuffle" gives the revision-1 path.
 """
 
 import math
@@ -130,18 +143,32 @@ class SecretDecoder(nn.Module):
 
 
 class LearnedUpsample(nn.Module):
-    """PixelShuffle upsample followed by two convs that mix the phases
-    before anything reaches the write head (no lattice in the output)."""
+    """
+    mode="bilinear": bilinear x factor, then two convs. Every output pixel
+    is computed by the same weights, so no phase-dependent pattern.
+    mode="shuffle":  PixelShuffle x factor, then two convs (revision 1).
+    Each phase comes from different channels, which produced a periodic
+    stripe pattern in the residual.
+    """
 
-    def __init__(self, channels, factor=4):
+    def __init__(self, channels, factor=4, mode="bilinear"):
         super().__init__()
-        self.proj = nn.Conv2d(channels, channels * factor ** 2, 3, padding=1)
-        self.shuffle = nn.PixelShuffle(factor)
+        if mode not in ("bilinear", "shuffle"):
+            raise ValueError(f"upsample must be 'bilinear' or 'shuffle', got {mode!r}")
+        self.mode, self.factor = mode, int(factor)
+        if mode == "shuffle":
+            self.proj = nn.Conv2d(channels, channels * factor ** 2, 3, padding=1)
+            self.shuffle = nn.PixelShuffle(factor)
         self.mix = nn.Sequential(nn.Conv2d(channels, channels, 3, padding=1), nn.GELU(),
                                  nn.Conv2d(channels, channels, 3, padding=1))
 
     def forward(self, x):
-        return self.mix(self.shuffle(self.proj(x)))
+        if self.mode == "shuffle":
+            x = self.shuffle(self.proj(x))
+        else:
+            x = F.interpolate(x, scale_factor=self.factor, mode="bilinear",
+                              align_corners=False)
+        return self.mix(x)
 
 
 # =====================================================
@@ -165,11 +192,16 @@ class HidingNetV3(nn.Module):
         max_step=1,          # delta in {-max_step .. +max_step} (8-bit units)
         tau=1.0,             # softmax temperature for the straight-through gradient
         zero_bias=4.0,       # initial logit advantage of delta = 0
+        rate_target=0.2,     # allowed fraction of 8-bit values changed
+        rate_weight=1.0,     # weight of the hinge penalty above rate_target
+        upsample="bilinear", # "bilinear" | "shuffle" (revision 1)
     ):
         super().__init__()
         self.patch_size = int(patch_size)
         self.max_step = int(max_step)
         self.tau = float(tau)
+        self.rate_target = float(rate_target)
+        self.rate_weight = float(rate_weight)
         K = 2 * self.max_step + 1
         self.register_buffer("levels", torch.arange(-self.max_step, self.max_step + 1,
                                                     dtype=torch.float32), persistent=False)
@@ -191,7 +223,7 @@ class HidingNetV3(nn.Module):
         ])
         self.norm = nn.LayerNorm(mid_channels)
         self.patch_unembed = PatchUnembedding()
-        self.up = LearnedUpsample(mid_channels, factor=self.patch_size)
+        self.up = LearnedUpsample(mid_channels, factor=self.patch_size, mode=upsample)
 
         self.write = nn.Sequential(
             nn.Conv2d(2 * mid_channels, mid_channels, 3, padding=1), nn.GELU(),
@@ -211,6 +243,7 @@ class HidingNetV3(nn.Module):
 
         self.last_change_rate_hard = 0.0
         self.last_change_rate_soft = None
+        self.last_rate_loss = None
         self.last_code = None
 
     def forward(self, cover_m11, secret_m11):
@@ -250,7 +283,9 @@ class HidingNetV3(nn.Module):
         cont_u8 = (cover_u8 + delta).clamp(0, 255)
         out = cont_u8 / 127.5 - 1.0
 
-        self.last_change_rate_soft = 1.0 - probs[:, :, self.max_step].mean()
+        rate_soft = 1.0 - probs[:, :, self.max_step].mean()
+        self.last_change_rate_soft = rate_soft
+        self.last_rate_loss = self.rate_weight * F.relu(rate_soft - self.rate_target)
         self.last_change_rate_hard = float((hard != 0).float().mean())
         return out
 
