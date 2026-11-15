@@ -119,7 +119,7 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 # is appended to the experiment name, so the two never share a folder.
 SECRET_TYPE        = "lensless"     # "lensless" | "rgb"
 
-BASE_NAME          = "new_hiding_and_revealing_network_2"
+BASE_NAME          = "new_hiding_and_revealing_network_3"
 EXPERIMENT_NAME    = f"{BASE_NAME}_{SECRET_TYPE}"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
@@ -189,7 +189,8 @@ _TRP_REVISION_1 = dict(
 V3_HNET_CFG = dict(
     mid_channels=112, patch_size=4, num_groups=4, inner_layers=2,
     win=8, num_heads=8, mlp_ratio=4.0, drop_path=0.02,
-    code_ch=8, enc_width=64, max_step=1, tau=1.0, zero_bias=4.0,
+    code_ch=8, enc_width=64, max_step=1, tau=1.0,
+    zero_bias=1.0,        # 4.0 never wrote (container == cover)
     rate_target=0.2,      # allowed fraction of 8-bit values changed (PSNR ~55 dB)
     rate_weight=1.0,      # hinge penalty above the target
     upsample="bilinear",  # "shuffle" = revision 1 (striped residual)
@@ -201,6 +202,9 @@ V3_RNET_CFG = dict(
 )
 # Cosine schedule; GAN phase off so the test is quick. epochs None = STEGO_EPOCHS.
 V3_TRAIN = dict(optimizer="adamw", schedule="cosine", epochs=None, gan_epochs=0)
+# First epochs train with the continuous (soft) container so the reveal net
+# gets a signal; afterwards exact 8-bit. Evaluation is always exact 8-bit.
+V3_SOFT_WARMUP_EPOCHS = 5
 
 VARIANTS = {
     # Reproduces the current networks exactly.
@@ -696,6 +700,13 @@ def run_one(args, variant, device):
         if not args.test_only:
             for epoch in range(n_epochs):
                 opt.freq_active = bool(opt.freq_loss) and epoch >= FREQ_WARMUP_EPOCHS
+                if is_v3:
+                    hard = epoch >= V3_SOFT_WARMUP_EPOCHS
+                    getattr(Hnet, "module", Hnet).hard_forward = hard
+                    if epoch == 0 or epoch == V3_SOFT_WARMUP_EPOCHS:
+                        print_log(f"[v3] epoch {epoch}: training container is "
+                                  f"{'exact 8-bit' if hard else 'soft (warm-up)'}",
+                                  log_file, debug=args.debug)
                 if opt.freq_loss and epoch == FREQ_WARMUP_EPOCHS:
                     print_log(f"[freq] enabling {opt.freq_loss} loss at epoch {epoch}",
                               log_file, debug=args.debug)

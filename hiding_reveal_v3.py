@@ -71,6 +71,19 @@ REVISION 2 (after the first run)
     periodic pattern from the PixelShuffle(4) upsample. upsample=
     "bilinear" (default) replaces it with bilinear x4 + convs;
     upsample="shuffle" gives the revision-1 path.
+
+REVISION 3 (after the second run)
+---------------------------------
+  - The second run never wrote: container == cover (PSNR ~151 dB), and
+    the reveal net output a flat mean. zero_bias=4 put ~96.5% on delta=0,
+    and the straight-through gradient could not flip any value, so the
+    reveal net never saw a signal. Two changes:
+      * zero_bias default 4.0 -> 1.0 (delta=0 starts at ~58%)
+      * soft warm-up: while hard_forward is False, the training
+        container uses the continuous expected step, so the reveal net
+        gets a signal from the first batch. The driver sets
+        hard_forward = (epoch >= V3_SOFT_WARMUP_EPOCHS). Evaluation is
+        always exact 8-bit.
 """
 
 import math
@@ -191,7 +204,7 @@ class HidingNetV3(nn.Module):
         enc_width=64,
         max_step=1,          # delta in {-max_step .. +max_step} (8-bit units)
         tau=1.0,             # softmax temperature for the straight-through gradient
-        zero_bias=4.0,       # initial logit advantage of delta = 0
+        zero_bias=1.0,       # initial logit advantage of delta = 0 (4.0 never wrote)
         rate_target=0.2,     # allowed fraction of 8-bit values changed
         rate_weight=1.0,     # weight of the hinge penalty above rate_target
         upsample="bilinear", # "bilinear" | "shuffle" (revision 1)
@@ -241,6 +254,9 @@ class HidingNetV3(nn.Module):
             b[:, self.max_step] = float(zero_bias)
             last.bias.copy_(b.view(-1))
 
+        # False during the soft warm-up (set by the driver each epoch).
+        self.hard_forward = True
+
         self.last_change_rate_hard = 0.0
         self.last_change_rate_soft = None
         self.last_rate_loss = None
@@ -275,7 +291,10 @@ class HidingNetV3(nn.Module):
         hard = self.levels[probs.argmax(dim=2)]                      # (B,3,H,W)
         if self.training:
             soft = (probs * lv).sum(dim=2)
-            delta = soft + (hard - soft).detach()                    # forward: integer
+            if self.hard_forward:
+                delta = soft + (hard - soft).detach()                # forward: integer
+            else:
+                delta = soft                                         # warm-up: continuous
         else:
             delta = hard
 
