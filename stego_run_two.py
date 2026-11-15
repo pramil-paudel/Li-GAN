@@ -541,7 +541,7 @@ def _has_npy(folder):
 def resolve_secret_mode(root, mode=None):
     mode = (mode or SECRET_MODE).lower()
     if mode == "auto":
-        mode = "lensless" if _has_npy(os.path.join(root, "train_secret")) else "rgb"
+        mode = "lensless" if _has_npy(os.path.join(root, "train_secret_lensless")) else "rgb"
     if mode not in ("lensless", "rgb"):
         raise ValueError(f"SECRET_MODE must be 'auto', 'lensless' or 'rgb', got {mode!r}")
     return mode
@@ -692,8 +692,9 @@ def plot_grid_triplet(
     add_row("Cover", cover, False)
     add_row("Container", cont.detach(), False)
     add_row("GT Secret", secret_gt, False)
-    add_row("Secret Lensless (.npy)", secret_lensless, False)
-    add_row("Recovered Lensless", rec_secret.detach(), False)
+    lensless_mode = ACTIVE_SECRET_MODE != "rgb"
+    add_row("Secret Lensless (.npy)" if lensless_mode else "Secret (RGB)", secret_lensless, False)
+    add_row("Recovered Lensless" if lensless_mode else "Recovered Secret", rec_secret.detach(), False)
     add_row("Recon from Recovered", partial_rec.detach() if partial_rec is not None else None, False)
     add_row("Recon from GT Lensless", gt_partial.detach() if gt_partial is not None else None, False)
     add_row("Diff(Cont-Cov)", diff, True)
@@ -788,6 +789,12 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True,
     # Cover fidelity loss
     loss_H = CombinedLossNew(factors=(0.90, 0.07, 0.03)).to(device)(container, covers)
 
+    # v3 change-rate penalty (HidingNetV3 sets last_rate_loss on every
+    # forward; None for every other network, so this is a no-op there).
+    loss_rate = getattr(getattr(Hnet, "module", Hnet), "last_rate_loss", None)
+    if loss_rate is not None:
+        loss_H = loss_H + loss_rate
+
     # Frequency loss (HiNet L_freq or full-spectrum), both in [-1,1].
     loss_freq = None
     if opt is not None and getattr(opt, "freq_active", False):
@@ -820,6 +827,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True,
     if isinstance(extras, dict):
         extras["freq"] = float(loss_freq.item()) if loss_freq is not None else 0.0
         extras["cover_est"] = float(loss_cest.item())
+        extras["rate"] = float(loss_rate.item()) if loss_rate is not None else 0.0
 
     return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless
 
@@ -851,6 +859,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     loss_total_avg = Avg()
     freq_avg = Avg()
     cest_avg = Avg()
+    rate_avg = Avg()
 
     for cb, sb in zip(train_cover, train_secret):
         covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
@@ -869,6 +878,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             bs = covers.size(0)
             freq_avg.update(extras.get("freq", 0.0), bs)
             cest_avg.update(extras.get("cover_est", 0.0), bs)
+            rate_avg.update(extras.get("rate", 0.0), bs)
             loss_H_avg.update(loss_H.item(), bs)
             loss_R_avg.update(loss_R.item(), bs)
             loss_total_avg.update(loss_H.item() + loss_R.item(), bs)
@@ -888,6 +898,10 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     # see their scale. If freq is 100x the rest of H, lower freq_weight.
     if getattr(opt, "freq_active", False) or cest_avg.avg > 0:
         msg += f"  [freq: {freq_avg.avg:.5f}  cover_est: {cest_avg.avg:.5f}]"
+    hn = getattr(Hnet, "module", Hnet)
+    if getattr(hn, "last_rate_loss", None) is not None:
+        msg += (f"  [rate_loss: {rate_avg.avg:.5f}  "
+                f"changed(last batch): {hn.last_change_rate_hard:.4f}]")
     print_log(msg, logPath, debug=opt.debug)
 
     writer.add_scalar("train/loss_freq", freq_avg.avg, epoch)

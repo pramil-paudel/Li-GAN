@@ -111,10 +111,18 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 #  Config
 # ──────────────────────────────────────────────────────────
 
-EXPERIMENT_NAME    = "new_hiding_and_revealing_network"
-# DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
+# ---- Secret type: the one switch for RGB vs lensless ----
+# "lensless": secrets are the .npy measurements in <split>_secret_lensless/
+# "rgb":      secrets are the images in <split>_secret/
+# Both come from the same DATA_DIR, so covers, secrets and pairing are
+# identical and only the secret's representation differs. The secret type
+# is appended to the experiment name, so the two never share a folder.
+SECRET_TYPE        = "lensless"     # "lensless" | "rgb"
+
+BASE_NAME          = "new_hiding_and_revealing_network_2"
+EXPERIMENT_NAME    = f"{BASE_NAME}_{SECRET_TYPE}"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
-# DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA/DIV2K_STEN/"
+# DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
 PRETRAINED_DIR     = "/home/p522p287/scratch/CODE/Li-GAN/training/div2k_abalation_beta0.3/"
 OUTPUT_ROOT        = "./training"
 
@@ -182,6 +190,9 @@ V3_HNET_CFG = dict(
     mid_channels=112, patch_size=4, num_groups=4, inner_layers=2,
     win=8, num_heads=8, mlp_ratio=4.0, drop_path=0.02,
     code_ch=8, enc_width=64, max_step=1, tau=1.0, zero_bias=4.0,
+    rate_target=0.2,      # allowed fraction of 8-bit values changed (PSNR ~55 dB)
+    rate_weight=1.0,      # hinge penalty above the target
+    upsample="bilinear",  # "shuffle" = revision 1 (striped residual)
 )
 V3_RNET_CFG = dict(
     embed_dim=128, patch_size=4, num_groups=2, inner_layers=4,
@@ -406,6 +417,8 @@ def parse_args():
     p.add_argument("--variant",    default=None, choices=sorted(VARIANTS.keys()),
                    help="Architecture arm; appended to the experiment name")
     p.add_argument("--data",       default=DATA_DIR,         help="Dataset root")
+    p.add_argument("--secret",     default=None, choices=["lensless", "rgb"],
+                   help="Override SECRET_TYPE (also changes the experiment name)")
     p.add_argument("--epochs",     type=int, default=STEGO_EPOCHS)
     p.add_argument("--gan_epochs", type=int, default=GAN_EPOCHS)
     p.add_argument("--bs",         type=int, default=BATCH_SIZE)
@@ -617,7 +630,8 @@ def run_one(args, variant, device):
     n_workers = min(args.workers, mp.cpu_count())
     (train_cover, train_secret,
      val_cover,   val_secret,
-     test_cover,  test_secret) = load_folders(args.data, args.bs, n_workers)
+     test_cover,  test_secret) = load_folders(args.data, args.bs, n_workers,
+                                               secret_mode=args.secret)
 
     # Networks
     Hnet, Rnet = build_networks(device, args.variant)
@@ -657,6 +671,7 @@ def run_one(args, variant, device):
               f"warmup={FREQ_WARMUP_EPOCHS} epochs", log_file, debug=args.debug)
     print_log(f"  params:   Hnet {n_params_h:,}  Rnet {n_params_r:,}", log_file, debug=args.debug)
     print_log(f"Data:       {args.data}", log_file, debug=args.debug)
+    print_log(f"Secret:     {args.secret}", log_file, debug=args.debug)
     print_log(f"Device:     {device}", log_file, debug=args.debug)
     print_log(f"Stego epochs: {n_epochs}  |  GAN epochs: {n_gan}  |  "
               f"optimizer: {optimizer_name}  |  schedule: {schedule_name}",
@@ -913,6 +928,10 @@ def plot_comparison(name, variants):
 
 def main():
     args = parse_args()
+    if args.secret and args.secret != SECRET_TYPE and args.name == EXPERIMENT_NAME:
+        args.name = f"{BASE_NAME}_{args.secret}"
+    args.secret = args.secret or SECRET_TYPE
+    print(f"Secret type: {args.secret}   Experiment: {args.name}")
     device = get_device()
 
     if args.variant:                       # explicit single arm from the CLI
