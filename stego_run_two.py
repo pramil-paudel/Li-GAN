@@ -47,6 +47,12 @@ except ImportError:
 
 COVER_EST_WEIGHT = 0.1   # 0.05-0.2; higher turns RevealNet into a denoiser
 
+# v3 code losses (no-ops for other networks). They break the start-up
+# deadlock: the code autoencoder trains encoder + decoder from step 0, and
+# code matching gives the reveal net a target that depends on the container.
+CODE_AE_WEIGHT    = 1.0   # Rnet.decoder(z) ~ secret
+CODE_MATCH_WEIGHT = 1.0   # z_hat ~ z (z detached)
+
 # Try importing LPIPS (install: pip install lpips)
 try:
     import lpips
@@ -819,6 +825,18 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True,
     # Secret fidelity loss in lensless domain
     loss_R = loss_R_simple_two(rev_secret, lensless, container, w_neg=0.2)
 
+    # v3 code losses: active only when Hnet exposes last_code and Rnet has
+    # a decoder (HidingNetV3 / RevealNetV3).
+    loss_code = None
+    hn = getattr(Hnet, "module", Hnet)
+    rn = getattr(Rnet, "module", Rnet)
+    z = getattr(hn, "last_code", None)
+    if z is not None and hasattr(rn, "decoder") and getattr(rn, "last_code", None) is not None:
+        loss_ae = F.mse_loss(rn.decoder(z), secrets_m11)
+        loss_match = F.mse_loss(rn.last_code, z.detach())
+        loss_code = CODE_AE_WEIGHT * loss_ae + CODE_MATCH_WEIGHT * loss_match
+        loss_R = loss_R + loss_code
+
     # Supervise the cover estimator, or it collapses to the identity and
     # the branch is inert. Zero when cover_hat is None.
     loss_cest = cover_estimation_loss(cover_hat, covers_m11, COVER_EST_WEIGHT)
@@ -828,6 +846,7 @@ def forward_h_r(Hnet, Rnet, covers, secrets, device, stage_train=True,
         extras["freq"] = float(loss_freq.item()) if loss_freq is not None else 0.0
         extras["cover_est"] = float(loss_cest.item())
         extras["rate"] = float(loss_rate.item()) if loss_rate is not None else 0.0
+        extras["code"] = float(loss_code.item()) if loss_code is not None else 0.0
 
     return container, int_cont, loss_H, rev_secret, rev_partial, loss_R, lensless
 
@@ -860,6 +879,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
     freq_avg = Avg()
     cest_avg = Avg()
     rate_avg = Avg()
+    code_avg = Avg()
 
     for cb, sb in zip(train_cover, train_secret):
         covers = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device, non_blocking=True)
@@ -879,6 +899,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
             freq_avg.update(extras.get("freq", 0.0), bs)
             cest_avg.update(extras.get("cover_est", 0.0), bs)
             rate_avg.update(extras.get("rate", 0.0), bs)
+            code_avg.update(extras.get("code", 0.0), bs)
             loss_H_avg.update(loss_H.item(), bs)
             loss_R_avg.update(loss_R.item(), bs)
             loss_total_avg.update(loss_H.item() + loss_R.item(), bs)
@@ -900,7 +921,7 @@ def train_epoch(epoch, loaders, Hnet, Rnet, opt, device, logPath, writer,
         msg += f"  [freq: {freq_avg.avg:.5f}  cover_est: {cest_avg.avg:.5f}]"
     hn = getattr(Hnet, "module", Hnet)
     if getattr(hn, "last_rate_loss", None) is not None:
-        msg += (f"  [rate_loss: {rate_avg.avg:.5f}  "
+        msg += (f"  [code_loss: {code_avg.avg:.5f}  rate_loss: {rate_avg.avg:.5f}  "
                 f"changed(last batch): {hn.last_change_rate_hard:.4f}]")
     print_log(msg, logPath, debug=opt.debug)
 

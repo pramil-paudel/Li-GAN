@@ -95,6 +95,19 @@ REVISION 4 (after the third run)
     step_scale multiplies the soft step during the warm-up; the driver
     lowers it geometrically from V3_STEP_SCALE_START to 1, then switches
     to exact 8-bit +-1 steps.
+
+REVISION 5 (after the fourth run)
+---------------------------------
+  - Still nothing written (PSNR ~132 dB) and a flat reveal output. The
+    write head's last layer was zero-initialised, so the container held
+    no secret information at step 0; the reveal net settled on the mean
+    measurement, whose output does not depend on its input, so no
+    gradient reached the hiding net. Deadlock.
+  - write_init="default" (new default) keeps PyTorch's init on the last
+    layer, so the container depends on the code from step 0.
+    write_init="zero" gives the revision-4 behaviour.
+  - stego_run.py adds two code losses (CODE_AE_WEIGHT, CODE_MATCH_WEIGHT):
+    Rnet.decoder(z) ~ secret and z_hat ~ z.
 """
 
 import math
@@ -219,6 +232,7 @@ class HidingNetV3(nn.Module):
         rate_target=0.2,     # allowed fraction of 8-bit values changed
         rate_weight=1.0,     # weight of the hinge penalty above rate_target
         upsample="bilinear", # "bilinear" | "shuffle" (revision 1)
+        write_init="default",# "default" | "zero" (zero deadlocked training)
     ):
         super().__init__()
         self.patch_size = int(patch_size)
@@ -257,9 +271,14 @@ class HidingNetV3(nn.Module):
 
         self.fuse_tokens.apply(_init_linear_ln)
         self.norm.apply(_init_linear_ln)
-        # Start at delta = 0 everywhere: container == cover.
+        # Bias favours delta = 0. With write_init="zero" the weights are
+        # zero too and the container starts exactly at the cover -- which
+        # deadlocked training (no secret information, no reveal gradient).
         last = self.write[-1]
-        nn.init.zeros_(last.weight)
+        if write_init == "zero":
+            nn.init.zeros_(last.weight)
+        elif write_init != "default":
+            raise ValueError(f"write_init must be 'default' or 'zero', got {write_init!r}")
         with torch.no_grad():
             b = torch.zeros(3, K)
             b[:, self.max_step] = float(zero_bias)
