@@ -119,7 +119,7 @@ from trpsteg import TRPStegHide, TRPStegReveal, encrypt, decrypt
 # is appended to the experiment name, so the two never share a folder.
 SECRET_TYPE        = "lensless"     # "lensless" | "rgb"
 
-BASE_NAME          = "new_hiding_and_revealing_network_goodluck"
+BASE_NAME          = "new_hiding_and_revealing_network_global"
 EXPERIMENT_NAME    = f"{BASE_NAME}_{SECRET_TYPE}"
 DATA_DIR           = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"
 # DATA_DIR         = "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"
@@ -137,9 +137,10 @@ VARIANT = "baseline"   # used only when RUN_SEQUENCE is empty
 # finished arms are skipped and the sequence resumes where it stopped.
 # This run: LiGAN v3. Uncomment arms to add them back.
 RUN_SEQUENCE = [
-    "v3",                 # code_ch 8 (6x compression), +-1 steps, cover estimation
+    "v3_global",          # global attention, direct output, float container
+    # "v3",               # same with windowed Swin attention
     # "v3_code16",        # code_ch 16 (3x compression)
-    # "v3_step2",         # steps up to +-2
+    # "v3_discrete",      # +-1 per-value choice with rate penalty (revisions 1-6)
     # "v3_noest",         # reveal without cover estimation
     # "baseline",
     # "full_res_write",
@@ -184,30 +185,44 @@ _TRP_REVISION_1 = dict(
     optimizer="adamw", schedule="plateau", epochs=None, gan_epochs=None,
 )
 
+# ---- Container storage ----
+# None: float container, no rounding (tests the hiding/reveal design alone).
+# 8:    container rounded to 8-bit inside training, as a PNG would store it.
+# 16:   16-bit PNG/TIFF.
+STORAGE_BITS       = None
+
 # ---- LiGAN v3 (hiding_reveal_v3.py) ----
 # Same transformer size as the v2 baseline. code_ch must match in both.
 V3_HNET_CFG = dict(
+    # Network size. Raise these if the direct output cannot reach the cover:
+    # mid_channels (width, divisible by num_heads), num_groups x inner_layers
+    # (Swin depth; inner_layers even). TRPSteg: width 96, 4 x 6 layers.
     mid_channels=112, patch_size=4, num_groups=4, inner_layers=2,
     win=8, num_heads=8, mlp_ratio=4.0, drop_path=0.02,
-    code_ch=8, enc_width=64, max_step=1, tau=1.0,
-    zero_bias=1.0,        # 4.0 never wrote (container == cover)
-    write_init="default", # "zero" deadlocked training (no secret info at start)
-    rate_target=0.2,      # allowed fraction of 8-bit values changed (PSNR ~55 dB)
-    rate_weight=0.1,      # hinge penalty above the target; off during the warm-up
+    code_ch=8, enc_width=64,
     upsample="bilinear",  # "shuffle" = revision 1 (striped residual)
+    write_init="default", # "zero" deadlocked training (no secret info at start)
+    # Write mode.
+    #   "direct": container = net (no cover pass-through).
+    #   "round":  container = cover + 0.38 * tanh(net).
+    output="direct", res_scale=0.38, storage_bits=STORAGE_BITS,
+    attn="window",        # "global": every token attends to all 1,024 tokens
+    # Used only by output="discrete" (revisions 1-6, kept for the ablation):
+    max_step=1, tau=1.0, zero_bias=1.0, rate_target=0.2, rate_weight=0.1,
 )
 V3_RNET_CFG = dict(
     embed_dim=128, patch_size=4, num_groups=2, inner_layers=4,
     win=8, num_heads=8, mlp_ratio=4.0,
     code_ch=8, dec_width=64, stem_ch=64, estimate_cover=True, res_gain=16.0,
+    attn="window",
 )
 # Cosine schedule; GAN phase off so the test is quick. epochs None = STEGO_EPOCHS.
 V3_TRAIN = dict(optimizer="adamw", schedule="cosine", epochs=None, gan_epochs=0)
-# First epochs train with the continuous (soft) container so the reveal net
-# gets a signal; afterwards exact 8-bit. Validation follows the same mode.
-# During the warm-up the soft step is multiplied by a scale that falls
-# geometrically from V3_STEP_SCALE_START (steps up to +-16) to 1.
+# First epochs train with the continuous (unrounded) container so the reveal
+# net gets a signal; afterwards exact 8-bit. Validation follows the same mode.
 V3_SOFT_WARMUP_EPOCHS = 10
+# output="discrete" only: the warm-up step is multiplied by a scale that
+# falls geometrically from V3_STEP_SCALE_START to 1. Ignored by "round".
 V3_STEP_SCALE_START   = 16.0
 
 VARIANTS = {
@@ -289,7 +304,10 @@ VARIANTS = {
     # ---- LiGAN v3 ----
     "v3": dict(model="v3"),
     "v3_code16": dict(model="v3", v3h=dict(code_ch=16), v3r=dict(code_ch=16)),
-    "v3_step2": dict(model="v3", v3h=dict(max_step=2)),
+    "v3_discrete": dict(model="v3", v3h=dict(output="discrete")),   # revisions 1-6
+    "v3_residual": dict(model="v3", v3h=dict(output="round")),      # cover + 0.38 tanh(net)
+    # Global attention in both networks (32x32 grid, 1,024 tokens per layer).
+    "v3_global": dict(model="v3", v3h=dict(attn="global"), v3r=dict(attn="global")),
     "v3_noest": dict(model="v3", v3r=dict(estimate_cover=False)),
 
     # ---- Published Swin baseline: TRPSteg (Entropy 2022) ----
@@ -714,9 +732,17 @@ def run_one(args, variant, device):
                         scale = V3_STEP_SCALE_START ** (1.0 - frac)
                     hn.hard_forward = hard
                     hn.step_scale = scale
-                    print_log(f"[v3] epoch {epoch}: container "
-                              f"{'exact 8-bit, +-1 steps' if hard else f'soft, step scale {scale:.2f}'}",
-                              log_file, debug=args.debug)
+                    if hn.output == "direct":
+                        msg = ("direct, float" if hn.storage_bits is None else
+                               (f"direct, exact {hn.storage_bits}-bit" if hard else "direct, no rounding"))
+                    elif hn.output == "round" and hn.storage_bits is None:
+                        msg = "float (no rounding)"
+                    elif hn.output == "round":
+                        msg = (f"rounded, exact {hn.storage_bits}-bit" if hard
+                               else "soft (no rounding)")
+                    else:
+                        msg = "exact 8-bit, +-1 steps" if hard else f"soft, step scale {scale:.2f}"
+                    print_log(f"[v3] epoch {epoch}: container {msg}", log_file, debug=args.debug)
                 if opt.freq_loss and epoch == FREQ_WARMUP_EPOCHS:
                     print_log(f"[freq] enabling {opt.freq_loss} loss at epoch {epoch}",
                               log_file, debug=args.debug)

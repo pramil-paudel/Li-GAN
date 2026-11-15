@@ -109,6 +109,43 @@ REVISION 5 (after the fourth run)
   - stego_run.py adds two code losses (CODE_AE_WEIGHT, CODE_MATCH_WEIGHT):
     Rnet.decoder(z) ~ secret and z_hat ~ z.
 
+REVISION 10 -- attn="global"
+----------------------------
+  GlobalGroup replaces the windowed Swin RSTB: every token attends to
+  all tokens (1,024 at the 32x32 grid) through F.scaled_dot_product_
+  attention, with a fixed 2D sin-cos position code added once before
+  the groups (global attention has no window position bias). Same
+  group structure as RSTB (layers, 3x3 conv, residual). Motivation: a
+  lensless measurement is globally multiplexed; an 8x8 window sees 64
+  of 1,024 tokens per layer.
+
+REVISION 9 -- output="direct" (now the default in the driver)
+-------------------------------------------------------------
+  container = net (linear write head, clamped to [-1, 1] at evaluation).
+  The cover is not added back; the network produces every container
+  pixel. The write head still receives the cover features fC next to
+  the transformer features (a feature skip, as in TRPSteg's long skip),
+  but the output is not cover + residual.
+
+REVISION 8 -- storage_bits
+--------------------------
+  storage_bits=None: float container, no rounding (cover + r, as in
+  LiGAN). 8 / 16: round to that storage depth. Set from the driver
+  (STORAGE_BITS).
+
+REVISION 7 (after the sixth run) -- output="round", now the default
+--------------------------------------------------------------------
+  - With +-1 steps the reveal net lost the secret as the step size
+    approached 1 (flat output from epoch 8). The step limit, rate target
+    and step-scale schedule were fixed choices, not learned.
+  - output="round": r = res_scale * tanh(net) as in LiGAN, and the
+    container is cover_u8 + round(r * 127.5) (straight-through in
+    training). The cover, reveal and code losses decide how large each
+    change is; sub-half-step changes round away, so the net learns to
+    write only what survives 8-bit storage. No max_step, no rate
+    penalty, no step scale. The soft warm-up (no rounding) stays.
+  - output="discrete" keeps revisions 1-6 for the ablation.
+
 REVISION 6 (after the fifth run)
 --------------------------------
   - Container changed by a flat ~0.01 LSB everywhere (PSNR ~88 dB): the
@@ -188,6 +225,95 @@ class SecretDecoder(nn.Module):
         return torch.tanh(self.net(z))
 
 
+# =====================================================
+#   Global attention (attn="global")
+# =====================================================
+def sincos_2d(H, W, dim, device, dtype):
+    """Fixed 2D sin-cos position code, (1, H*W, dim), row-major order."""
+    d = dim // 4
+    omega = 1.0 / (10000 ** (torch.arange(d, device=device, dtype=torch.float32) / max(d, 1)))
+    y, x = torch.meshgrid(torch.arange(H, device=device, dtype=torch.float32),
+                          torch.arange(W, device=device, dtype=torch.float32), indexing="ij")
+    oy = y.reshape(-1, 1) * omega[None]
+    ox = x.reshape(-1, 1) * omega[None]
+    pe = torch.cat([oy.sin(), oy.cos(), ox.sin(), ox.cos()], dim=1)
+    if pe.shape[1] < dim:
+        pe = F.pad(pe, (0, dim - pe.shape[1]))
+    return pe.to(dtype)[None]
+
+
+class DropPath(nn.Module):
+    def __init__(self, p=0.0):
+        super().__init__()
+        self.p = float(p)
+
+    def forward(self, x):
+        if self.p == 0.0 or not self.training:
+            return x
+        keep = torch.rand(x.shape[0], *([1] * (x.dim() - 1)), device=x.device) >= self.p
+        return x * keep / (1.0 - self.p)
+
+
+class GlobalLayer(nn.Module):
+    """Pre-norm transformer layer; every token attends to every token."""
+
+    def __init__(self, dim, num_heads, mlp_ratio=4.0, drop_path=0.0):
+        super().__init__()
+        if dim % num_heads:
+            raise ValueError(f"dim {dim} must be divisible by num_heads {num_heads}")
+        self.h = num_heads
+        self.n1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.proj = nn.Linear(dim, dim)
+        self.n2 = nn.LayerNorm(dim)
+        hidden = int(dim * mlp_ratio)
+        self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        self.dp = DropPath(drop_path)
+
+    def forward(self, x):
+        B, N, C = x.shape
+        q, k, v = (self.qkv(self.n1(x)).view(B, N, 3, self.h, C // self.h)
+                   .permute(2, 0, 3, 1, 4))
+        a = F.scaled_dot_product_attention(q, k, v)       # memory-efficient kernel
+        a = a.transpose(1, 2).reshape(B, N, C)
+        x = x + self.dp(self.proj(a))
+        return x + self.dp(self.mlp(self.n2(x)))
+
+
+class GlobalGroup(nn.Module):
+    """Drop-in for RSTB with global attention: `num_layers` GlobalLayers,
+    then a 3x3 conv, with a residual over the group. Same call signature:
+    (tokens, H, W) -> (tokens, H, W). Tokens are row-major (B, H*W, C)."""
+
+    def __init__(self, embed_dim, num_layers, num_heads, mlp_ratio=4.0, drop_path=0.0):
+        super().__init__()
+        self.layers = nn.ModuleList([GlobalLayer(embed_dim, num_heads, mlp_ratio, drop_path)
+                                     for _ in range(num_layers)])
+        self.conv = nn.Conv2d(embed_dim, embed_dim, 3, padding=1)
+        self.apply(_init_linear_ln)
+
+    def forward(self, t, H, W):
+        x = t
+        for layer in self.layers:
+            x = layer(x)
+        B, N, C = x.shape
+        y = self.conv(x.transpose(1, 2).reshape(B, C, H, W)).flatten(2).transpose(1, 2)
+        return t + y, H, W
+
+
+def build_groups(attn, embed_dim, num_groups, inner_layers, win, num_heads,
+                 mlp_ratio, drop, attn_drop, drop_path):
+    if attn == "global":
+        return nn.ModuleList([GlobalGroup(embed_dim, inner_layers, num_heads, mlp_ratio, drop_path)
+                              for _ in range(num_groups)])
+    if attn == "window":
+        return nn.ModuleList([RSTB(embed_dim=embed_dim, num_layers=inner_layers, win=win,
+                                   num_heads=num_heads, mlp_ratio=mlp_ratio, drop=drop,
+                                   attn_drop=attn_drop, drop_path=drop_path)
+                              for _ in range(num_groups)])
+    raise ValueError(f"attn must be 'window' or 'global', got {attn!r}")
+
+
 class LearnedUpsample(nn.Module):
     """
     mode="bilinear": bilinear x factor, then two convs. Every output pixel
@@ -235,6 +361,17 @@ class HidingNetV3(nn.Module):
         drop_path=0.02,
         code_ch=8,           # compression 48 / code_ch
         enc_width=64,
+        # ---- write mode ----
+        # "round" (default): change size learned by the loss.
+        #     r = res_scale * tanh(net); container_u8 = cover_u8 + round(r*127.5)
+        #     res_scale is only an upper bound (0.38 = LiGAN, ~+-48 steps).
+        # "direct": container = net. No cover pass-through; the network
+        #     produces every container pixel (TRPSteg-style output).
+        # "discrete": per-value choice in {-max_step..+max_step} with a rate
+        #     penalty (revisions 1-6). The settings below apply only to it.
+        output="round",
+        res_scale=0.38,
+        storage_bits=8,      # "round" only: 8 = round to 8-bit; None = float container (no rounding)
         max_step=1,          # delta in {-max_step .. +max_step} (8-bit units)
         tau=1.0,             # softmax temperature for the straight-through gradient
         zero_bias=1.0,       # initial logit advantage of delta = 0 (4.0 never wrote)
@@ -242,8 +379,16 @@ class HidingNetV3(nn.Module):
         rate_weight=0.1,     # weight of the hinge penalty above rate_target
         upsample="bilinear", # "bilinear" | "shuffle" (revision 1)
         write_init="default",# "default" | "zero" (zero deadlocked training)
+        attn="window",       # "window" (Swin 8x8, from your RSTB) | "global" (all tokens)
     ):
         super().__init__()
+        if output not in ("direct", "round", "discrete"):
+            raise ValueError(f"output must be 'direct', 'round' or 'discrete', got {output!r}")
+        self.output = output
+        self.res_scale = float(res_scale)
+        if storage_bits not in (None, 8, 16):
+            raise ValueError(f"storage_bits must be None, 8 or 16, got {storage_bits!r}")
+        self.storage_bits = storage_bits
         self.patch_size = int(patch_size)
         self.max_step = int(max_step)
         self.tau = float(tau)
@@ -262,12 +407,9 @@ class HidingNetV3(nn.Module):
         self.code_embed = PatchEmbedding(code_ch, mid_channels, patch_size=1)
         self.fuse_tokens = nn.Linear(2 * mid_channels, mid_channels)
 
-        self.transformer = nn.ModuleList([
-            RSTB(embed_dim=mid_channels, num_layers=inner_layers, win=win,
-                 num_heads=num_heads, mlp_ratio=mlp_ratio, drop=drop,
-                 attn_drop=attn_drop, drop_path=drop_path)
-            for _ in range(num_groups)
-        ])
+        self.attn = attn
+        self.transformer = build_groups(attn, mid_channels, num_groups, inner_layers, win,
+                                        num_heads, mlp_ratio, drop, attn_drop, drop_path)
         self.norm = nn.LayerNorm(mid_channels)
         self.patch_unembed = PatchUnembedding()
         self.up = LearnedUpsample(mid_channels, factor=self.patch_size, mode=upsample)
@@ -275,7 +417,7 @@ class HidingNetV3(nn.Module):
         self.write = nn.Sequential(
             nn.Conv2d(2 * mid_channels, mid_channels, 3, padding=1), nn.GELU(),
             nn.Conv2d(mid_channels, mid_channels // 2, 3, padding=1), nn.GELU(),
-            nn.Conv2d(mid_channels // 2, 3 * K, 3, padding=1),
+            nn.Conv2d(mid_channels // 2, 3 * K if output == "discrete" else 3, 3, padding=1),
         )
 
         self.fuse_tokens.apply(_init_linear_ln)
@@ -288,10 +430,11 @@ class HidingNetV3(nn.Module):
             nn.init.zeros_(last.weight)
         elif write_init != "default":
             raise ValueError(f"write_init must be 'default' or 'zero', got {write_init!r}")
-        with torch.no_grad():
-            b = torch.zeros(3, K)
-            b[:, self.max_step] = float(zero_bias)
-            last.bias.copy_(b.view(-1))
+        if output == "discrete":
+            with torch.no_grad():
+                b = torch.zeros(3, K)
+                b[:, self.max_step] = float(zero_bias)
+                last.bias.copy_(b.view(-1))
 
         # Set by the driver each epoch: False during the soft warm-up,
         # and the warm-up amplitude multiplier (1 = final +-1 steps).
@@ -316,6 +459,8 @@ class HidingNetV3(nn.Module):
             z = F.interpolate(z, size=(Ht, Wt), mode="bilinear", align_corners=False)
         z_tokens, _, _ = self.code_embed(z)
         tokens = self.fuse_tokens(torch.cat([tokens, z_tokens], dim=-1))
+        if self.attn == "global":   # global attention has no window position bias
+            tokens = tokens + sincos_2d(Ht, Wt, tokens.shape[-1], tokens.device, tokens.dtype)
 
         for grp in self.transformer:
             tokens, Ht, Wt = grp(tokens, Ht, Wt)
@@ -324,7 +469,59 @@ class HidingNetV3(nn.Module):
         if deep.shape[-2:] != (H, W):
             deep = F.interpolate(deep, size=(H, W), mode="bilinear", align_corners=False)
 
-        # ---- integer write ----
+        cover_u8 = torch.round((cover_m11.detach().clamp(-1, 1) + 1) * 127.5)
+
+        # ---- write, mode "direct": container = net, no cover pass-through ----
+        if self.output == "direct":
+            y = self.write(torch.cat([fC, deep], dim=1))           # [-1, 1] units, linear
+            if self.storage_bits is not None:
+                levels = 2 ** self.storage_bits - 1
+                y_q = (y.clamp(-1, 1) + 1) * levels / 2
+                q = torch.round(y_q)
+                if not self.hard_forward:
+                    pass                                             # warm-up: no rounding
+                elif self.training:
+                    y_q = y_q + (q - y_q).detach()
+                else:
+                    y_q = q
+                y = y_q * 2 / levels - 1.0
+            elif not self.training:
+                y = y.clamp(-1, 1)                                   # storable range at eval
+            changed = ((y - cover_m11).abs() * 127.5 >= 0.5).float().mean()
+            self.last_change_rate_hard = float(changed)
+            self.last_change_rate_soft = None
+            self.last_rate_loss = None
+            return y
+
+        # ---- write, mode "round": the loss sets the size of each change ----
+        if self.output == "round":
+            y = self.write(torch.cat([fC, deep], dim=1))
+            r = self.res_scale * torch.tanh(y)                       # [-1, 1] units
+
+            if self.storage_bits is None:
+                # Float container: no rounding at all (LiGAN-style output).
+                self.last_change_rate_hard = float(((r * 127.5).abs() >= 0.5).float().mean())
+                self.last_change_rate_soft = None
+                self.last_rate_loss = None
+                return cover_m11 + r
+
+            levels = 2 ** self.storage_bits - 1                      # 255 or 65535
+            cover_q = torch.round((cover_m11.detach().clamp(-1, 1) + 1) * levels / 2)
+            r_u8 = r * levels / 2                                     # storage units
+            q = torch.round(r_u8)
+            if not self.hard_forward:
+                delta = r_u8                                         # warm-up: no rounding
+            elif self.training:
+                delta = r_u8 + (q - r_u8).detach()                   # forward: integer
+            else:
+                delta = q
+            cont_q = (cover_q + delta).clamp(0, levels)
+            self.last_change_rate_hard = float((q != 0).float().mean())
+            self.last_change_rate_soft = None
+            self.last_rate_loss = None                               # no rate penalty
+            return cont_q * 2 / levels - 1.0
+
+        # ---- write, mode "discrete" (revisions 1-6) ----
         K = 2 * self.max_step + 1
         logits = self.write(torch.cat([fC, deep], dim=1)).view(B, 3, K, H, W)
         probs = torch.softmax(logits / self.tau, dim=2)
@@ -341,7 +538,6 @@ class HidingNetV3(nn.Module):
         else:
             delta = hard
 
-        cover_u8 = torch.round((cover_m11.detach().clamp(-1, 1) + 1) * 127.5)
         cont_u8 = (cover_u8 + delta).clamp(0, 255)
         out = cont_u8 / 127.5 - 1.0
 
@@ -375,6 +571,7 @@ class RevealNetV3(nn.Module):
         stem_ch=64,
         estimate_cover=True,
         res_gain=16.0,       # scales (container - cover_hat); 1 LSB = 1/127.5
+        attn="window",       # "window" | "global"
     ):
         super().__init__()
         self.patch_size = int(patch_size)
@@ -395,12 +592,9 @@ class RevealNetV3(nn.Module):
             nn.Conv2d(stem_ch, stem_ch, 3, padding=1), nn.GELU(),
         )
         self.patch_embed = PatchEmbedding(stem_ch, embed_dim, patch_size=self.patch_size)
-        self.transformer = nn.ModuleList([
-            RSTB(embed_dim=embed_dim, num_layers=inner_layers, win=win,
-                 num_heads=num_heads, mlp_ratio=mlp_ratio, drop=0.0,
-                 attn_drop=0.0, drop_path=0.0)
-            for _ in range(num_groups)
-        ])
+        self.attn = attn
+        self.transformer = build_groups(attn, embed_dim, num_groups, inner_layers, win,
+                                        num_heads, mlp_ratio, 0.0, 0.0, 0.0)
         self.norm = nn.LayerNorm(embed_dim)
         self.patch_unembed = PatchUnembedding()
         self.code_head = nn.Sequential(
@@ -422,6 +616,8 @@ class RevealNetV3(nn.Module):
 
         f = self.stem(feat_in)
         tokens, Ht, Wt = self.patch_embed(f)
+        if self.attn == "global":
+            tokens = tokens + sincos_2d(Ht, Wt, tokens.shape[-1], tokens.device, tokens.dtype)
         for grp in self.transformer:
             tokens, Ht, Wt = grp(tokens, Ht, Wt)
         deep = self.patch_unembed(self.norm(tokens), Ht, Wt)
