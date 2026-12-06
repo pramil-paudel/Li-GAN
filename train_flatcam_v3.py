@@ -44,6 +44,10 @@ def args_parser():
     p.add_argument('--warmup', type=int, default=10)
     p.add_argument('--seed', type=int, default=123)
     p.add_argument('--workers', type=int, default=2)
+    p.add_argument('--secret-format', choices=['pair','measurement','tensor'], default='pair',
+                   help='Original lensless contract: (measurement, clean calibrated scene); measurement = one-element tuple; tensor = bare measurement')
+    p.add_argument('--cover-format', choices=['tensor','tuple'], default='tensor',
+                   help='Cover batch contract; tuple includes an unused integer label')
     p.add_argument('--max-train', type=int, default=0, help='0 = all training captures')
     p.add_argument('--visuals', type=int, default=9, help='Save representative images across subjects')
     p.add_argument('--lambda-reg', type=float, default=.0003)
@@ -142,16 +146,36 @@ class Pairs(Dataset):
 
 
 class Stream(Dataset):
-    """Separate cover/secret streams for the original zipped training loop."""
-    def __init__(self, pairs, side, example):
-        self.pairs, self.side, self.example = pairs, side, example
+    """FlatCam-only streams for the original zipped training loop."""
+    def __init__(self, pairs, side, a, inverse=None):
+        self.pairs, self.side = pairs, side
+        self.secret_format, self.cover_format = a.secret_format, a.cover_format
+        self.inverse = inverse
         self.indices = list(range(len(pairs)))
+        self.reference_cache = a.cache / 'clean_scene128_v1' / f'{a.lambda_reg:.12g}'
     def __len__(self): return len(self.indices)
     def __getitem__(self, i):
-        x = (self.pairs.cover if self.side==0 else self.pairs.secret)(self.indices[i])
-        if isinstance(self.example, tuple): return (x, *self.example[1:])
-        if isinstance(self.example, list): return [x, *self.example[1:]]
-        return x
+        idx = self.indices[i]
+        if self.side == 0:
+            x = self.pairs.cover(idx)
+            return (x, 0) if self.cover_format == 'tuple' else x
+        y = self.pairs.secret(idx)
+        if self.secret_format == 'tensor': return y
+        if self.secret_format == 'measurement': return (y,)
+        # The old lensless loader exposes (measurement, scene). Supply a real
+        # calibrated clean reconstruction, never a simulated ImageNet secret.
+        src = self.pairs.secrets[idx]
+        dst = self.reference_cache / src.relative_to(self.reference_cache.parent.parent)
+        if dst.exists():
+            scene = torch.from_numpy(np.load(dst, allow_pickle=False))
+        else:
+            with torch.no_grad():
+                scene = self.inverse(y[None])
+                scene = torch.nn.functional.interpolate(scene, size=(128,128), mode='area')[0].contiguous()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(dst.stem + f'.{os.getpid()}.tmp.npy')
+            np.save(tmp, scene.numpy()); os.replace(tmp, dst)
+        return y, scene
 
 
 def forward(H,R,x,y,bits):
@@ -312,7 +336,7 @@ def main():
     H,R=drv.build_networks(device,'v3_global')
     H.storage_bits=a.storage_bits or None; H.hard_forward=True
     # Use the original driver optimizer configuration and original training losses.
-    from stego_run_two import train_epoch as original_train_epoch, load_folders
+    from stego_run_two import train_epoch as original_train_epoch
     from tensorboardX import SummaryWriter
     opt_H,opt_R,sched_H,sched_R=drv.build_optimizers(H,R,a.lr,optimizer='adamw',schedule='cosine',epochs=a.epochs)
     cover_splits=split_covers(a.covers,a.seed)
@@ -330,21 +354,13 @@ def main():
         print(f'{s}: {len(covers)} covers, {len(ds)} pairs',flush=True)
     solve=CalibratedInverse(c,A,B,a.lambda_reg).to(device).eval()
     ck=a.output/'checkPoints'; ck.mkdir(exist_ok=True); vis=a.output/'visuals';vis.mkdir(exist_ok=True)
-    # Match the existing loader's sample format (tensor or tuple/list).
+    # Do not construct the legacy simulated-secret datasets at all.
     pairs=loaders['train'].dataset
-    # Prefer the existing dataset contract when its original splits are available.
-    # FlatCam itself does not need simulated secrets or original validation folders.
-    try:
-        original_root=a.covers.parent if a.covers.name=='train_cover' else a.covers
-        original=load_folders(str(original_root),a.bs,0,secret_mode='lensless')
-        examples=[original[0].dataset[0],original[1].dataset[0]]
-        del original
-    except (FileNotFoundError, ValueError, IndexError, RuntimeError, OSError) as exc:
-        print(f'Original loader format probe unavailable ({exc}); using plain CHW tensors.',flush=True)
-        examples=[pairs.cover(0),pairs.secret(0)]
-    streams=[Stream(pairs,i,examples[i]) for i in range(2)]
+    cpu_inverse=CalibratedInverse(c,A,B,a.lambda_reg).eval() if a.secret_format=='pair' else None
+    streams=[Stream(pairs,i,a,cpu_inverse if i==1 else None) for i in range(2)]
     train_loaders=tuple(DataLoader(d,batch_size=a.bs,shuffle=False,num_workers=a.workers,
                          pin_memory=device.type=='cuda',drop_last=False) for d in streams)
+    print(f'[FlatCam] Training uses {len(pairs)} real measurements, {len(train_loaders[0])} batches; no simulated secrets.',flush=True)
     logs=a.output/'trainingLogs'; logs.mkdir(exist_ok=True)
     int_out=a.output/'output'/'int_output';int_out.mkdir(parents=True,exist_ok=True)
     gan_out=a.output/'output'/'gan_output';gan_out.mkdir(parents=True,exist_ok=True)
