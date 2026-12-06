@@ -58,10 +58,38 @@ def full(c,b,lmbd):
         out.append(vl@((dl.T@u.T@Y[:,:,i]@v@dr)/(np.outer(sl**2,sr**2)+lmbd))@vr.T)
     return norm(rgb(np.maximum(np.stack(out,-1),0)))
 
+def discover_captures(path, limit):
+    path = path.expanduser()
+    candidates = [path]
+    # KU scratch paths may include the account name.
+    if str(path).startswith('/scratch/DATA/'):
+        relative = path.relative_to('/scratch')
+        candidates.extend([
+            Path('/scratch/p522p287') / relative,
+            Path('/lustre/i2sl/scratch/p522p287') / relative,
+        ])
+    for candidate in candidates:
+        print(f'Checking captures: {candidate} (exists={candidate.exists()})', flush=True)
+        if candidate.is_file():
+            files = [candidate] if candidate.suffix.lower() == '.png' else []
+        elif candidate.is_dir():
+            files = sorted(p for p in candidate.rglob('*')
+                           if p.is_file() and p.suffix.lower() == '.png')
+        else:
+            continue
+        print(f'Found {len(files)} PNG captures in {candidate}', flush=True)
+        if files:
+            selected = files[:limit]
+            for f in selected:
+                print(f'  Selected: {f}', flush=True)
+            return selected
+    raise FileNotFoundError('No PNG captures found. Checked: ' + ', '.join(map(str, candidates)))
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--captures',type=Path,default=Path('/scratch/DATA/STEN_DATA_LENSLESS/RICE_FLATCAM/fc_captures'))
-    p.add_argument('--calib', type=Path, default=Path('../../../../Downloads/flatcam_calibdata.mat'))
+    p.add_argument('--captures',type=Path,default=Path('/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/RICE_FLATCAM/fc_captures'))
+    p.add_argument('--calib',type=Path,default=Path(__file__).resolve().parent / 'flatcam_calibdata.mat')
     p.add_argument('--max-images',type=int,default=10)
     p.add_argument('--lambda-reg',type=float,default=0.0003)
     p.add_argument('--output',type=Path,default=Path('flatcam_hnet_rnet_pilot'))
@@ -69,9 +97,11 @@ def main():
     p.add_argument('--optical-only',action='store_true')
     a=p.parse_args(); a.output.mkdir(parents=True,exist_ok=True)
     if a.max_images<1 or a.lambda_reg<=0: p.error('positive max-images and lambda-reg required')
+    files = discover_captures(a.captures, a.max_images)
+    print(f'Calibration: {a.calib.resolve()}', flush=True)
+    if not a.calib.is_file():
+        raise FileNotFoundError(f'Calibration file not found: {a.calib.resolve()}')
     c=loadmat(a.calib); h,w=map(int,c['cSize'].ravel()); A,B=area(h),area(w); solve=solver(c,A,B,a.lambda_reg)
-    files=[a.captures] if a.captures.is_file() else sorted(a.captures.rglob('*.png'))[:a.max_images]
-    if not files: raise FileNotFoundError(a.captures)
     device=torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     if not a.optical_only:
         import evaluate_v3 as ev
