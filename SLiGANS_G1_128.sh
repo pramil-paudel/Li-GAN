@@ -18,4 +18,5 @@ nvidia-smi
 # python3 run_stego_v3.py
 # python3 evaluate_v3.py
 
-python3 -u evaluate_psf_direct.py
+#python3 -u evaluate_psf_direct.py
+python3 -u evaluate_psf_v7_metrics.py
