@@ -10,6 +10,7 @@ import io
 import json
 import os
 import random
+import socket
 from pathlib import Path
 
 # Avoid oversubscribing BLAS during calibrated preprocessing.
@@ -19,7 +20,6 @@ import numpy as np
 from PIL import Image
 from scipy.io import loadmat
 import torch
-import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 import matplotlib
 matplotlib.use('Agg')
@@ -35,13 +35,12 @@ def args_parser():
     p.add_argument('--covers', type=Path, default=DATA/'IMAGENET_STEGO_SUBSET')
     p.add_argument('--calib', type=Path, default=HERE/'flatcam_calibdata.mat')
     p.add_argument('--cache', type=Path, default=DATA/'RICE_FLATCAM/rgb128_area_cache')
-    p.add_argument('--output', type=Path, default=HERE/'training/rice_flatcam_lensless__v3_global')
+    p.add_argument('--output', type=Path, default=HERE/'training/rice_flatcam_lensless__v3_global_original_loss')
     p.add_argument('--epochs', type=int, default=100)
     p.add_argument('--bs', type=int, default=4)
     p.add_argument('--lr', type=float, default=1e-4)
     p.add_argument('--beta', type=float, default=.7)
-    p.add_argument('--cover-est-weight', type=float, default=.1)
-    p.add_argument('--storage-bits', type=int, choices=[0,8], default=8)
+    p.add_argument('--storage-bits', type=int, choices=[0,8], default=8, help='0 = original V3 Global float training; 8 = quantization-aware arm')
     p.add_argument('--warmup', type=int, default=10)
     p.add_argument('--seed', type=int, default=123)
     p.add_argument('--workers', type=int, default=2)
@@ -93,237 +92,3 @@ def prepare(a, files, c, A, B):
             if (i+1)%100==0 or i+1==len(paths):
                 print(f'Prepared {split}: {i+1}/{len(paths)}',flush=True)
     return result
-
-
-class Pairs(Dataset):
-    def __init__(self, covers, secrets, seed, training=False):
-        self.covers=list(covers); self.secrets=list(secrets); self.seed=seed; self.training=training
-        if not self.covers or not self.secrets: raise ValueError('Empty cover or secret split')
-        self.set_epoch(0)
-    def set_epoch(self, epoch):
-        rng=random.Random(self.seed+epoch if self.training else self.seed)
-        self.order=list(range(len(self.covers))); rng.shuffle(self.order)
-        # Cycle only within the same cover split when more captures than covers.
-    def __len__(self): return len(self.secrets)
-    def __getitem__(self,i):
-        p=self.covers[self.order[i%len(self.order)]]
-        with Image.open(p) as im:
-            im=im.convert('RGB').resize((128,128),Image.Resampling.BICUBIC)
-            x=np.array(im,dtype=np.float32)/255
-        y=np.load(self.secrets[i],allow_pickle=False).astype(np.float32)
-        if y.shape!=(128,128,3): raise ValueError(f'Bad secret shape {y.shape}')
-        return torch.from_numpy(x).permute(2,0,1),torch.from_numpy(y).permute(2,0,1)
-
-
-def forward(H,R,x,y,bits):
-    x=x*2-1; y=y*2-1
-    s=H(x,y).clamp(-1,1)
-    if bits:
-        q=((s+1)*127.5).round()/127.5-1
-        s=s+(q-s).detach()  # exact 8-bit forward, straight-through gradient
-    r=R(s,return_cover_estimate=True)
-    if not isinstance(r,(tuple,list)) or len(r)!=2:
-        raise RuntimeError('V3 RevealNet must return (secret, cover_estimate) with return_cover_estimate=True; inspect hiding_reveal_v3.py')
-    r,est=r
-    return x,y,s,r,est
-
-
-def loss_fn(x,y,s,r,est,a):
-    hc=F.mse_loss(s,x); rm=F.mse_loss(r,y)
-    ce=F.mse_loss(est,x) if est is not None else rm.new_zeros(())
-    return hc+a.beta*(rm+a.cover_est_weight*ce),hc,rm
-
-
-def psnr_each(x,y):
-    return -10*torch.log10((x-y).square().flatten(1).mean(1).clamp_min(1e-12))
-
-
-def train_epoch(H,R,loader,optim,sched,device,a,epoch):
-    H.train(); R.train(); loader.dataset.set_epoch(epoch)
-    bits=a.storage_bits if epoch>=a.warmup else 0
-    sums=np.zeros(3); n=0
-    for step,(x,y) in enumerate(loader):
-        x=x.to(device); y=y.to(device)
-        optim.zero_grad(set_to_none=True)
-        result=forward(H,R,x,y,bits); losses=loss_fn(*result,a)
-        losses[0].backward(); optim.step()
-        sums+=np.array([v.detach().item() for v in losses])*len(x); n+=len(x)
-        if step%100==0: print(f'Epoch {epoch+1} step {step}/{len(loader)} loss {losses[0].item():.6f} bits={bits}',flush=True)
-    sched.step()
-    return sums/n
-
-
-class CalibratedInverse(torch.nn.Module):
-    """Batched equivalent of the verified pilot solver, using fixed SVD factors."""
-    def __init__(self,c,A,B,lmbd):
-        super().__init__()
-        for i,k in enumerate(('r','gb','gr','b')):
-            P=A@c['P1'+k]; Q=B@c['Q1'+k]; P-=P.mean(0); Q-=Q.mean(0)
-            u,s,vt=np.linalg.svd(P,full_matrices=False)
-            v,t,wt=np.linalg.svd(Q,full_matrices=False)
-            st=s[:,None]*t[None,:]
-            for name,value in [('u',u),('v',v),('vt',vt),('wt',wt),('gain',st/(st**2+lmbd))]:
-                self.register_buffer(f'{name}{i}',torch.from_numpy(value.astype(np.float32)))
-
-    def forward(self,y):
-        out=[]
-        for i,ch in enumerate((0,1,1,2)):
-            u,v,vt,wt,gain=(getattr(self,f'{name}{i}') for name in ('u','v','vt','wt','gain'))
-            z=y[:,ch]
-            z=z-z.mean(-2,keepdim=True)-z.mean(-1,keepdim=True)+z.mean((-2,-1),keepdim=True)
-            out.append(vt.T@((u.T@z@v)*gain)@wt)
-        b=torch.stack(out,dim=1).clamp_min(0)
-        rgb=torch.stack((b[:,0],(b[:,1]+b[:,2])/2,b[:,3]),dim=1)
-        lo=rgb.amin((1,2,3),keepdim=True); hi=rgb.amax((1,2,3),keepdim=True)
-        return (rgb-lo)/(hi-lo).clamp_min(1e-12)
-
-
-def balanced_visual_indices(dataset, count):
-    by_subject={}
-    # Cache preserves the capture's original relative subject folder. The
-    # manifest stores original paths; use its subject order for grouping.
-    for i,subject in enumerate(dataset.subject_ids):
-        by_subject.setdefault(subject,[]).append(i)
-    rng=random.Random(dataset.seed+99)
-    for ids in by_subject.values(): rng.shuffle(ids)
-    selected=[]
-    while len(selected)<count and any(by_subject.values()):
-        for ids in by_subject.values():
-            if ids and len(selected)<count: selected.append(ids.pop())
-    return set(selected)
-
-
-def save_panels(folder,tag,panels):
-    fig,axes=plt.subplots(2,3,figsize=(9,6))
-    for ax,(title,img) in zip(axes.flat,panels):
-        ax.imshow(img.detach().cpu().permute(1,2,0).numpy().clip(0,1));ax.set_title(title);ax.axis('off')
-    fig.tight_layout();fig.savefig(folder/f'{tag}.png',dpi=120);plt.close(fig)
-
-
-@torch.no_grad()
-def evaluate(H,R,loader,device,a,solve,folder,tag):
-    H.eval();R.eval(); sums=np.zeros(3); n=0
-    selected=balanced_visual_indices(loader.dataset,a.visuals)
-    # Evaluate the entire validation set at the intended deployment precision.
-    for x,y in loader:
-        x=x.to(device);y=y.to(device)
-        xx,yy,s,r,_=forward(H,R,x,y,a.storage_bits)
-        c=(xx+1)/2; t=(yy+1)/2; z=(s+1)/2; m=((r+1)/2).clamp(0,1)
-        clean=solve(t); recovered=solve(m)
-        sums += [psnr_each(c,z).sum().item(),psnr_each(t,m).sum().item(),psnr_each(clean,recovered).sum().item()]
-        for j in range(len(x)):
-            if n+j in selected:
-                save_panels(folder,f'{tag}_{n+j:05d}',[('Cover',c[j]),('Container',z[j]),('True measurement',t[j]),('Recovered measurement',m[j]),('Clean scene',clean[j]),('Recovered scene',recovered[j])])
-        n+=len(x)
-    return tuple(float(v/n) for v in sums)
-
-
-def png_roundtrip(x):
-    """Exact PNG encode/decode of [0,1] RGB tensor, not just rounding."""
-    images=[]
-    for img in x:
-        u8=(img.detach().cpu().permute(1,2,0).numpy().clip(0,1)*255).round().astype(np.uint8)
-        buf=io.BytesIO();Image.fromarray(u8).save(buf,format='PNG');buf.seek(0)
-        with Image.open(buf) as png: images.append(np.array(png.convert('RGB'),dtype=np.float32)/255)
-    return torch.from_numpy(np.stack(images)).permute(0,3,1,2).to(x.device)
-
-
-@torch.no_grad()
-def final_test(H,R,loader,device,a,solve,folder,c,raw_paths):
-    """Held-out subjects, float and PNG, per-image and mean PSNR/SSIM/LPIPS."""
-    import lpips
-    from skimage.metrics import structural_similarity
-    from pilot_flatcam_hnet_rnet import load_bayer,full
-    perceptual=lpips.LPIPS(net='alex').to(device).eval()
-    H.eval();R.eval();selected=balanced_visual_indices(loader.dataset,a.visuals)
-    metrics=['cover','measurement','scene_vs_clean_resize']
-    if a.test_full_reference: metrics.append('scene_vs_full')
-    fields=[f'{g}_{m}' for g in metrics for m in ('psnr','ssim','lpips')]
-    def measure(x,y):
-        ps=psnr_each(x,y).cpu().numpy()
-        xa=x.cpu().permute(0,2,3,1).numpy();ya=y.cpu().permute(0,2,3,1).numpy()
-        ss=np.array([structural_similarity(i,j,data_range=1.,channel_axis=-1) for i,j in zip(xa,ya)])
-        lp=perceptual(x*2-1,y*2-1).flatten(1).mean(1).cpu().numpy()
-        return np.stack((ps,ss,lp),axis=1)
-    totals={k:[] for k in ('float','8bit')};per_subject={k:{} for k in totals};n=0
-    with (a.output/'test_per_image.csv').open('w',newline='') as f:
-        writer=csv.writer(f);writer.writerow(['subject','capture','storage',*fields])
-        for x,y in loader:
-            x=x.to(device);y=y.to(device);clean=solve(y)
-            z=((H(x*2-1,y*2-1).clamp(-1,1)+1)/2)
-            if a.test_full_reference:
-                ref=torch.from_numpy(np.stack([full(c,load_bayer(p,c),a.lambda_reg) for p in raw_paths[n:n+len(x)]])).permute(0,3,1,2).to(device)
-            for storage,container in [('float',z),('8bit',png_roundtrip(z))]:
-                r=R(container*2-1);r=r[0] if isinstance(r,(tuple,list)) else r
-                r=((r+1)/2).clamp(0,1);scene=solve(r)
-                groups=[measure(x,container),measure(y,r),measure(clean,scene)]
-                if a.test_full_reference: groups.append(measure(ref,scene))
-                vals=np.concatenate(groups,axis=1);totals[storage].extend(vals.tolist())
-                for j,row in enumerate(vals):
-                    subject=loader.dataset.subject_ids[n+j]
-                    per_subject[storage].setdefault(subject,[]).append(row.tolist())
-                    writer.writerow([subject,str(raw_paths[n+j]),storage,*map(float,row)])
-                    if n+j in selected:
-                        save_panels(folder,f'test_{storage}_{n+j:05d}',[('Cover',x[j]),('Container',container[j]),('True measurement',y[j]),('Recovered measurement',r[j]),('Clean scene',clean[j]),('Recovered scene',scene[j])])
-            n+=len(x);f.flush()
-            if n%100<len(x): print(f'Test {n}/{len(loader.dataset)}',flush=True)
-    summary={}
-    for storage,rows in totals.items():
-        x=np.asarray(rows); macro=np.mean([np.mean(v,axis=0) for v in per_subject[storage].values()],axis=0)
-        summary[storage]={'n':len(rows),'subjects':len(per_subject[storage]),'mean':dict(zip(fields,x.mean(0).tolist())), 'std':dict(zip(fields,x.std(0,ddof=1).tolist())), 'subject_macro_mean':dict(zip(fields,macro.tolist()))}
-    (a.output/'test_metrics.json').write_text(json.dumps(summary,indent=2))
-    print('TEST:',json.dumps(summary,indent=2),flush=True)
-
-
-def main():
-    a=args_parser()
-    if min(a.epochs,a.bs,a.visuals)<1 or a.warmup<0: raise ValueError('Invalid training settings')
-    random.seed(a.seed);np.random.seed(a.seed);torch.manual_seed(a.seed)
-    if torch.cuda.is_available(): torch.cuda.manual_seed_all(a.seed)
-    from pilot_flatcam_hnet_rnet import area
-    c=loadmat(a.calib);h,w=map(int,c['cSize'].ravel());A,B=area(h),area(w)
-    subjects,files=split_subjects(a)
-    a.output.mkdir(parents=True,exist_ok=True)
-    manifest={'seed':a.seed,'subjects':subjects,'captures':{s:[str(p.relative_to(a.captures)) for p in ps] for s,ps in files.items()}}
-    mf=a.output/'split.json'
-    if mf.exists() and json.loads(mf.read_text())!=manifest: raise RuntimeError('Split changed; use a new output directory')
-    mf.write_text(json.dumps(manifest,indent=2))
-    for s in files: print(f'{s}: {len(subjects[s])} subjects, {len(files[s])} captures',flush=True)
-    cached=prepare(a,files,c,A,B)
-    if a.prepare_only: return
-    import run_stego_v3 as drv
-    device=torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-    H,R=drv.build_networks(device,'v3_global')
-    H.storage_bits=None; H.hard_forward=True
-    # Deliberately no call to load_pretrained.
-    optim=torch.optim.AdamW(list(H.parameters())+list(R.parameters()),lr=a.lr,betas=(.9,.99),weight_decay=1e-4)
-    sched=torch.optim.lr_scheduler.CosineAnnealingLR(optim,T_max=a.epochs)
-    loaders={}
-    for s in ('train','val','test'):
-        covers=sorted(p for p in (a.covers/f'{s}_cover').rglob('*') if p.is_file() and p.suffix.lower() in ('.png','.jpg','.jpeg','.bmp','.webp','.tif','.tiff'))
-        ds=Pairs(covers,cached[s],a.seed+{'train':0,'val':1,'test':2}[s],s=='train')
-        ds.subject_ids=[p.relative_to(a.captures).parts[0] for p in files[s]]
-        loaders[s]=DataLoader(ds,batch_size=a.bs,shuffle=s=='train',num_workers=a.workers,pin_memory=device.type=='cuda')
-        print(f'{s}: {len(covers)} covers, {len(ds)} pairs',flush=True)
-    solve=CalibratedInverse(c,A,B,a.lambda_reg).to(device).eval()
-    ck=a.output/'checkPoints'; ck.mkdir(exist_ok=True); vis=a.output/'visuals';vis.mkdir(exist_ok=True)
-    state=ck/'last_training_state.pth'; start=0; best=-float('inf')
-    if a.resume:
-        st=torch.load(state,map_location=device);H.load_state_dict(st['H']);R.load_state_dict(st['R']);optim.load_state_dict(st['optimizer']);sched.load_state_dict(st['scheduler']);start=st['epoch']+1;best=st['best']
-    elif state.exists(): raise FileExistsError('Existing run: use --resume or a new --output')
-    csvpath=a.output/'metrics.csv'
-    with csvpath.open('a' if a.resume else 'w',newline='') as f:
-        writer=csv.writer(f)
-        if not a.resume:writer.writerow(['epoch','train_total','train_cover_mse','train_measurement_mse','val_cover_psnr','val_measurement_psnr','val_scene_psnr'])
-        for e in range(start,a.epochs):
-            losses=train_epoch(H,R,loaders['train'],optim,sched,device,a,e)
-            v=evaluate(H,R,loaders['val'],device,a,solve,vis,f'val_epoch_{e+1:03d}')
-            writer.writerow([e+1,*losses,*v]);f.flush();print(f'VAL {e+1}: cover {v[0]:.3f}, measurement {v[1]:.3f}, scene {v[2]:.3f}',flush=True)
-            # Select on scene PSNR across all validation captures, at deployment precision.
-            if v[2]>best:
-                best=v[2];torch.save(H.state_dict(),ck/'netH.pth');torch.save(R.state_dict(),ck/'netR.pth')
-            tmp=state.with_suffix('.tmp');torch.save(dict(H=H.state_dict(),R=R.state_dict(),optimizer=optim.state_dict(),scheduler=sched.state_dict(),epoch=e,best=best),tmp);os.replace(tmp,state)
-    H.load_state_dict(torch.load(ck/'netH.pth',map_location=device));R.load_state_dict(torch.load(ck/'netR.pth',map_location=device))
-    final_test(H,R,loaders['test'],device,a,solve,vis,c,files['test'])
-
-if __name__=='__main__': main()
