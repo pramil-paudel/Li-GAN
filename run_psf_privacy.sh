@@ -1,6 +1,4 @@
-
 #!/bin/bash
-
 #SBATCH --job-name=psf_privacy
 #SBATCH --partition=intel
 #SBATCH --nodes=1
