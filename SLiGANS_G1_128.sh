@@ -21,4 +21,5 @@ nvidia-smi
 #python3 -u evaluate_psf_direct.py
 #python3 -u evaluate_psf_v7_metrics.py
 #python3 -u pilot_flatcam_hnet_rnet.py --calib ./flatcam_calibdata.mat
-python3 -u train_flatcam_v3.py --storage-bits 0
+#python3 -u train_flatcam_v3.py --storage-bits 0
+python3 -u train_flatcam_v3.py --storage-bits 8 --beta 1.0 --output training/flatcam_global_8bit_beta10
