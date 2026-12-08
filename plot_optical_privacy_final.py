@@ -2,6 +2,9 @@
 """Create publication-ready optical privacy figures with clean styling.
 
 Usage:
+    python3 plot_optical_privacy_clean.py
+
+Optional overrides:
     python3 plot_optical_privacy_clean.py --simulated simulated.csv --physical physical.csv --output figures
 """
 from __future__ import annotations
@@ -14,6 +17,12 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+
+# Default paths relative to the script (place it in Li-GAN/).
+PROJECT_ROOT = Path(__file__).resolve().parent
+SIMULATED_CSV = PROJECT_ROOT / 'results/psf_privacy_imagenet/metrics.csv'
+PHYSICAL_CSV = PROJECT_ROOT / 'results/flatcam_psf_privacy/metrics.csv'
+OUTPUT_DIR = PROJECT_ROOT / 'results/optical_privacy_figures'
 
 METRICS = ['psnr', 'ssim', 'lpips']
 YLABELS = {'psnr': 'PSNR (dB)', 'ssim': 'SSIM', 'lpips': 'LPIPS'}
@@ -132,7 +141,7 @@ def plot_fig1(summary: pd.DataFrame, outdir: Path, dpi: int) -> None:
 
             for ds in DATASETS:
                 vals = [lookup(summary, ds, 'clean', cond, metric) for cond in conditions]
-                means = [v[0] for v in vals]
+                means = [v[0] if np.isfinite(v[0]) else np.nan for v in vals]
                 stds = [v[1] for v in vals]
                 ax.plot(positions, means, color=COLORS[ds], marker=MARKERS[ds],
                         linewidth=1.5, markersize=4)
@@ -143,6 +152,9 @@ def plot_fig1(summary: pd.DataFrame, outdir: Path, dpi: int) -> None:
             style_axis(ax, metric)
             title = f'({chr(97 + r*3 + c)}) {row_title}: {YLABELS[metric].replace(" (dB)", "")}'
             ax.set_title(title, loc='left', pad=3)
+            if metric == 'psnr':
+                ax.text(0.02, 0.98, '0: infinite PSNR', transform=ax.transAxes,
+                        va='top', fontsize=6.5, color='#555555')
 
     add_line_legend(fig)
     for ext in ['png', 'pdf']:
@@ -274,19 +286,29 @@ def main() -> None:
     parser.add_argument('--simulated', type=Path, help='Raw simulated metrics CSV')
     parser.add_argument('--physical', type=Path, help='Raw physical metrics CSV')
     parser.add_argument('--expected-samples', type=int, default=100)
-    parser.add_argument('--output', type=Path, default=Path('optical_privacy_clean'))
+    parser.add_argument('--output', type=Path, default=OUTPUT_DIR)
     parser.add_argument('--dpi', type=int, default=600)
     args = parser.parse_args()
 
+    if args.input and (args.simulated or args.physical):
+        parser.error('Use --input alone, or raw CSV inputs')
+    if args.input:
+        paths = [args.input]
+    else:
+        args.simulated = args.simulated or SIMULATED_CSV
+        args.physical = args.physical or PHYSICAL_CSV
+        paths = [args.simulated, args.physical]
+    for path in paths:
+        if not path.is_file():
+            parser.error(f'Missing input: {path}')
+        print(f'Input: {path}')
     setup_style()
-    args.output.mkdir(parents=True, exist_ok=True)
-    if args.input and not (args.simulated or args.physical):
+    if args.input:
         df = load_data(args.input)
-    elif not args.input and args.simulated and args.physical:
+    else:
         df = pd.concat([load(args.simulated, DATASETS[0], 'v7', 'rgb', args.expected_samples),
                         load(args.physical, DATASETS[1], 'calibrated_svd', 'full', args.expected_samples)], ignore_index=True)
-    else:
-        parser.error('Provide --simulated and --physical, or --input alone')
+    args.output.mkdir(parents=True, exist_ok=True)
     summary = summarise(df)
     df.to_csv(args.output / 'per_sample_metrics.csv', index=False)
     summary.to_csv(args.output / 'summary_statistics.csv', index=False)
