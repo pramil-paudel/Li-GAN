@@ -1,144 +1,37 @@
 #!/usr/bin/env python3
+"""Evaluate three simulated-data architectures using identical storage and reconstruction.
+Defaults to selected Global checkpoint on all three datasets. No PSF mismatch or steganalysis training.
 """
-evaluate_v3.py
-==============
-
-Everything that can be measured on a trained run without training a
-detector. Runs with no arguments; settings below. Put it next to
-run_stego_v3.py (it imports the driver's network builder).
-
-    python3 evaluate_v3.py
-
-For each run in RUNS and each dataset in DATASETS (test split):
-
- 1. FIDELITY        container vs cover: PSNR / SSIM / LPIPS
-                    recovered measurement vs true measurement: PSNR / SSIM
-                    reconstructed scene vs true scene (V7, correct PSF):
-                    PSNR / SSIM, next to the ceiling (scene reconstructed
-                    from the TRUE measurement)
- 2. STORAGE AND     the container is distorted before the reveal network
-    DISTORTION      reads it: float (none), 16-bit, 8-bit, JPEG 95/90/75,
-                    Gaussian noise sigma 1 and 2 (8-bit units, then 8-bit)
- 3. PSF KEY         recovered (and true) measurements reconstructed with
-                    the correct PSF and with wrong ones: another MLS state,
-                    random binary masks, and the correct PSF perturbed by
-                    noise (key tolerance)
- 4. DIAGNOSTICS     residual size (8-bit steps), fraction of values changed,
-                    2x2 sublattice spread (PixelShuffle signature), residual
-                    band split vs the cover's
- 5. EXPORTS         8-bit cover / container PNGs for SRNet, an example
-                    figure, and CSV + text tables
-
-OUTPUT  (inside the run folder the driver created)
-    training/<BASE_NAME>_<SECRET_TYPE>__<variant>/evaluation/
-        report.txt            all tables
-        fidelity.csv  storage.csv  key.csv  diagnostics.csv
-        figures/<dataset>_examples.png
-        srnet_png/<dataset>/{cover,stego}/00000.png ...
-"""
-
-import csv
-import importlib
-import io
-import os
-import sys
-import time
-
+import argparse, csv, io, json, importlib, hashlib, os
+from datetime import datetime
+from pathlib import Path
 import numpy as np
 import torch
-
-# ══════════════════════════════════════════════════════════════
-#  SETTINGS
-# ══════════════════════════════════════════════════════════════
-# Arms to evaluate. The run folder comes from run_stego_v3.py's settings:
-#     <OUTPUT_ROOT>/<BASE_NAME>_<SECRET_TYPE>__<variant>
-# and results are written to <run folder>/evaluation/.
-# For a run trained under another name, give its folder as run_dir.
-RUNS = [
-    dict(variant="v3_global"),
-    # dict(variant="baseline", run_dir="./training/div2k_testing_new_architecture__baseline"),
-]
-
-# Test sets. Both have *_cover, *_secret (RGB scene) and *_secret_lensless (.npy).
-DATASETS = [
-    ("imagenet", "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/IMAGENET_STEGO_SUBSET/"),
-    ("div2k",    "/scratch/p522p287/DATA/STEN_DATA_LENSLESS/DIV2K_STEN/"),
-]
-SPLIT        = "test"       # "test" | "validation"
-MAX_IMAGES   = 500          # per dataset (0 = all); scene reconstruction runs on CPU
-BATCH_SIZE   = 8
-EXPORT_PNG   = 500          # 8-bit cover/container pairs written for SRNet (0 = none)
-N_FIGURE     = 6            # examples in the figure
-EVAL_SUBDIR  = "evaluation"   # results folder inside each run folder
-
-# Distortions applied to the container before the reveal network.
-DISTORTIONS = ["float", "16bit", "8bit", "jpeg95", "jpeg90", "jpeg75", "noise1", "noise2"]
-
-# Wrong PSF keys. "correct" is always evaluated first.
-KEY_SEED = 0
-WRONG_KEYS = [
-    "mls_other_state",      # MLS sequence from a different shift-register state
-    "random_mask_1",        # random binary mask, same size and fill
-    "random_mask_2",
-    "psf_noise_1pct",       # correct PSF + Gaussian noise, 1% of its std
-    "psf_noise_10pct",      # 10%
-]
-
-# Lensless converter module (same as stego_run_two.py imports).
-CONVERTER_MODULES = ("lensless.lenslessThree", "LenslessConverterThree", "lenslessThree")
-
-# ══════════════════════════════════════════════════════════════
-
-import run_stego_v3 as drv                               # build_networks
-from stego_run_two import load_folders, batch_psnr, batch_ssim, batch_lpips, to_01
+from PIL import Image
+from pytorch_msssim import ssim
+import lpips
+import run_stego_v3 as drv
+from stego_run_two import load_folders, to_01
 from hiding_reveal_v2 import phase_statistics, band_split
-
-lc = None
-for _m in CONVERTER_MODULES:
-    try:
-        lc = importlib.import_module(_m)
-        break
-    except ImportError:
-        continue
-if lc is None:
-    sys.exit(f"could not import the lensless converter from any of {CONVERTER_MODULES}")
+# Edit these settings to evaluate a different trained model with no CLI arguments.
+PROJECT_ROOT = Path("/home/p522p287/scratch/CODE/Li-GAN")
+DATA_ROOT = Path("/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS")
+SELECTED_VARIANT = "v3_global"
+SELECTED_RUN_DIR = PROJECT_ROOT / "training/new_hiding_and_revealing_network_global_imagenet_lensless__v3_global"
+COCO_ROOT = str(DATA_ROOT / "STEN_DATA_COCO_SUBSET")
 
 
-# ──────────────────────────────────────────────────────────
-#  Networks
-# ──────────────────────────────────────────────────────────
-def load_state(net, path):
-    sd = torch.load(path, map_location="cpu")
-    sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
-    net.load_state_dict(sd, strict=True)
 
+DISTORTIONS = ["float","16bit","8bit","jpeg95","jpeg90","jpeg75","noise1","noise2"]
 
-def run_folder(run):
-    if run.get("run_dir"):
-        return run["run_dir"]
-    return os.path.join(drv.OUTPUT_ROOT, f"{drv.BASE_NAME}_{drv.SECRET_TYPE}__{run['variant']}")
+def png_roundtrip(c):
+    u8=((c.clamp(-1,1)+1)*127.5).round().byte().permute(0,2,3,1).cpu().numpy()
+    result=[]
+    for im in u8:
+        buf=io.BytesIO(); Image.fromarray(im).save(buf,format="PNG"); buf.seek(0)
+        with Image.open(buf) as img: result.append(np.array(img.convert("RGB")))
+    return torch.from_numpy(np.stack(result)).permute(0,3,1,2).to(c.device).float()/127.5-1
 
-
-def load_run(run, device):
-    H, R = drv.build_networks(device, run["variant"])
-    ck = os.path.join(run_folder(run), "checkPoints")
-    load_state(H, os.path.join(ck, "netH.pth"))
-    load_state(R, os.path.join(ck, "netR.pth"))
-    H.eval(); R.eval()
-    if hasattr(H, "storage_bits"):          # v3: float container; distortions applied here
-        H.storage_bits = None
-        H.hard_forward = True
-    return H, R
-
-
-def reveal(R, c):
-    out = R(c)
-    return out[0] if isinstance(out, tuple) else out
-
-
-# ──────────────────────────────────────────────────────────
-#  Distortions (container in [-1, 1])
-# ──────────────────────────────────────────────────────────
 def quantize(c, bits):
     L = 2 ** bits - 1
     return torch.round((c.clamp(-1, 1) + 1) * L / 2) * 2 / L - 1
@@ -163,7 +56,7 @@ def distort(c, name, gen):
     if name == "16bit":
         return quantize(c, 16)
     if name == "8bit":
-        return quantize(c, 8)
+        return png_roundtrip(c)
     if name.startswith("jpeg"):
         return jpeg(c, int(name[4:]))
     if name.startswith("noise"):
@@ -173,288 +66,166 @@ def distort(c, name, gen):
     raise ValueError(name)
 
 
-# ──────────────────────────────────────────────────────────
-#  PSF keys (swap the converter's cached PSF)
-# ──────────────────────────────────────────────────────────
-def psf_from_mask(mask_vec):
-    interp = lc.generate_interp_matrix(lc.depthList, lc.locSensor, lc.locMask,
-                                       lc.unitMask, lc.numSensorPix, lc.numMaskPix)[:, :, 0]
-    v = np.asarray(mask_vec, dtype=np.float64).reshape(-1, 1)
-    return interp @ (v @ v.T) @ interp.T
 
+def converter():
+    for name in ("lensless.lenslessThree","LenslessConverterThree","lenslessThree"):
+        try: return importlib.import_module(name)
+        except ImportError: continue
+    raise ImportError("Missing lensless converter")
 
-def install_psf(psf):
-    full_len = lc.numSensorPix + lc.numScenePix - 1
-    psf_fft = np.fft.fft2(psf, s=(full_len, full_len))
-    power = np.abs(psf_fft) ** 2
-    lam = lc.WIENER_FRACTION * power.max()
-    lc._psf_cache.clear()
-    lc._psf_cache.update(psf=psf, psf_fft=psf_fft, full_len=full_len,
-                         wiener_denom=power + lam, **{"lambda": lam})
+def reconstruct(lc, m):
+    return lc.partial_reconstruct_tensor_rev_V7_128(m.cpu()).cpu().clamp(0,1)
 
+def metrics(a,b,lp,device):
+    a,b=a.to(device).float().clamp(0,1),b.to(device).float().clamp(0,1)
+    if a.shape!=b.shape: raise ValueError(f"Metric shape mismatch: {a.shape} vs {b.shape}")
+    ps=-10*torch.log10((a-b).square().flatten(1).mean(1)+1e-10)
+    ss=ssim(a,b,data_range=1.,size_average=False)
+    ls=lp(a*2-1,b*2-1).flatten(1).mean(1)
+    return torch.stack([ps,ss,ls],1).cpu().numpy()
 
-def make_key(name, correct_psf, rng):
-    from scipy.signal import max_len_seq
-    m = int(np.log2(lc.numMaskPix + 1))
-    if name == "correct":
-        return correct_psf
-    if name == "mls_other_state":
-        state = np.zeros(m, dtype=np.int8); state[0] = 1      # default state is all ones
-        return psf_from_mask(max_len_seq(m, state=state)[0])
-    if name.startswith("random_mask"):
-        ref = max_len_seq(m)[0]
-        v = (rng.random(ref.size) < ref.mean()).astype(np.float64)
-        return psf_from_mask(v)
-    if name.startswith("psf_noise"):
-        frac = float(name.split("_")[-1].replace("pct", "")) / 100.0
-        return correct_psf + frac * correct_psf.std() * rng.standard_normal(correct_psf.shape)
-    raise ValueError(name)
+def hash_file(p):
+    h=hashlib.sha256()
+    with open(p,"rb") as f:
+        for b in iter(lambda:f.read(1024*1024),b""): h.update(b)
+    return h.hexdigest()
 
+def write_csv(path,rows):
+    if not rows: return
+    with path.open("w",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
 
-def reconstruct(meas01, chunk=16):
-    """(N,3,128,128) measurement in [0,1] -> scene in [0,1], current PSF."""
-    outs = []
-    for i in range(0, meas01.shape[0], chunk):
-        outs.append(lc.partial_reconstruct_tensor_rev_V7_128(meas01[i:i + chunk]).cpu())
-    return torch.cat(outs)
+def summarize(rows,keys):
+    groups={}
+    for r in rows: groups.setdefault(tuple(r[k] for k in keys),[]).append(r)
+    result=[]
+    for k,rs in groups.items():
+        row=dict(zip(keys,k)); row["n"]=len(rs)
+        for field in rs[0]:
+            if field in keys or field=="sample": continue
+            vals=np.array([r[field] for r in rs],dtype=float)
+            row[field]=float(vals.mean()); row[field+"_std"]=float(vals.std(ddof=1)) if len(vals)>1 else None
+        result.append(row)
+    return result
 
-
-def scores(pred01, ref01, chunk=64):
-    p, s = [], []
-    for i in range(0, pred01.shape[0], chunk):
-        a, b = pred01[i:i + chunk], ref01[i:i + chunk]
-        p.append(batch_psnr(a, b) * a.shape[0])
-        s.append(batch_ssim(a, b) * a.shape[0])
-    n = pred01.shape[0]
-    return sum(p) / n, sum(s) / n
-
-
-# ──────────────────────────────────────────────────────────
-#  Evaluation of one run on one dataset
-# ──────────────────────────────────────────────────────────
 @torch.no_grad()
-def evaluate(run, H, R, ds_name, ds_dir, device, out_dir):
-    loaders = load_folders(ds_dir, BATCH_SIZE, 0, secret_mode="lensless")
-    cov_l, sec_l = (loaders[4], loaders[5]) if SPLIT == "test" else (loaders[2], loaders[3])
-
-    gen = torch.Generator().manual_seed(0)
-    acc = {d: dict(cp=0.0, cs=0.0, cl=0.0, mp=0.0, ms=0.0) for d in DISTORTIONS}
-    rev_store = {d: [] for d in DISTORTIONS}
-    gt_meas, gt_scene, fig_cov, fig_cont = [], [], [], []
-    diag = dict(resid=0.0, changed=0.0, phase_rel=0.0, rlow=0.0, rmid=0.0, rhigh=0.0,
-                clow=0.0, cmid=0.0, chigh=0.0)
-    png_dir = os.path.join(out_dir, "srnet_png", ds_name)
-    if EXPORT_PNG:
-        os.makedirs(os.path.join(png_dir, "cover"), exist_ok=True)
-        os.makedirs(os.path.join(png_dir, "stego"), exist_ok=True)
-    from PIL import Image
-
-    n = 0
-    for cb, sb in zip(cov_l, sec_l):
-        cover01 = (cb[0] if isinstance(cb, (list, tuple)) else cb).to(device).clamp(0, 1)
-        meas01 = sb[0].to(device).clamp(0, 1)
-        scene01 = sb[1].clamp(0, 1)
-        if MAX_IMAGES and n + cover01.shape[0] > MAX_IMAGES:
-            k = MAX_IMAGES - n
-            cover01, meas01, scene01 = cover01[:k], meas01[:k], scene01[:k]
-        bs = cover01.shape[0]
-        if bs == 0:
-            break
-
-        cover = cover01 * 2 - 1
-        cont = H(cover, meas01 * 2 - 1)
-
-        for d in DISTORTIONS:
-            c = distort(cont, d, gen)
-            rev = reveal(R, c)
-            acc[d]["cp"] += batch_psnr(to_01(c), cover01) * bs
-            acc[d]["cs"] += batch_ssim(to_01(c), cover01) * bs
-            acc[d]["cl"] += batch_lpips(to_01(c), cover01, device) * bs
-            acc[d]["mp"] += batch_psnr(to_01(rev), meas01) * bs
-            acc[d]["ms"] += batch_ssim(to_01(rev), meas01) * bs
-            rev_store[d].append(to_01(rev).cpu())
-
-        # diagnostics on the float container
-        r = (cont - cover)
-        diag["resid"] += float((r * 127.5).pow(2).mean().sqrt()) * bs
-        diag["changed"] += float(((r * 127.5).abs() >= 0.5).float().mean()) * bs
-        diag["phase_rel"] += phase_statistics(cont, cover)["relative_spread"] * bs
-        br, bc = band_split(r), band_split(cover)
-        for k_ in ("low", "mid", "high"):
-            diag["r" + k_] += br[k_] * bs
-            diag["c" + k_] += bc[k_] * bs
-
-        gt_meas.append(meas01.cpu()); gt_scene.append(scene01.cpu())
-        if len(fig_cov) * BATCH_SIZE < N_FIGURE:
-            fig_cov.append(cover01.cpu()); fig_cont.append(to_01(cont).cpu())
-
-        if EXPORT_PNG:
-            c8 = ((quantize(cont, 8) + 1) * 127.5).round().byte().permute(0, 2, 3, 1).cpu().numpy()
-            v8 = (cover01 * 255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
-            for i in range(bs):
-                j = n + i
-                if j >= EXPORT_PNG:
-                    break
-                Image.fromarray(v8[i]).save(os.path.join(png_dir, "cover", f"{j:05d}.png"))
-                Image.fromarray(c8[i]).save(os.path.join(png_dir, "stego", f"{j:05d}.png"))
-
-        n += bs
-        if MAX_IMAGES and n >= MAX_IMAGES:
-            break
-
-    gt_meas = torch.cat(gt_meas); gt_scene = torch.cat(gt_scene)
-    for d in DISTORTIONS:
-        rev_store[d] = torch.cat(rev_store[d])
-        for k_ in acc[d]:
-            acc[d][k_] /= n
-    for k_ in diag:
-        diag[k_] /= n
-
-    # ---- scene reconstruction, correct PSF ----
-    correct_psf = lc._get_psf_fft()["psf"].copy()
-    t0 = time.time()
-    ceiling = scores(reconstruct(gt_meas), gt_scene)
-    scene = {}
-    for d in DISTORTIONS:
-        scene[d] = scores(reconstruct(rev_store[d]), gt_scene)
-    print(f"    scene reconstruction (correct PSF): {time.time() - t0:.0f}s")
-
-    # ---- PSF key test ----
-    rng = np.random.default_rng(KEY_SEED)
-    key_rows = [("correct", ceiling, scene["float"])]
-    fig_wrong = None
-    try:
-        for key in WRONG_KEYS:
-            install_psf(make_key(key, correct_psf, rng))
-            rec_rev = reconstruct(rev_store["float"])
-            key_rows.append((key, scores(reconstruct(gt_meas), gt_scene),
-                             scores(rec_rev, gt_scene)))
-            if fig_wrong is None and key.startswith("random_mask"):
-                fig_wrong = rec_rev[:N_FIGURE]
-    finally:
-        install_psf(correct_psf)                     # always restore the real key
-
-    # ---- figure ----
-    try:
-        fig_path = os.path.join(out_dir, "figures", f"{ds_name}_examples.png")
-        os.makedirs(os.path.dirname(fig_path), exist_ok=True)
-        make_figure(torch.cat(fig_cov)[:N_FIGURE], torch.cat(fig_cont)[:N_FIGURE],
-                    gt_scene[:N_FIGURE], gt_meas[:N_FIGURE], rev_store["float"][:N_FIGURE],
-                    reconstruct(rev_store["float"][:N_FIGURE]), fig_wrong, fig_path)
-    except Exception as e:
-        print(f"    [figure skipped: {e}]")
-
-    return dict(n=n, acc=acc, scene=scene, ceiling=ceiling, keys=key_rows, diag=diag)
-
-
-def make_figure(cov, cont, scene, meas, rev, rec, rec_wrong, path):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    diff = (cont - cov).abs()
-    diff = diff / diff.amax(dim=(1, 2, 3), keepdim=True).clamp_min(1e-8)
-    rows = [("Cover", cov), ("Container", cont), ("|Container - Cover| (scaled)", diff),
-            ("Secret scene", scene), ("Secret measurement", meas),
-            ("Recovered measurement", rev), ("Reconstruction, correct PSF", rec)]
-    if rec_wrong is not None:
-        rows.append(("Reconstruction, wrong PSF", rec_wrong))
-    k = cov.shape[0]
-    fig, axes = plt.subplots(len(rows), k, figsize=(2.0 * k, 2.0 * len(rows)), dpi=130)
-    axes = np.atleast_2d(axes)
-    for i, (title, t) in enumerate(rows):
-        for j in range(k):
-            ax = axes[i, j]
-            ax.imshow(t[j].permute(1, 2, 0).clamp(0, 1).numpy())
-            ax.set_xticks([]); ax.set_yticks([])
-            if j == 0:
-                ax.set_ylabel(title, fontsize=7, rotation=0, ha="right", va="center")
-    fig.tight_layout()
-    fig.savefig(path, bbox_inches="tight")
-    plt.close(fig)
-
-
-# ──────────────────────────────────────────────────────────
-#  Reporting
-# ──────────────────────────────────────────────────────────
-def report(run, results, out_dir):
-    lines = [f"Run: {run['variant']}   {run_folder(run)}   secret: {drv.SECRET_TYPE}", ""]
-    fid, sto, key, dia = [], [], [], []
-    for ds, r in results.items():
-        a, s, c = r["acc"]["float"], r["scene"]["float"], r["ceiling"]
-        lines += [f"== {ds} ({SPLIT}, {r['n']} images) ==", "",
-                  "1. Fidelity (float container)",
-                  f"   container vs cover      PSNR {a['cp']:6.2f} dB   SSIM {a['cs']:.4f}   LPIPS {a['cl']:.4f}",
-                  f"   recovered measurement   PSNR {a['mp']:6.2f} dB   SSIM {a['ms']:.4f}",
-                  f"   reconstructed scene     PSNR {s[0]:6.2f} dB   SSIM {s[1]:.4f}",
-                  f"   ceiling (true meas.)    PSNR {c[0]:6.2f} dB   SSIM {c[1]:.4f}", ""]
-        fid.append([ds, r["n"], a["cp"], a["cs"], a["cl"], a["mp"], a["ms"], s[0], s[1], c[0], c[1]])
-
-        lines += ["2. Storage and distortion of the container",
-                  f"   {'container':>9} {'cover PSNR':>11} {'meas PSNR':>10} {'scene PSNR':>11} {'scene SSIM':>11}"]
-        for d in DISTORTIONS:
-            a_, s_ = r["acc"][d], r["scene"][d]
-            lines.append(f"   {d:>9} {a_['cp']:11.2f} {a_['mp']:10.2f} {s_[0]:11.2f} {s_[1]:11.4f}")
-            sto.append([ds, d, a_["cp"], a_["cs"], a_["mp"], a_["ms"], s_[0], s_[1]])
-        lines.append("")
-
-        lines += ["3. PSF key (scene reconstruction)",
-                  f"   {'key':>16} {'from true meas.':>16} {'from recovered':>15}"]
-        for name, gt, rv in r["keys"]:
-            lines.append(f"   {name:>16} {gt[0]:13.2f} dB {rv[0]:12.2f} dB")
-            key.append([ds, name, gt[0], gt[1], rv[0], rv[1]])
-        lines.append("")
-
-        g = r["diag"]
-        lines += ["4. Diagnostics (float container)",
-                  f"   residual RMS                {g['resid']:.3f} 8-bit steps",
-                  f"   values changed (>=0.5 step) {g['changed']:.4f}",
-                  f"   2x2 sublattice spread       {g['phase_rel']:.4f}  (relative; 0 = no lattice)",
-                  f"   residual band low/mid/high  {g['rlow']:.3f} / {g['rmid']:.3f} / {g['rhigh']:.3f}",
-                  f"   cover band low/mid/high     {g['clow']:.3f} / {g['cmid']:.3f} / {g['chigh']:.3f}", ""]
-        dia.append([ds, g["resid"], g["changed"], g["phase_rel"], g["rlow"], g["rmid"], g["rhigh"]])
-
-    def wcsv(name, header, rows):
-        with open(os.path.join(out_dir, name), "w", newline="") as f:
-            w = csv.writer(f); w.writerow(header); w.writerows(rows)
-
-    wcsv("fidelity.csv", ["dataset", "n", "cover_psnr", "cover_ssim", "cover_lpips",
-                          "meas_psnr", "meas_ssim", "scene_psnr", "scene_ssim",
-                          "ceiling_psnr", "ceiling_ssim"], fid)
-    wcsv("storage.csv", ["dataset", "container", "cover_psnr", "cover_ssim",
-                         "meas_psnr", "meas_ssim", "scene_psnr", "scene_ssim"], sto)
-    wcsv("key.csv", ["dataset", "key", "scene_psnr_true_meas", "scene_ssim_true_meas",
-                     "scene_psnr_recovered", "scene_ssim_recovered"], key)
-    wcsv("diagnostics.csv", ["dataset", "residual_rms_steps", "changed_fraction",
-                             "sublattice_spread", "resid_low", "resid_mid", "resid_high"], dia)
-    text = "\n".join(lines)
-    with open(os.path.join(out_dir, "report.txt"), "w") as f:
-        f.write(text + "\n")
-    print("\n" + text)
-
+def evaluate(H,R,lc,lp,ds,path,args,device,out):
+    loaders=load_folders(str(path),args.bs,0,secret_mode="lensless")
+    cov_l,sec_l=loaders[4:6]
+    if len(cov_l.dataset)!=len(sec_l.dataset): raise ValueError("Unequal paired test lengths")
+    # load_folders truncates to minimum; explicitly audit original dataset counts.
+    if len(cov_l.dataset.dataset)!=len(sec_l.dataset.dataset): raise ValueError(f"Unequal source test counts: {ds}")
+    if len(cov_l.dataset)==0: raise ValueError(f"Empty test split: {ds}")
+    gen=torch.Generator().manual_seed(args.seed)
+    rows=[]; diag=[]; refs=[]; manifest=[]; examples=[]; n=0
+    for cb,sb in zip(cov_l,sec_l):
+        c=(cb[0] if isinstance(cb,(tuple,list)) else cb).to(device).clamp(0,1)
+        y,x=sb[0].to(device).clamp(0,1),sb[1].clamp(0,1)
+        k=min(len(c),args.max_images-n) if args.max_images else len(c)
+        if k<=0: break
+        c,y,x=c[:k],y[:k],x[:k]
+        if c.shape!=y.shape or c.shape[-2:]!=(128,128): raise ValueError("Expected matching 128x128 RGB/measurement tensors")
+        raw=H(c*2-1,y*2-1).clamp(-1,1)
+        clean=reconstruct(lc,y); ref=metrics(clean,x,lp,device)
+        for i in range(k):
+            j=n+i
+            cv=cov_l.dataset.dataset.samples[cov_l.dataset.indices[j]][0]
+            sv=sec_l.dataset.dataset.npy_files[sec_l.dataset.indices[j]]
+            manifest.append(dict(dataset=ds,sample=j,cover=str(cv),measurement=str(sv)))
+            refs.append(dict(dataset=ds,sample=j,clean_psnr=float(ref[i,0]),clean_ssim=float(ref[i,1]),clean_lpips=float(ref[i,2])))
+            # Per-image diagnostics (RMS and threshold fraction, not actual changed count).
+            r=raw[i:i+1]-(c[i:i+1]*2-1)
+            br,bc=band_split(r),band_split(c[i:i+1]*2-1)
+            diag.append(dict(dataset=ds,sample=j,residual_rms_steps=float((r*127.5).square().mean().sqrt()),
+                fraction_ge_half_step=float(((r*127.5).abs()>=.5).float().mean()),
+                actual_changed_fraction=float((quantize(raw[i:i+1],8)!=quantize(c[i:i+1]*2-1,8)).float().mean()),
+                sublattice_spread=float(phase_statistics(raw[i:i+1],c[i:i+1]*2-1)["relative_spread"]),
+                **{"resid_"+a:float(br[a]) for a in ("low","mid","high")},**{"cover_"+a:float(bc[a]) for a in ("low","mid","high")}))
+        for d in args.conditions:
+            z=distort(raw,d,gen); rev=R(z); rev=rev[0] if isinstance(rev,tuple) else rev
+            yhat=to_01(rev); xhat=reconstruct(lc,yhat)
+            cs=metrics(to_01(z),c,lp,device); ms=metrics(yhat,y,lp,device); xs=metrics(xhat,x,lp,device)
+            for i in range(k):
+                rows.append(dict(dataset=ds,container=d,sample=n+i,cover_psnr=float(cs[i,0]),cover_ssim=float(cs[i,1]),cover_lpips=float(cs[i,2]),
+                    meas_psnr=float(ms[i,0]),meas_ssim=float(ms[i,1]),meas_lpips=float(ms[i,2]),scene_psnr=float(xs[i,0]),scene_ssim=float(xs[i,1]),scene_lpips=float(xs[i,2]),
+                    reconstruction_penalty=float(ref[i,0]-xs[i,0])))
+                if d=="8bit" and len(examples)<args.examples:
+                    examples.append([c[i].cpu(),to_01(z[i]).cpu(),y[i].cpu(),yhat[i].cpu(),x[i].cpu(),clean[i],xhat[i]])
+                if d=="8bit" and n+i<args.export_png:
+                    for folder,t in (("cover",c[i]),("stego",to_01(z[i]))):
+                        dest=out/"srnet_png"/ds/folder; dest.mkdir(parents=True,exist_ok=True)
+                        Image.fromarray((t.clamp(0,1)*255).round().byte().permute(1,2,0).cpu().numpy()).save(dest/f"{n+i:05d}.png")
+        n+=k
+        if args.max_images and n>=args.max_images: break
+    if not n: raise RuntimeError("No samples evaluated")
+    if examples:
+        import matplotlib; matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        labels=["Cover","8-bit stego","Measurement","Recovered measurement","Original scene","Clean reconstruction","Recovered scene"]
+        fig,axs=plt.subplots(len(examples),7,figsize=(7.05,len(examples)*1.1),squeeze=False)
+        for i,ex in enumerate(examples):
+            for j,t in enumerate(ex):
+                axs[i,j].imshow(t.permute(1,2,0).clamp(0,1)); axs[i,j].axis("off")
+                if i==0: axs[i,j].set_title(labels[j].replace(" ","\n",1),fontsize=6)
+        fig.tight_layout(pad=.3); fig.savefig(out/f"{ds}_examples.pdf"); fig.savefig(out/f"{ds}_examples.png",dpi=600); plt.close(fig)
+    return rows,diag,refs,manifest
 
 def main():
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    if drv.SECRET_TYPE != "lensless":
-        sys.exit("evaluate_v3.py needs SECRET_TYPE = 'lensless' in run_stego_v3.py "
-                 "(scene reconstruction and the PSF key test use the lensless measurement).")
-    for run in RUNS:
-        rd = run_folder(run)
-        if not os.path.isdir(os.path.join(rd, "checkPoints")):
-            print(f"\n[skip] no checkpoints in {rd}")
-            continue
-        out_dir = os.path.join(rd, EVAL_SUBDIR)
-        os.makedirs(out_dir, exist_ok=True)
-        print(f"\n### {run['variant']}  ->  {out_dir}")
-        H, R = load_run(run, device)
-        results = {}
-        for ds_name, ds_dir in DATASETS:
-            print(f"  dataset {ds_name}: {ds_dir}")
-            results[ds_name] = evaluate(run, H, R, ds_name, ds_dir, device, out_dir)
-        report(run, results, out_dir)
-        del H, R
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-
-if __name__ == "__main__":
-    main()
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--variant",nargs="+",choices=drv.VARIANTS,default=[SELECTED_VARIANT])
+    p.add_argument("--name",default=drv.BASE_NAME+"_lensless")
+    p.add_argument("--run-dir", help="Exact trained model folder (single variant only)")
+    p.add_argument("--imagenet",default=str(DATA_ROOT / "IMAGENET_STEGO_SUBSET"))
+    p.add_argument("--div2k",default=str(DATA_ROOT / "DIV2K_STEN"))
+    p.add_argument("--coco",default=COCO_ROOT,help="COCO root with train/validation/test cover, secret and secret_lensless folders")
+    p.add_argument("--datasets",nargs="+",choices=["imagenet","div2k","coco"],default=["imagenet","div2k","coco"])
+    p.add_argument("--conditions",nargs="+",choices=DISTORTIONS,default=DISTORTIONS)
+    p.add_argument("--storage-bits",type=int,choices=[0,8],default=0,help="Select checkpoint family; evaluation tests all storage formats")
+    p.add_argument("--bs",type=int,default=8); p.add_argument("--max-images",type=int,default=500)
+    p.add_argument("--export-png",type=int,default=0); p.add_argument("--examples",type=int,default=4); p.add_argument("--seed",type=int,default=0)
+    p.add_argument("--output",default=None)
+    a=p.parse_args(); device=torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    if a.bs<1 or min(a.max_images,a.export_png,a.examples)<0: p.error("Invalid counts")
+    if a.run_dir and len(a.variant)!=1: p.error("--run-dir requires one variant")
+    if a.run_dir is None and a.variant==[SELECTED_VARIANT] and a.storage_bits==0 and a.name==drv.BASE_NAME+"_lensless": a.run_dir=str(SELECTED_RUN_DIR)
+    if a.output is None:
+        base=Path(a.run_dir) if a.run_dir else PROJECT_ROOT/"results/simulated_comparison"
+        a.output=str(base/"evaluation"/datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+    print(f"Evaluation output: {a.output}",flush=True)
+    datasets=[(ds,path) for ds,path in [("imagenet",a.imagenet),("div2k",a.div2k),("coco",a.coco)] if ds in a.datasets]
+    if any(path is None for _,path in datasets): p.error("Supply --coco when evaluating COCO")
+    if len(set(a.conditions))!=len(a.conditions) or len(set(a.variant))!=len(a.variant): p.error("Duplicate conditions or variants")
+    for ds,path in datasets:
+        for split in ("train","validation","test"):
+            for suffix in ("cover","secret","secret_lensless"):
+                if not (Path(path)/f"{split}_{suffix}").is_dir(): raise FileNotFoundError(f"{ds}: {path}/{split}_{suffix}")
+    for v in a.variant:
+        root=Path(a.run_dir) if a.run_dir else PROJECT_ROOT/"training"/(f"{a.name}__{v}"+("__qat8" if a.storage_bits else ""))
+        for f in ("netH.pth", "netR.pth"):
+            if not (root/"checkPoints"/f).is_file(): raise FileNotFoundError(root/"checkPoints"/f)
+    lc=converter(); lp=lpips.LPIPS(net="alex",verbose=False).to(device).eval()
+    all_summary=[]
+    for v in a.variant:
+        root=Path(a.run_dir) if a.run_dir else PROJECT_ROOT/"training"/(f"{a.name}__{v}"+("__qat8" if a.storage_bits else ""))
+        ck=root/"checkPoints"; out=Path(a.output)/(v+("__qat8" if a.storage_bits else ""))
+        if out.exists(): raise FileExistsError(f"Choose a fresh --output: {out}")
+        H,R=drv.build_networks(device,v,None); drv.load_state(H,ck/"netH.pth"); drv.load_state(R,ck/"netR.pth"); H.eval(); R.eval()
+        out.mkdir(parents=True)
+        (out/"metadata.json").write_text(json.dumps(dict(variant=v,checkpoint=str(root),checkpoint_storage_bits=a.storage_bits,
+          hashes={f:hash_file(ck/f) for f in ("netH.pth","netR.pth")},datasets=datasets,conditions=a.conditions,batch_size=a.bs,max_images=a.max_images,seed=a.seed,
+          params_H=sum(p.numel() for p in H.parameters()),params_R=sum(p.numel() for p in R.parameters())),indent=2))
+        rows=[];diag=[];refs=[];manifest=[]
+        for ds,path in datasets:
+            print(v,ds,flush=True); r,d,f,m=evaluate(H,R,lc,lp,ds,path,a,device,out); rows+=r;diag+=d;refs+=f;manifest+=m
+        for filename,data in [("per_image.csv",rows),("diagnostics_per_image.csv",diag),("clean_reference_per_image.csv",refs),("manifest.csv",manifest),("storage.csv",summarize(rows,["dataset","container"])),("diagnostics.csv",summarize(diag,["dataset"])),("clean_reference.csv",summarize(refs,["dataset"]))]: write_csv(out/filename,data)
+        summary=summarize(rows,["dataset","container"])
+        lines=[f"Model: {v} | Checkpoint: {root}", "dataset       condition    n    cover PSNR   meas PSNR   scene PSNR   scene SSIM"]
+        for r in summary:
+            lines.append(f"{r['dataset']:12} {r['container']:10} {r['n']:4d} {r['cover_psnr']:12.2f} {r['meas_psnr']:11.2f} {r['scene_psnr']:12.2f} {r['scene_ssim']:12.4f}")
+        text="\n".join(lines)+"\n"
+        (out/"report.txt").write_text(text); print(text,flush=True)
+        all_summary += [dict(architecture=v,training_bits=a.storage_bits,**r) for r in summarize(rows,["dataset","container"])]
+        del H,R
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+    write_csv(Path(a.output)/"comparison.csv",all_summary)
+if __name__=="__main__": main()
