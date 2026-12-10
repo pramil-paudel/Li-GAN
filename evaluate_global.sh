@@ -1,13 +1,13 @@
 #!/bin/bash
-#SBATCH --job-name=eval_global
-#SBATCH --partition=intel
+#SBATCH --job-name=diffhide_exp
+#SBATCH --partition=gpu-a100,gpu-l40s,gpu-v100,gpu-pro6000,gpu-p100,gpu-small
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
+#SBATCH --cpus-per-task=4
 #SBATCH --mem=64G
+#SBATCH --gres=gpu:1
 #SBATCH --time=24:00:00
-#SBATCH --output=eval_global_%j.out
-#SBATCH --error=eval_global_%j.err
+#SBATCH --output=slurm-%j.out
 
 set -euo pipefail
 
@@ -86,8 +86,8 @@ srun --exclusive --exact \
     --cpus-per-task=16 \
     --cpu-bind=cores \
     python3 -u evaluate_v3.py \
-        --variant v3 \
-        --run-dir training/new_hiding_and_revealing_network_global_imagenet_lensless__v3 \
+        --variant trpsteg_v2 \
+        --run-dir training/new_hiding_and_revealing_network_global_imagenet_lensless__trpsteg_v2 \
         --datasets imagenet div2k coco \
         --conditions float 16bit 8bit \
         --max-images 500 \
