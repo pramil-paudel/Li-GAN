@@ -86,10 +86,12 @@ srun --exclusive --exact \
     --cpus-per-task=16 \
     --cpu-bind=cores \
     python3 -u evaluate_v3.py \
-    --variant v3_global \
-    --datasets imagenet div2k coco \
-    --max-images 500 \
-    --bs 4 \
+        --variant v3 \
+        --run-dir training/new_hiding_and_revealing_network_global_imagenet_lensless__v3 \
+        --datasets imagenet div2k coco \
+        --conditions float 16bit 8bit \
+        --max-images 500 \
+        --bs 4
     2>&1 | tee "logs/eval_global_${SLURM_JOB_ID}.log" \
     || STATUS=$?
 
