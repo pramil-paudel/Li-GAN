@@ -7,7 +7,7 @@
 #SBATCH --mem=32G
 #SBATCH --gres=gpu:1
 #SBATCH --time=04:00:00
-#SBATCH --output=slurm-%x-%j.out
+#SBATCH --output=slurm-%j.out
 
 set -euo pipefail
 
@@ -21,7 +21,7 @@ export MPLBACKEND=Agg
 RUN_DIR="training/diffhide_controlled__lensless__v3_global__noest"
 OUTPUT="results/architecture_ablation/noest_${SLURM_JOB_ID}"
 
-srun python3 -u evaluate_v3.py \
+srun python3 -u evaluate_diffhide_experiment.py \
     --run-dir "$RUN_DIR" \
     --output "$OUTPUT" \
     --max-images 500 \
